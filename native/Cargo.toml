@@ -1,0 +1,34 @@
+[package]
+name = "picurate-cpu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Native CPU inference engine for EmbeddingGemma 2 and SigLIP2 NaFlex"
+publish = false
+
+[lib]
+name = "picurate_cpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "picurate-cpu"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+bytemuck = "1"
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+libc = "0.2"
+hwloc2 = "2.2"
+memmap2 = "0.9"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "signal"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

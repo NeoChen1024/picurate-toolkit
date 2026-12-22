@@ -1,0 +1,40 @@
+//! Native CPU inference engine for EmbeddingGemma 2 and SigLIP2 NaFlex.
+//!
+//! Model forwards are hand-written compositions of the shared FP32 ops; there is no graph runtime.
+
+pub mod blob;
+pub mod embeddinggemma2;
+pub mod embeddinggemma2_model;
+pub mod embeddinggemma2_vision;
+pub mod engine;
+pub mod error;
+pub mod image;
+pub mod ops;
+pub mod profile;
+pub mod runtime;
+pub mod server;
+pub mod siglip2;
+pub mod siglip2_image;
+pub mod tokenizer;
+
+pub use blob::Blob;
+pub use embeddinggemma2::{EmbeddingGemma2TextConfig, EmbeddingGemma2TextModel};
+pub use embeddinggemma2_model::EmbeddingGemma2Model;
+pub use embeddinggemma2_vision::{EmbeddingGemma2VisionConfig, EmbeddingGemma2VisionModel};
+pub use engine::{
+    EncodedBatch, InputPart, InputSample, TraceFn, encode_gemma_samples, encode_siglip_samples,
+};
+pub use error::{Error, Result};
+pub use image::{
+    GemmaPreprocessedImage, RgbImage, SiglipPreprocessedImage, decode_image,
+    preprocess_gemma_image, preprocess_siglip_image, resize_f32_bilinear_aa_hwc,
+};
+pub use server::{ServerConfig, serve};
+pub use siglip2::{Siglip2TextConfig, Siglip2TextModel};
+pub use siglip2_image::{Siglip2Model, Siglip2VisionConfig, Siglip2VisionModel};
+pub use tokenizer::{
+    EmbeddingGemma2Tokenizer, GemmaTokenBatch, PackedGemmaTokenBatch, Siglip2Tokenizer,
+};
+
+pub const ENGINE_NAME: &str = "picurate-cpu";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,133 @@
+"""Shared fixed inputs and manifest helpers for the native CPU engine golden tools."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.metadata
+import platform
+import random
+from pathlib import Path
+
+import numpy as np
+import PIL.Image
+
+EMBEDDINGGEMMA2_REPO = "google/embeddinggemma-2"
+EMBEDDINGGEMMA2_REVISION = "f9972ac22e696a105c482202646979e33e4b5a1e"
+SIGLIP2_REPO = "google/siglip2-so400m-patch16-naflex"
+SIGLIP2_REVISION = "cc24074f717b612951c2dead130904ab9b65a81e"
+
+IMAGE_SPECS = {
+    "landscape_320x240": {"width": 320, "height": 240, "seed": 1},
+    "portrait_180x320": {"width": 180, "height": 320, "seed": 2},
+}
+
+EG2_QUERY_TEXT = "What causes the northern lights?"
+EG2_DOCUMENT_TEXT = "The northern lights are caused by charged particles from the sun."
+EG2_ZH_TEXT = "程式碼 def foo(x): return x + 1"
+EG2_LONG_TEXT = "The northern lights are caused by charged particles from the sun. " * 42 + "The northern lights are caused by"
+
+SIGLIP2_TEXTS = [
+    "a photo of a cat",
+    "Hello, 世界! 長髮 藍眼睛",
+    "long_hair blue_eyes",
+    "word " * 80,
+]
+
+
+def mixed_corpus(count: int = 10000, seed: int = 20261222) -> list[str]:
+    """Deterministic mixed-language/code/emoji strings for tokenizer parity checks."""
+    rng = random.Random(seed)
+    fragments = [
+        "a photo of a cat",
+        "The quick brown fox jumps over the lazy dog.",
+        "Hello, 世界! 長髮 藍眼睛",
+        "這是一個關於臺灣夜景與美食的測試句子。",
+        "日本語のテストです。カタカナとひらがな。",
+        "한국어 테스트 문장입니다.",
+        "Emoji: 🐱🚀✨👨‍👩‍👧‍👦",
+        "def foo(x):\n    return x + 1",
+        "for (let i = 0; i < n; i++) { sum += i; }",
+        "SELECT * FROM images WHERE tag = 'cat' AND score > 0.5;",
+        "MiXeD CaSe TeXt 12345",
+        "URL: https://example.com/a_b?x=1&y=2",
+        "combining e\u0301 vs \u00e9",
+        "Σίσυφος",
+        "İstanbul",
+        "zero-shot classification / retrieval",
+        "a" * 220,
+        "   ",
+        "",
+        "unknown_symbol_🐊_987",
+    ]
+    texts = []
+    for _ in range(count):
+        pieces = [rng.choice(fragments) for _ in range(rng.randint(1, 3))]
+        texts.append(" ".join(pieces))
+    return texts
+
+
+def make_image(name: str) -> PIL.Image.Image:
+    """Build one deterministic synthetic RGB image from `IMAGE_SPECS` (no RNG dependency)."""
+    spec = IMAGE_SPECS[name]
+    width, height, seed = spec["width"], spec["height"], spec["seed"]
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.int64)
+    r = (xx * 255 // max(width - 1, 1) + seed * 17) % 256
+    g = (yy * 255 // max(height - 1, 1) + seed * 29) % 256
+    b = (((xx // 16 + yy // 16) % 2) * 200 + 20 + seed * 11) % 256
+    texture = ((xx * 7 + yy * 11 + seed * 13) % 23 - 11) * 4
+    arr = np.stack([r, g, b], axis=-1).astype(np.int64) + texture[..., None]
+    return PIL.Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+
+def package_versions() -> dict[str, str | None]:
+    """Versions of the reference stack that generated a golden file."""
+    names = ["torch", "torchvision", "transformers", "sentence-transformers", "tokenizers", "huggingface-hub"]
+    versions: dict[str, str | None] = {}
+    for name in names:
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            versions[name] = None
+    return versions
+
+
+def host_info() -> dict:
+    """CPU model, ISA flags and Python platform, for benchmark records."""
+    model = None
+    flags: list[str] = []
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as stream:
+            for line in stream:
+                if line.startswith("model name") and model is None:
+                    model = line.split(":", 1)[1].strip()
+                elif line.startswith("flags") and not flags:
+                    flags = line.split(":", 1)[1].split()
+                elif model is not None and flags:
+                    break
+    except OSError:
+        pass
+    wanted = ("avx2", "fma", "avx512f", "avx512_vnni", "avx_vnni", "amx_int8", "avx512_bf16")
+    return {
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "cpu_model": model,
+        "isa_flags": [flag for flag in wanted if flag in flags],
+    }
+
+
+def array_info(array: np.ndarray) -> dict:
+    """Shape, dtype and content digest used to compare regenerated golden files."""
+    contiguous = np.ascontiguousarray(array)
+    return {
+        "shape": list(contiguous.shape),
+        "dtype": str(contiguous.dtype),
+        "sha256": hashlib.sha256(contiguous.tobytes()).hexdigest(),
+    }
+
+
+def save_sample(path: Path, arrays: dict[str, np.ndarray]) -> dict[str, dict]:
+    """Write one sample `.npz` and return its per-array manifest entries."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, **arrays)  # pyright: ignore[reportArgumentType]
+    return {name: array_info(value) for name, value in arrays.items()}

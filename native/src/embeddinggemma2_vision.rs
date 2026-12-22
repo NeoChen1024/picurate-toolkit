@@ -1,0 +1,721 @@
+//! EmbeddingGemma 2 (Gemma 4) vision tower: patch embedder, 16 bidirectional layers with axial 2D RoPE,
+//! 3x3 patch pooling, and the scale-free RMSNorm + linear projection into the text hidden size.
+
+use crate::blob::Blob;
+use crate::error::{Error, Result};
+use crate::ops::{
+    AttentionMask, LinearWeight, apply_rope_row, attention_online_packed, attention_scratch_len,
+    gelu_mul_in_place, linear, pack_attention_keys, pack_attention_values, padded_attention_keys,
+    rms_norm, rms_norm_add_into, rms_norm_in_place, scatter_heads_row_major,
+    with_attention_workspace,
+};
+use rayon::prelude::*;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingGemma2VisionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub patch_size: usize,
+    pub pooling_kernel_size: usize,
+    pub position_embedding_size: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    pub hidden_activation: String,
+    #[serde(default)]
+    pub standardize: bool,
+    #[serde(default = "default_output_length")]
+    pub default_output_length: usize,
+}
+
+fn default_output_length() -> usize {
+    280
+}
+
+struct VisionAttentionWeights<'a> {
+    q_weight: LinearWeight<'a>,
+    k_weight: LinearWeight<'a>,
+    v_weight: LinearWeight<'a>,
+    o_weight: LinearWeight<'a>,
+    q_norm_weight: &'a [f32],
+    k_norm_weight: &'a [f32],
+}
+
+struct VisionLayerWeights<'a> {
+    input_layernorm_weight: &'a [f32],
+    post_attention_layernorm_weight: &'a [f32],
+    pre_feedforward_layernorm_weight: &'a [f32],
+    post_feedforward_layernorm_weight: &'a [f32],
+    attention: VisionAttentionWeights<'a>,
+    gate_proj_weight: LinearWeight<'a>,
+    up_proj_weight: LinearWeight<'a>,
+    down_proj_weight: LinearWeight<'a>,
+}
+
+/// Vision tower borrowing its FP32 weights from a full EmbeddingGemma 2 blob.
+pub struct EmbeddingGemma2VisionModel<'a> {
+    config: EmbeddingGemma2VisionConfig,
+    patch_input_proj: LinearWeight<'a>,
+    position_table: &'a [f32],
+    layers: Vec<VisionLayerWeights<'a>>,
+    embed_projection: LinearWeight<'a>,
+    embed_output_dim: usize,
+}
+
+fn shape2(rows: usize, cols: usize) -> [usize; 2] {
+    [rows, cols]
+}
+
+fn shape3(a: usize, b: usize, c: usize) -> [usize; 3] {
+    [a, b, c]
+}
+
+fn isqrt_checked(value: usize) -> Option<usize> {
+    let root = (value as f64).sqrt().round() as usize;
+    (root * root == value).then_some(root)
+}
+
+fn apply_axial_rope(
+    values: &mut [f32],
+    total_tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    half_freqs: usize,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+) {
+    let head_block = head_dim / 2;
+    let y_offset = total_tokens * half_freqs;
+    let row_width = heads * head_dim;
+    assert_eq!(values.len(), total_tokens * row_width, "axial RoPE shape");
+    let apply_token = |token: usize, token_values: &mut [f32]| {
+        let base_offset = token * half_freqs;
+        let cos_x = &rope_cos[base_offset..base_offset + half_freqs];
+        let sin_x = &rope_sin[base_offset..base_offset + half_freqs];
+        let cos_y = &rope_cos[y_offset + base_offset..y_offset + base_offset + half_freqs];
+        let sin_y = &rope_sin[y_offset + base_offset..y_offset + base_offset + half_freqs];
+        for head in 0..heads {
+            let row = &mut token_values[head * head_dim..(head + 1) * head_dim];
+            apply_rope_row(&mut row[..head_block], cos_x, sin_x);
+            apply_rope_row(&mut row[head_block..head_dim], cos_y, sin_y);
+        }
+    };
+    if crate::runtime::threads() > 1 && total_tokens >= 16 && values.len() >= 16_384 {
+        crate::runtime::install(|| {
+            values
+                .par_chunks_mut(row_width)
+                .enumerate()
+                .for_each(|(token, token_values)| apply_token(token, token_values));
+        });
+    } else {
+        for (token, token_values) in values.chunks_exact_mut(row_width).enumerate() {
+            apply_token(token, token_values);
+        }
+    }
+}
+
+impl<'a> EmbeddingGemma2VisionModel<'a> {
+    pub fn from_blob(blob: &'a Blob, text_hidden_size: usize) -> Result<Self> {
+        let metadata = blob.metadata();
+        if metadata.model != "embeddinggemma2" {
+            return Err(Error::new(format!(
+                "blob model {:?} is not a full embeddinggemma2 model",
+                metadata.model
+            )));
+        }
+        let vision_value = metadata
+            .config
+            .get("vision")
+            .ok_or_else(|| Error::new("EmbeddingGemma2 full config is missing `vision`"))?;
+        let config: EmbeddingGemma2VisionConfig = serde_json::from_value(vision_value.clone())?;
+        if config.hidden_activation != "gelu_pytorch_tanh" {
+            return Err(Error::new(format!(
+                "unsupported EmbeddingGemma2 vision activation {:?}",
+                config.hidden_activation
+            )));
+        }
+        if config.standardize {
+            return Err(Error::new(
+                "EmbeddingGemma2 vision standardize=true is not supported",
+            ));
+        }
+        if config.num_hidden_layers == 0 || config.hidden_size == 0 {
+            return Err(Error::new("invalid EmbeddingGemma2 vision layer geometry"));
+        }
+        if config.num_attention_heads == 0
+            || config.num_attention_heads * config.head_dim != config.hidden_size
+            || config.num_key_value_heads != config.num_attention_heads
+            || config.head_dim % 4 != 0
+        {
+            return Err(Error::new(
+                "EmbeddingGemma2 vision expects MHA with hidden = heads * head_dim and head_dim divisible by 4",
+            ));
+        }
+        if config.pooling_kernel_size == 0 || config.patch_size == 0 {
+            return Err(Error::new(
+                "invalid EmbeddingGemma2 vision patch/pooling size",
+            ));
+        }
+
+        let hidden = config.hidden_size;
+        let intermediate = config.intermediate_size;
+        let patch_dim = config.patch_size * config.patch_size * 3;
+        let patch_input_proj = blob.linear_exact(
+            "vision_tower.patch_embedder.input_proj.weight",
+            &shape2(hidden, patch_dim),
+        )?;
+        let position_table = blob.tensor_exact(
+            "vision_tower.patch_embedder.position_embedding_table",
+            &shape3(2, config.position_embedding_size, hidden),
+        )?;
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        let q_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.num_key_value_heads * config.head_dim;
+        for index in 0..config.num_hidden_layers {
+            let prefix = format!("vision_tower.encoder.layers.{index}");
+            let name = |suffix: &str| format!("{prefix}.{suffix}");
+            layers.push(VisionLayerWeights {
+                input_layernorm_weight: blob
+                    .tensor_exact(&name("input_layernorm.weight"), &[hidden])?,
+                post_attention_layernorm_weight: blob
+                    .tensor_exact(&name("post_attention_layernorm.weight"), &[hidden])?,
+                pre_feedforward_layernorm_weight: blob
+                    .tensor_exact(&name("pre_feedforward_layernorm.weight"), &[hidden])?,
+                post_feedforward_layernorm_weight: blob
+                    .tensor_exact(&name("post_feedforward_layernorm.weight"), &[hidden])?,
+                attention: VisionAttentionWeights {
+                    q_weight: blob.linear_exact(
+                        &name("self_attn.q_proj.linear.weight"),
+                        &shape2(q_dim, hidden),
+                    )?,
+                    k_weight: blob.linear_exact(
+                        &name("self_attn.k_proj.linear.weight"),
+                        &shape2(kv_dim, hidden),
+                    )?,
+                    v_weight: blob.linear_exact(
+                        &name("self_attn.v_proj.linear.weight"),
+                        &shape2(kv_dim, hidden),
+                    )?,
+                    o_weight: blob.linear_exact(
+                        &name("self_attn.o_proj.linear.weight"),
+                        &shape2(hidden, q_dim),
+                    )?,
+                    q_norm_weight: blob
+                        .tensor_exact(&name("self_attn.q_norm.weight"), &[config.head_dim])?,
+                    k_norm_weight: blob
+                        .tensor_exact(&name("self_attn.k_norm.weight"), &[config.head_dim])?,
+                },
+                gate_proj_weight: blob.linear_exact(
+                    &name("mlp.gate_proj.linear.weight"),
+                    &shape2(intermediate, hidden),
+                )?,
+                up_proj_weight: blob.linear_exact(
+                    &name("mlp.up_proj.linear.weight"),
+                    &shape2(intermediate, hidden),
+                )?,
+                down_proj_weight: blob.linear_exact(
+                    &name("mlp.down_proj.linear.weight"),
+                    &shape2(hidden, intermediate),
+                )?,
+            });
+        }
+
+        let embed_projection = blob.linear_exact(
+            "embed_vision.embedding_projection.weight",
+            &shape2(text_hidden_size, hidden),
+        )?;
+
+        Ok(Self {
+            config,
+            patch_input_proj,
+            position_table,
+            layers,
+            embed_projection,
+            embed_output_dim: text_hidden_size,
+        })
+    }
+
+    pub fn config(&self) -> &EmbeddingGemma2VisionConfig {
+        &self.config
+    }
+
+    /// Encode a batch of padded patch grids and return the projected soft tokens flattened across images.
+    ///
+    /// Traces: `vision_patch_embedding`, `vision_layer_XX`, `vision_pooled_tokens`, `vision_soft_tokens`.
+    pub fn encode_with_trace<F>(
+        &self,
+        pixel_values: &[f32],
+        position_ids: &[i64],
+        batch: usize,
+        max_patches: usize,
+        mut trace: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(&str, &[f32], &[usize]) -> Result<()>,
+    {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let heads = cfg.num_attention_heads;
+        let head_dim = cfg.head_dim;
+        let patch_size = cfg.patch_size;
+        let patch_dim = patch_size * patch_size * 3;
+        let intermediate = cfg.intermediate_size;
+        let eps = cfg.rms_norm_eps;
+        let pool_k = cfg.pooling_kernel_size;
+        let pool_area = pool_k * pool_k;
+        if batch == 0 || max_patches == 0 {
+            return Err(Error::new("vision batch and patch budget must be positive"));
+        }
+        if max_patches % pool_area != 0 {
+            return Err(Error::new(format!(
+                "max_patches {max_patches} is not divisible by pooling area {pool_area}"
+            )));
+        }
+        if pixel_values.len() != batch * max_patches * patch_dim {
+            return Err(Error::new(format!(
+                "pixel_values length {} mismatches batch {batch} x patches {max_patches} x patch_dim {patch_dim}",
+                pixel_values.len()
+            )));
+        }
+        if position_ids.len() != batch * max_patches * 2 {
+            return Err(Error::new(
+                "image_position_ids length mismatches patch batch",
+            ));
+        }
+        let output_length = max_patches / pool_area;
+        let pool_kernel = isqrt_checked(max_patches / output_length)
+            .ok_or_else(|| Error::new("vision pooling geometry is not square"))?;
+        if pool_kernel != pool_k {
+            return Err(Error::new(format!(
+                "vision pool kernel {pool_kernel} does not match config {pool_k}"
+            )));
+        }
+        let total_tokens = batch * max_patches;
+
+        let mut valid = vec![false; total_tokens];
+        for token in 0..total_tokens {
+            let x = position_ids[token * 2];
+            let y = position_ids[token * 2 + 1];
+            let padding = x == -1 && y == -1;
+            if !padding {
+                if x < 0
+                    || y < 0
+                    || x as usize >= cfg.position_embedding_size
+                    || y as usize >= cfg.position_embedding_size
+                {
+                    return Err(Error::new(format!(
+                        "invalid image position ({x}, {y}) for table size {}",
+                        cfg.position_embedding_size
+                    )));
+                }
+                valid[token] = true;
+            }
+        }
+
+        let valid_bytes: Vec<u8> = valid
+            .iter()
+            .map(|&value| if value { 1 } else { 0 })
+            .collect();
+
+        // Patch embedding: pixels in [0,1] are transformed by 2*(x - 0.5), then projected. Padding pixels are zero
+        // and therefore become the constant -1 vector; only their position embedding is zeroed.
+        let mut scaled_pixels = vec![0.0f32; total_tokens * patch_dim];
+        for (dst, &src) in scaled_pixels.iter_mut().zip(pixel_values.iter()) {
+            *dst = 2.0 * (src - 0.5);
+        }
+        let mut x = vec![0.0f32; total_tokens * hidden];
+        linear(
+            &scaled_pixels,
+            total_tokens,
+            patch_dim,
+            hidden,
+            self.patch_input_proj,
+            None,
+            &mut x,
+        );
+        drop(scaled_pixels);
+        for token in 0..total_tokens {
+            if !valid[token] {
+                continue;
+            }
+            let pos_x = position_ids[token * 2] as usize;
+            let pos_y = position_ids[token * 2 + 1] as usize;
+            let table_x = &self.position_table[pos_x * hidden..(pos_x + 1) * hidden];
+            let table_y = &self.position_table[(cfg.position_embedding_size + pos_y) * hidden
+                ..(cfg.position_embedding_size + pos_y + 1) * hidden];
+            let dst = &mut x[token * hidden..(token + 1) * hidden];
+            for d in 0..hidden {
+                dst[d] += table_x[d] + table_y[d];
+            }
+        }
+        trace("vision_patch_embedding", &x, &[batch, max_patches, hidden])?;
+
+        // Axial RoPE precomputation. Each token carries (x, y) patch coordinates; the 64-dim head is split into
+        // two 32-dim blocks, each rotatable with half-head 16 frequencies.
+        let spatial_dim = head_dim / 2;
+        let half_freqs = spatial_dim / 2;
+        let mut inv_freq = Vec::with_capacity(half_freqs);
+        for i in 0..half_freqs {
+            let exponent = (2 * i) as f32 / spatial_dim as f32;
+            inv_freq.push(1.0 / cfg.rope_theta.powf(exponent));
+        }
+        let mut rope_cos = vec![0.0f32; 2 * total_tokens * half_freqs];
+        let mut rope_sin = vec![0.0f32; 2 * total_tokens * half_freqs];
+        for token in 0..total_tokens {
+            let pos_x = position_ids[token * 2] as f32;
+            let pos_y = position_ids[token * 2 + 1] as f32;
+            let cos_offset = token * half_freqs;
+            for f in 0..half_freqs {
+                let angle_x = pos_x * inv_freq[f];
+                let angle_y = pos_y * inv_freq[f];
+                rope_cos[cos_offset + f] = angle_x.cos();
+                rope_cos[total_tokens * half_freqs + cos_offset + f] = angle_y.cos();
+                rope_sin[cos_offset + f] = angle_x.sin();
+                rope_sin[total_tokens * half_freqs + cos_offset + f] = angle_y.sin();
+            }
+        }
+
+        let q_dim = heads * head_dim;
+        let mut normed = vec![0.0f32; total_tokens * hidden];
+        let mut q = vec![0.0f32; total_tokens * q_dim];
+        let mut k = vec![0.0f32; total_tokens * q_dim];
+        let mut v = vec![0.0f32; total_tokens * q_dim];
+        let mut attn = vec![0.0f32; total_tokens * hidden];
+        let mut proj = vec![0.0f32; total_tokens * hidden];
+        let mut mlp_gate = vec![0.0f32; total_tokens * intermediate];
+        let mut mlp_up = vec![0.0f32; total_tokens * intermediate];
+        const QUERY_BLOCK: usize = 32;
+        let packed_key_cols = padded_attention_keys(max_patches);
+        let mut attn_head_out = Vec::new();
+
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            let attention = &layer.attention;
+            rms_norm(
+                &x,
+                total_tokens,
+                hidden,
+                Some(layer.input_layernorm_weight),
+                eps,
+                &mut normed,
+            );
+            linear(
+                &normed,
+                total_tokens,
+                hidden,
+                q_dim,
+                attention.q_weight,
+                None,
+                &mut q,
+            );
+            linear(
+                &normed,
+                total_tokens,
+                hidden,
+                q_dim,
+                attention.k_weight,
+                None,
+                &mut k,
+            );
+            linear(
+                &normed,
+                total_tokens,
+                hidden,
+                q_dim,
+                attention.v_weight,
+                None,
+                &mut v,
+            );
+            rms_norm_in_place(
+                &mut q,
+                total_tokens * heads,
+                head_dim,
+                Some(attention.q_norm_weight),
+                eps,
+            );
+            rms_norm_in_place(
+                &mut k,
+                total_tokens * heads,
+                head_dim,
+                Some(attention.k_norm_weight),
+                eps,
+            );
+            rms_norm_in_place(&mut v, total_tokens * heads, head_dim, None, eps);
+
+            // Apply axial RoPE to queries and keys.
+            apply_axial_rope(
+                &mut q,
+                total_tokens,
+                heads,
+                head_dim,
+                half_freqs,
+                &rope_cos,
+                &rope_sin,
+            );
+            apply_axial_rope(
+                &mut k,
+                total_tokens,
+                heads,
+                head_dim,
+                half_freqs,
+                &rope_cos,
+                &rope_sin,
+            );
+
+            // Bidirectional attention, keys masked by the per-image valid-patch mask. Scaling is 1.0 as in the
+            // official Gemma 4 vision attention.
+            attn_head_out.resize(heads * total_tokens * head_dim, 0.0);
+            let process_head = |head: usize, head_out: &mut [f32]| {
+                head_out.fill(0.0);
+                let head_offset = head * head_dim;
+                with_attention_workspace(|workspace| {
+                    let keys_len = head_dim * packed_key_cols;
+                    let values_len = max_patches * head_dim;
+                    let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
+                    if workspace.packed_keys.len() < keys_len {
+                        workspace.packed_keys.resize(keys_len, 0.0);
+                    }
+                    if workspace.packed_values.len() < values_len {
+                        workspace.packed_values.resize(values_len, 0.0);
+                    }
+                    if workspace.scratch.len() < scratch_len {
+                        workspace.scratch.resize(scratch_len, 0.0);
+                    }
+                    let packed_keys = &mut workspace.packed_keys[..keys_len];
+                    let packed_values = &mut workspace.packed_values[..values_len];
+                    let scratch = &mut workspace.scratch[..scratch_len];
+                    for b in 0..batch {
+                        let valid_base = b * max_patches;
+                        let k_batch = &k[valid_base * hidden..(valid_base + max_patches) * hidden];
+                        let v_batch = &v[valid_base * hidden..(valid_base + max_patches) * hidden];
+                        let q_batch = &q[valid_base * hidden..(valid_base + max_patches) * hidden];
+                        pack_attention_keys(
+                            k_batch,
+                            hidden,
+                            head_offset,
+                            head_dim,
+                            max_patches,
+                            packed_key_cols,
+                            packed_keys,
+                        );
+                        pack_attention_values(
+                            v_batch,
+                            hidden,
+                            head_offset,
+                            head_dim,
+                            max_patches,
+                            packed_values,
+                        );
+                        let mut qb = 0usize;
+                        while qb < max_patches {
+                            let qcount = (max_patches - qb).min(QUERY_BLOCK);
+                            attention_online_packed(
+                                &q_batch[qb * hidden..],
+                                hidden,
+                                head_offset,
+                                k_batch,
+                                hidden,
+                                head_offset,
+                                packed_keys,
+                                packed_key_cols,
+                                packed_values,
+                                head_dim,
+                                0,
+                                head_dim,
+                                qcount,
+                                max_patches,
+                                1.0,
+                                AttentionMask {
+                                    valid: Some(&valid_bytes[valid_base..valid_base + max_patches]),
+                                    q_positions: None,
+                                    k_positions: None,
+                                    window: None,
+                                },
+                                &mut head_out[(valid_base + qb) * head_dim
+                                    ..(valid_base + max_patches) * head_dim],
+                                head_dim,
+                                0,
+                                scratch,
+                            );
+                            qb += qcount;
+                        }
+                    }
+                });
+            };
+            let head_chunk_len = total_tokens * head_dim;
+            if crate::runtime::threads() > 1 && total_tokens >= 32 && heads >= 2 {
+                crate::runtime::install(|| {
+                    attn_head_out
+                        .par_chunks_mut(head_chunk_len)
+                        .enumerate()
+                        .for_each(|(head, head_out)| process_head(head, head_out));
+                });
+            } else {
+                for (head, head_out) in attn_head_out.chunks_exact_mut(head_chunk_len).enumerate() {
+                    process_head(head, head_out);
+                }
+            }
+            scatter_heads_row_major(&attn_head_out, heads, total_tokens, head_dim, &mut attn);
+            linear(
+                &attn,
+                total_tokens,
+                hidden,
+                hidden,
+                attention.o_weight,
+                None,
+                &mut proj,
+            );
+            rms_norm_add_into(
+                &proj,
+                total_tokens,
+                hidden,
+                Some(layer.post_attention_layernorm_weight),
+                eps,
+                &mut x,
+            );
+
+            rms_norm(
+                &x,
+                total_tokens,
+                hidden,
+                Some(layer.pre_feedforward_layernorm_weight),
+                eps,
+                &mut normed,
+            );
+            linear(
+                &normed,
+                total_tokens,
+                hidden,
+                intermediate,
+                layer.gate_proj_weight,
+                None,
+                &mut mlp_gate,
+            );
+            linear(
+                &normed,
+                total_tokens,
+                hidden,
+                intermediate,
+                layer.up_proj_weight,
+                None,
+                &mut mlp_up,
+            );
+            gelu_mul_in_place(&mut mlp_gate, &mlp_up);
+            linear(
+                &mlp_gate,
+                total_tokens,
+                intermediate,
+                hidden,
+                layer.down_proj_weight,
+                None,
+                &mut proj,
+            );
+            rms_norm_add_into(
+                &proj,
+                total_tokens,
+                hidden,
+                Some(layer.post_feedforward_layernorm_weight),
+                eps,
+                &mut x,
+            );
+            trace(
+                &format!("vision_layer_{layer_index:02}"),
+                &x,
+                &[batch, max_patches, hidden],
+            )?;
+        }
+
+        // 3x3 pooling. Padding states are zeroed before pooling; each valid pooled block is then scaled by
+        // sqrt(hidden_size) in FP32 and stripped of the output_length padding slots.
+        let pool_scale = (hidden as f32).sqrt();
+        let inv_pool_area = 1.0f32 / pool_area as f32;
+        let mut pooled_blocks: Vec<Vec<f32>> = Vec::with_capacity(batch);
+        let mut block_valid: Vec<Vec<bool>> = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let mut block_max_x = 0usize;
+            for i in 0..max_patches {
+                let pos_x = position_ids[(b * max_patches + i) * 2].max(0) as usize;
+                block_max_x = block_max_x.max(pos_x + 1);
+            }
+            let blocks_per_row = block_max_x / pool_kernel;
+            if blocks_per_row == 0 {
+                return Err(Error::new("vision pooling has zero blocks per row"));
+            }
+            let mut pooled = vec![0.0f32; output_length * hidden];
+            let mut touched = vec![false; output_length];
+            for i in 0..max_patches {
+                let token = b * max_patches + i;
+                let clamped_x = position_ids[token * 2].max(0) as usize;
+                let clamped_y = position_ids[token * 2 + 1].max(0) as usize;
+                let kernel_idx =
+                    (clamped_x / pool_kernel) + blocks_per_row * (clamped_y / pool_kernel);
+                if kernel_idx >= output_length || !valid[token] {
+                    continue;
+                }
+                touched[kernel_idx] = true;
+                let source = &x[token * hidden..(token + 1) * hidden];
+                let dst = &mut pooled[kernel_idx * hidden..(kernel_idx + 1) * hidden];
+                for d in 0..hidden {
+                    dst[d] += source[d] * inv_pool_area;
+                }
+            }
+            for value in &mut pooled {
+                *value *= pool_scale;
+            }
+            pooled_blocks.push(pooled);
+            block_valid.push(touched);
+        }
+        let total_valid_blocks: usize = block_valid
+            .iter()
+            .map(|valid_blocks| valid_blocks.iter().filter(|&&valid| valid).count())
+            .sum();
+        if total_valid_blocks == 0 {
+            return Err(Error::new("vision tower produced zero soft tokens"));
+        }
+        let mut pooled_valid = Vec::with_capacity(total_valid_blocks * hidden);
+        for b in 0..batch {
+            for block in 0..output_length {
+                if block_valid[b][block] {
+                    pooled_valid
+                        .extend_from_slice(&pooled_blocks[b][block * hidden..(block + 1) * hidden]);
+                }
+            }
+        }
+        trace(
+            "vision_pooled_tokens",
+            &pooled_valid,
+            &[total_valid_blocks, hidden],
+        )?;
+
+        // Multimodal embedder: scale-free RMSNorm followed by the 768 -> 512 linear projection.
+        let mut normed_soft = vec![0.0f32; total_valid_blocks * hidden];
+        rms_norm(
+            &pooled_valid,
+            total_valid_blocks,
+            hidden,
+            None,
+            eps,
+            &mut normed_soft,
+        );
+        let mut soft_tokens = vec![0.0f32; total_valid_blocks * self.embed_output_dim];
+        linear(
+            &normed_soft,
+            total_valid_blocks,
+            hidden,
+            self.embed_output_dim,
+            self.embed_projection,
+            None,
+            &mut soft_tokens,
+        );
+        trace(
+            "vision_soft_tokens",
+            &soft_tokens,
+            &[total_valid_blocks, self.embed_output_dim],
+        )?;
+        Ok(soft_tokens)
+    }
+}

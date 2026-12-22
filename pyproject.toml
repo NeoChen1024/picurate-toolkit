@@ -36,6 +36,8 @@ training = [
     # flash-attn is optional: built from source against the installed torch, it gives the image tower its fast
     # variable-length attention (docs/training-clip.md).
 ]
+# Reference model stack for the native CPU engine's golden dumps and baselines (docs/cpu-engine.md).
+golden = ["sentence-transformers>=6.1", "transformers>=5.19"]
 
 [project.scripts]
 picurate-dedupe = "picurate.dedupe.cli:cli"
