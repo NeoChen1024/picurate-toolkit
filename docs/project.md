@@ -106,7 +106,7 @@ deleted; a move to another filesystem copies to a temporary name, checks the siz
 original.
 
 An image in the trash stays in the project and counts as excluded whatever the other decisions say; the editor
-still shows it, and deduplication leaves it out (its embedding is kept for a rollback). Deleting it from the trash by
+does not list it, and deduplication leaves it out (its embedding is kept for a rollback). Deleting it from the trash by
 hand is how an image is really discarded: the next GC removes the item with its decisions and history, the stages
 drop their rows on their next update, and a rollback skips it. Each image's `trashed` field is written before its
 file moves; a run interrupted in between is finished by the next `gc --trash-excluded` or rollback.

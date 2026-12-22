@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QStyledItemDelegate
+from PySide6.QtWidgets import QLabel, QSizePolicy, QStyledItemDelegate
 
 from ..dedupe.review import GroupRow
 
@@ -18,6 +18,33 @@ STATUS_BADGES = {
     "skipped": ("S", "Skipped", "#7ed6df"),
     "stale": ("!", "Stale", "#d8b878"),
 }
+
+
+class ElidedLabel(QLabel):
+    """A one-line label that never widens its window: it takes the width it is given and elides the middle of a
+    longer text (a plain QLabel asks for the full text width as its minimum, so a long message, for example a file
+    path, resizes the window). The full text is the tooltip."""
+
+    def __init__(self, text: str = ""):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._full = ""
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt API
+        self._full = text
+        self.setToolTip(text)
+        self._elide()
+
+    def text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        super().setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, max(0, self.width() - 2)))
 
 
 class BadgeDelegate(QStyledItemDelegate):

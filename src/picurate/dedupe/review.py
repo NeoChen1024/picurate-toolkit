@@ -469,6 +469,13 @@ class ReviewDB:
             for r in self.conn.execute("SELECT status, pixel, COUNT(*) AS c FROM groups GROUP BY status, pixel")
         }
 
+    def member_items(self) -> dict[int, list[bytes]]:
+        """Every group's member item IDs, in one query."""
+        out: dict[int, list[bytes]] = {}
+        for r in self.conn.execute("SELECT group_id, item FROM members"):
+            out.setdefault(r["group_id"], []).append(r["item"])
+        return out
+
     def members(self, group_id: int) -> list[MemberRow]:
         rows = self.conn.execute("SELECT * FROM members WHERE group_id = ? ORDER BY path, item", (group_id,)).fetchall()
         return [

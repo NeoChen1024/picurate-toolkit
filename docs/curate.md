@@ -20,7 +20,9 @@ project's review database, so a `dedupe` run waits until it is closed; the edito
 Group list on the left (surest first, a status badge per row), two linked image views in the middle (side by side,
 flip while holding Space, or an amplified difference), members with thumbnails, source directories and keep
 checkboxes on the right. Groups that passed the pixel check are marked ≈; the Show box filters by status, by pixel
-result, and finds groups that keep nothing or are discarded. A group that took over the keeps of a group you had changed says so.
+result, and finds groups that keep nothing or are discarded. A group with fewer than two members left outside the
+project's trash (after `gc --trash-excluded`) has nothing to compare: it is listed only under Show → in the trash,
+with its trashed members shown from the trash. A group that took over the keeps of a group you had changed says so.
 
 The keys you need most (F1 lists all of them):
 

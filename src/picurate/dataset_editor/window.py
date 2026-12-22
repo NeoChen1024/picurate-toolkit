@@ -257,7 +257,7 @@ class Window(QMainWindow):
                         self.review.setCurrentIndex((self.review.currentIndex() + 1) % self.review.count())
                     return True
                 if event.key() == Qt.Key.Key_E:
-                    if self.state and not self.state["trashed"] and not event.isAutoRepeat():
+                    if self.state and not event.isAutoRepeat():
                         self.exclusion.setCurrentIndex((self.exclusion.currentIndex() + 1) % self.exclusion.count())
                     return True
         return super().eventFilter(obj, event)
@@ -457,11 +457,13 @@ class Window(QMainWindow):
         self.canvas.draw()
         self.canvas.setEnabled(False)
         self.set_editable(False)
-        self.item_ids = list(self.project.items)
-        self.paths = [self.project.source_path(key) for key in self.item_ids]
+        # Images in the project's trash are not listed: a rollback brings them back, with their decisions.
+        states = [state for state in self.project.states(captions=False) if not state["trashed"]]
+        self.item_ids = [state["item_id"] for state in states]
+        self.paths = [self.project.original_path(key) for key in self.item_ids]
         self.image_position.setText(f"Image 0 / {len(self.paths):,}")
         self.model = Thumbnails(self.paths, self.pool)  # a missing source shows up when its thumbnail is read
-        for i, state in enumerate(self.project.states(captions=False)):
+        for i, state in enumerate(states):
             self.model.status[i] = state["review_status"]
             if state["excluded"]:
                 self.model.excluded[i] = self.exclusion_text(state)
@@ -692,8 +694,6 @@ class Window(QMainWindow):
 
     def exclusion_text(self, state):
         by = state["excluded_by"]
-        if state["trashed"]:
-            return "In the project's trash (picurate-project rollback brings it back)"
         if by is None:
             return "Kept by hand" if (state["exclusion"] or {}).get("decision") == "keep" else "Included"
         if by["by"] == "human":
@@ -711,8 +711,7 @@ class Window(QMainWindow):
         self.exclusion_reason.blockSignals(True)
         self.exclusion_reason.setText(exclusion.get("reason", ""))
         self.exclusion_reason.blockSignals(False)
-        self.exclusion.setEnabled(not self.state["trashed"])
-        self.exclusion_reason.setEnabled(bool(exclusion) and not self.state["trashed"])
+        self.exclusion_reason.setEnabled(bool(exclusion))
         self.exclusion_label.setText(self.exclusion_text(self.state))
 
     def exclusion_changed(self, value):

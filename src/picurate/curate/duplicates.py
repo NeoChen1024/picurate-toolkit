@@ -34,11 +34,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..dedupe.keeping import Policy, load_policies
-from ..dedupe.review import GroupRow, MemberRow, ReviewDB
+from ..dedupe.review import STATUSES, GroupRow, MemberRow, ReviewDB
 from ..project.project import Project
 from .canvas import CompareCanvas
 from .jobs import LRU, Job, diff_images, load_image, qimage, thumbnail
-from .models import GROUP_ROLE, STATUS_BADGES, BadgeDelegate, GroupListModel
+from .models import GROUP_ROLE, STATUS_BADGES, BadgeDelegate, ElidedLabel, GroupListModel
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,9 @@ FILTERS = (
     "pixel differences",
     "keeps nothing",
     "discarded",
+    "in the trash",
 )
+TRASH_FILTER = "in the trash"  # groups with fewer than two members left outside the project's trash; hidden otherwise
 PIXEL_FILTERS = {"compression only": "same", "pixel differences": "different"}  # any status but stale
 KEEP_FILTERS = {"keeps nothing": {"keeps_nothing": True}, "discarded": {"discarded": True}}  # any status but stale
 
@@ -95,6 +97,7 @@ class DuplicatesTab(QWidget):
         self.exclusion_marks: dict[bytes, str] = {}
         self.a = 0
         self.b = 1
+        self.trashed_groups = 0
 
         self._build_toolbar()
         self._build_panes()
@@ -220,7 +223,7 @@ class DuplicatesTab(QWidget):
         row.setContentsMargins(6, 0, 6, 4)
         self.position_label = QLabel("Group 0 / 0")
         self.counts_label = QLabel()
-        self.message_label = QLabel()
+        self.message_label = ElidedLabel()
         row.addWidget(self.position_label)
         row.addSpacing(12)
         row.addWidget(self.counts_label)
@@ -236,12 +239,19 @@ class DuplicatesTab(QWidget):
         if select_id is None and self.current is not None:
             select_id = self.current.id
         status = self.filter.currentText()
-        if status in PIXEL_FILTERS:
+        if status == TRASH_FILTER:
+            groups = self.review.groups(STATUSES)
+        elif status in PIXEL_FILTERS:
             groups = self.review.groups(None, pixel=PIXEL_FILTERS[status])
         elif status in KEEP_FILTERS:
             groups = self.review.groups(None, **KEEP_FILTERS[status])
         else:
             groups = self.review.groups(None if status == "all" else status)
+        # Once gc has moved the losers to the trash (or they are gone), a group has nothing left to compare: those
+        # are listed only under "in the trash", so stepping through the groups does not stop at every decided one.
+        left = self._members_left()
+        self.trashed_groups = sum(1 for n in left.values() if n < 2)
+        groups = [g for g in groups if (left.get(g.id, 0) < 2) == (status == TRASH_FILTER)]
         self.groups_model.set_groups(groups)
         self._update_counts()
         row = self.groups_model.row_of(select_id) if select_id is not None else -1
@@ -257,11 +267,19 @@ class DuplicatesTab(QWidget):
             self.group_label.setText("No group")
             self.position_label.setText("Group 0 / 0")
 
+    def _members_left(self) -> dict[int, int]:
+        """Per group, how many members are still in the project and not in its trash."""
+        items, trashed = self.project.items, self.project.trashed
+        return {
+            gid: sum(1 for i in members if i in items and i not in trashed) for gid, members in self.review.member_items().items()
+        }
+
     def _update_counts(self) -> None:
         c = self.review.counts()
         excluded = self.review.excluded_count()
+        trash = f" · {self.trashed_groups} groups in the trash" if self.trashed_groups else ""
         self.counts_label.setText(
-            f"{c['pending']} pending · {c['decided']} decided · {c['skipped']} skipped · {excluded} images excluded as duplicates"
+            f"{c['pending']} pending · {c['decided']} decided · {c['skipped']} skipped · {excluded} images excluded as duplicates{trash}"
         )
 
     def navigate(self, delta: int, pending_only: bool = False) -> None:
@@ -332,7 +350,7 @@ class DuplicatesTab(QWidget):
         keeps = [i for i, m in enumerate(members) if m.keep]
         a = keeps[0] if keeps else 0
         b = self._nearest(a, self.review.edges(group.id), members)
-        return members[a].file(self.roots), members[b].file(self.roots) if b != a else None
+        return self._file(members[a]), self._file(members[b]) if b != a else None
 
     def _prefetch(self) -> None:
         """Queue the full images of the next groups in the direction of travel, at low priority, and drop queued
@@ -343,7 +361,7 @@ class DuplicatesTab(QWidget):
             rows = (r for r in rows if self.groups_model.groups[r].status == "pending")  # type: ignore[assignment]
         self.prefetch_pairs = [self._pair_of(self.groups_model.groups[r]) for r in itertools.islice(rows, self.prefetch_depth)]
         wanted = [p for pair in self.prefetch_pairs for p in pair if p]
-        current = {self.members[self.a].file(self.roots), self.members[self.b].file(self.roots)} if self.members else set()
+        current = {self._file(self.members[self.a]), self._file(self.members[self.b])} if self.members else set()
         for path, job in list(self.loading.items()):
             if path not in wanted and path not in current and job.cancel():
                 del self.loading[path]  # one that already started finishes and lands in the cache
@@ -393,6 +411,10 @@ class DuplicatesTab(QWidget):
 
     # -- members -------------------------------------------------------------------------------------------------------
 
+    def _file(self, m: MemberRow) -> str:
+        """Where the member's image is now: in the project's trash once gc moved it there."""
+        return str(self.project.source_path(m.item)) if m.item in self.project.items else m.file(self.roots)
+
     def _member_text(self, i: int) -> str:
         m = self.members[i]
         tag = "A" if i == self.a else "B" if i == self.b else " "
@@ -441,12 +463,12 @@ class DuplicatesTab(QWidget):
             item.setFlags(Qt.ItemFlag.ItemIsEnabled | (Qt.ItemFlag(0) if stale else Qt.ItemFlag.ItemIsUserCheckable))
             item.setCheckState(Qt.CheckState.Checked if m.keep else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, i)
-            item.setToolTip(m.file(self.roots))
-            pix = self.thumbs.get(m.file(self.roots))
+            item.setToolTip(self._file(m))
+            pix = self.thumbs.get(self._file(m))
             if pix is not None:
                 item.setIcon(QIcon(pix))
             else:
-                self._request_thumbnail(m.file(self.roots))
+                self._request_thumbnail(self._file(m))
             self.member_list.addItem(item)
         self.member_list.blockSignals(False)
         if 0 <= self.a < self.member_list.count():
@@ -506,7 +528,7 @@ class DuplicatesTab(QWidget):
         try:
             for row in range(self.member_list.count()):
                 item = self.member_list.item(row)
-                if self.members and self.members[item.data(Qt.ItemDataRole.UserRole)].file(self.roots) == path:
+                if self.members and self._file(self.members[item.data(Qt.ItemDataRole.UserRole)]) == path:
                     pix = self.thumbs.get(path)
                     if pix is not None:
                         item.setIcon(QIcon(pix))
@@ -524,7 +546,7 @@ class DuplicatesTab(QWidget):
         if not self.members:
             self.canvas.clear()
             return
-        for path in (self.members[self.a].file(self.roots), self.members[self.b].file(self.roots) if self.b != self.a else None):
+        for path in (self._file(self.members[self.a]), self._file(self.members[self.b]) if self.b != self.a else None):
             if path is not None:
                 self._load_image(path, self.pool)
         self._show_images()
@@ -546,8 +568,8 @@ class DuplicatesTab(QWidget):
         """Show the current pair once both images are cached; a no-op until then and once it is on screen."""
         if not self.members:
             return
-        pa = self.members[self.a].file(self.roots)
-        pb = self.members[self.b].file(self.roots) if self.b != self.a else None
+        pa = self._file(self.members[self.a])
+        pb = self._file(self.members[self.b]) if self.b != self.a else None
         if self.shown == (pa, pb):
             return
         ca = self.images.get(pa)
@@ -567,7 +589,7 @@ class DuplicatesTab(QWidget):
     def _current_pair(self) -> tuple[str, str] | None:
         if not self.members or self.b == self.a:
             return None
-        return self.members[self.a].file(self.roots), self.members[self.b].file(self.roots)
+        return self._file(self.members[self.a]), self._file(self.members[self.b])
 
     def _request_diff(self) -> None:
         """Show the current pair's diff: from the cache, or computed in the main pool."""
@@ -878,6 +900,8 @@ those groups, or only the ones with pixel differences.</p>
 <p>Nothing is moved from here. The images a decided group does not keep count as excluded: the editor marks them
 and does not export them, and <code>picurate-project gc --trash-excluded</code> moves them out of the library. A person's decision in the
 editor (force keep, force exclude) overrides a group's; the member panel shows it.</p>
+<p>A group with fewer than two members left outside the trash (or in the project) has nothing to compare: it is
+listed only under Show → in the trash, where its trashed members are shown from the trash.</p>
 <p>A group marked <b>∅</b> keeps nothing: every keep is unticked. It cannot be decided, since that is as often a slip
 as an intent. To exclude every member on purpose, discard it with <b>R</b>; it is then marked <b>✕</b>.
 Show → keeps nothing / discarded lists either kind.</p>

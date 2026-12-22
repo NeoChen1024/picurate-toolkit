@@ -46,6 +46,7 @@ from ..project.project import EMBEDDINGS, Project
 from ..tagger.tag_db import TagDB, TagDBMismatchError
 from .canvas import ImageView
 from .jobs import LRU, Job, load_image, qimage, thumbnail
+from .models import ElidedLabel
 from .scores import EmbeddingIndex
 
 logger = logging.getLogger(__name__)
@@ -243,7 +244,7 @@ class CullingTab(QWidget):
         row = QHBoxLayout()
         row.setContentsMargins(6, 0, 6, 4)
         self.counts_label = QLabel()
-        self.message_label = QLabel()
+        self.message_label = ElidedLabel()
         row.addWidget(self.counts_label)
         row.addSpacing(12)
         row.addWidget(self.message_label, 1)
