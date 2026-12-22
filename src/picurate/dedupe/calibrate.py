@@ -4,7 +4,8 @@ Two distributions are measured on a reproducible sample of the database:
 
 * **variant distances**: each sampled image is re-encoded on the fly (JPEG re-save, downscale, ...) and the distance
   between the variant's embedding and the stored one is recorded. This is what a lossy copy of a picture looks like
-  to the deduper.
+  to the deduper. The variants are synthesized and preprocessed in the shared decode pipeline's worker processes,
+  the same way ``update`` decodes; the main process only batches them onto the device.
 * **nearest different image**: the distance from each sampled image to its closest other entry in the database.
   This is the floor a threshold must stay under, or unrelated pictures start merging.
 
@@ -16,7 +17,6 @@ suggestion here is for a looser setting that also merges the chosen variants.
 from __future__ import annotations
 
 import io
-import logging
 import math
 import random
 from collections.abc import Callable, Iterable, Sequence
@@ -26,10 +26,9 @@ import numpy as np
 import PIL.Image
 
 from ..common.images import ImageRecord, Roots
-from .encoder import CLIPImageEncoder, Preprocessed
+from ..common.pipeline import run_pipeline
+from .encoder import CLIPImageEncoder, PendingBatch, Preprocessed
 from .similarity import DistanceIndex
-
-logger = logging.getLogger(__name__)
 
 Progress = Callable[[int], object] | None
 
@@ -55,6 +54,19 @@ VARIANTS: dict[str, Callable[[PIL.Image.Image], PIL.Image.Image]] = {
     "quarter": lambda im: _scale(im, 0.25),
 }
 default_variants = ("jpeg90", "half", "quarter")
+
+
+class _VariantPreprocess:
+    """Worker side of the calibration: one decoded image in, every requested variant of it synthesized and run
+    through the model's preprocessor. Picklable (the variants travel by name, their lambdas do not pickle)."""
+
+    def __init__(self, preprocess: Callable[[PIL.Image.Image], Preprocessed], variants: Sequence[str]):
+        self.preprocess = preprocess
+        self.variants = tuple(variants)
+
+    def __call__(self, img: PIL.Image.Image) -> list[Preprocessed]:
+        base = img.convert("RGB")
+        return [self.preprocess(VARIANTS[v](base)) for v in self.variants]
 
 
 def sample_rows(records: Sequence[ImageRecord], samples: int, seed: int) -> list[int]:
@@ -100,11 +112,14 @@ def calibrate(
     seed: int,
     variants: Sequence[str] = default_variants,
     batch_size: int = 4,
+    workers: int | None = None,
     progress: Progress = None,
 ) -> Calibration:
     """Measure variant and nearest-other distance distributions on a sample of ``records``.
 
     ``embeddings`` are the stored rows (fp16 or fp32) matching ``records``; ``index`` holds them on the device.
+    Variants are synthesized in ``workers`` decode processes (see ``run_pipeline``); each device batch holds the
+    variants of about ``batch_size // len(variants)`` images, so it stays near ``batch_size`` arrays.
     """
     unknown = [v for v in variants if v not in VARIANTS]
     if unknown:
@@ -114,32 +129,32 @@ def calibrate(
     result.series["nearest-other"] = nearest_other_distances(index, rows)
 
     per_variant: dict[str, list[float]] = {v: [] for v in variants}
-    pending: list[tuple[str, int, Preprocessed]] = []  # (variant, row, preprocessed)
+    row_of = {records[row].id: row for row in rows}
+    finished: set[int] = set()
 
-    def flush() -> None:
-        if not pending:
-            return
-        out = encoder.encode_images([p for _, _, p in pending])
-        for (variant, row, _), emb in zip(pending, out):
-            per_variant[variant].append(float(np.linalg.norm(emb - embeddings[row].astype(np.float32))))
-        pending.clear()
+    def submit(per_image: list[list[Preprocessed]]) -> PendingBatch:
+        return encoder.submit([p for arrays in per_image for p in arrays])
 
-    for row in rows:
-        path = records[row].file(roots)
-        try:
-            with PIL.Image.open(path) as img:
-                base = img.convert("RGB")
-        except Exception as e:  # noqa: BLE001 - a broken file only drops one sample
-            logger.warning("Skipping %s: %s", path, e)
-            result.skipped.append(records[row].path)
-        else:
+    def finish(batch: list[ImageRecord], pending: PendingBatch) -> None:
+        out = iter(encoder.collect(pending))
+        for record in batch:
+            row = row_of[record.id]
+            finished.add(row)
+            stored = embeddings[row].astype(np.float32)
             for v in variants:
-                pending.append((v, row, encoder.preprocess(VARIANTS[v](base))))
-                if len(pending) >= batch_size:
-                    flush()
-        if progress is not None:
-            progress(1)
-    flush()
+                per_variant[v].append(float(np.linalg.norm(next(out) - stored)))
+
+    run_pipeline(
+        roots,
+        [records[row].item for row in rows],
+        _VariantPreprocess(encoder.get_preprocessor(), variants),
+        submit,
+        finish,
+        batch_size=max(1, batch_size // len(variants)),
+        workers=workers,
+        progress=progress,
+    )
+    result.skipped = [records[row].path for row in rows if row not in finished]  # unreadable: logged by the pipeline
     for v in variants:
         result.series[v] = np.asarray(per_variant[v], dtype=np.float32)
     return result

@@ -14,13 +14,27 @@ def _records(*names):
     return [ImageRecord(n, 0.0, 1, 1, 1, "JPEG") for n in names]
 
 
+class StubPreprocess:
+    """Picklable for the pipeline's worker processes: the image resized to 4x4, as (16, 3) RGB."""
+
+    def __call__(self, img):
+        return np.asarray(img.convert("RGB").resize((4, 4)), dtype=np.float32).reshape(-1, 3)
+
+
 class StubEncoder:
     """Embedding = mean RGB of the (resized) image, so variants land close to the original."""
 
     model_id = "stub"
+    preprocess = StubPreprocess()
 
-    def preprocess(self, img):
-        return np.asarray(img.resize((4, 4)), dtype=np.float32).reshape(-1, 3)
+    def get_preprocessor(self):
+        return self.preprocess
+
+    def submit(self, preprocessed):
+        return self.encode_images(preprocessed)
+
+    def collect(self, pending):
+        return pending
 
     def encode_images(self, preprocessed):
         return np.stack([p.mean(axis=0) for p in preprocessed]).astype(np.float32)
@@ -71,6 +85,7 @@ class DistanceTests(unittest.TestCase):
                 seed=0,
                 variants=("jpeg90", "half"),
                 batch_size=3,
+                workers=2,
             )
             self.assertEqual(result.skipped, ["broken.png"])
             self.assertEqual(set(result.series), {"nearest-other", "jpeg90", "half"})

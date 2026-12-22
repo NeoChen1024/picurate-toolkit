@@ -79,7 +79,8 @@ keeps, and is never re-derived: a human decision is only replaced by another one
   handful of files by hand.
 * `calibrate`: `-s, --samples` (default 200) images are drawn with `--seed` (default 0), so an unchanged directory
   gives the same sample again (not promised across versions). `--variants` picks the lossy copies to synthesize
-  (`jpeg90`, `jpeg75`, `webp80`, `half`, `quarter`); `-t` may be repeated to see what several thresholds would catch.
+  (`jpeg90`, `jpeg75`, `webp80`, `half`, `quarter`), synthesized in the same `-j` decoder processes `update` uses; `-t` may
+  be repeated to see what several thresholds would catch.
   The suggestion is the largest variant distance rounded up, provided it is below the nearest different image.
 * `--pixel-check/--no-pixel-check` (default on): compare the pixels of every pair within the threshold. A group is
   only decided automatically when every pair differs by compression alone, so an edited or revised copy goes to a

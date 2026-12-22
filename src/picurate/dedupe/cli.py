@@ -57,7 +57,7 @@ model_options = _options(
         "--compile",
         "compile_",
         is_flag=True,
-        help="torch.compile the model (dynamic shapes, 20-30 s warm-up).",
+        help="torch.compile the transformer blocks (dynamic shapes, a few seconds of warm-up).",
     ),
     click.option(
         "--seq-len",
@@ -78,7 +78,7 @@ update_options = _options(
         type=int,
         default=None,
         help="Image decoder processes, 2x this many reads are kept in flight (default: number of CPUs; raise it on network/slow storage). "
-        "Independent of --batch-size. Also the number of pixel-check processes.",
+        "Independent of --batch-size. Also the number of pixel-check processes and of calibrate's variant synthesizers.",
     ),
     click.option(
         "--force-update",
@@ -711,6 +711,7 @@ def calibrate_cmd(
                 seed=seed,
                 variants=variant_names,
                 batch_size=batch_size,
+                workers=workers,
                 progress=progress,
             )
         index.release()
