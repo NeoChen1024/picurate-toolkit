@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use crate::ops::{
     AttentionMask, LinearWeight, apply_rope_row, attention_online, attention_scratch_len,
     gelu_mul_in_place, linear, rms_norm, rms_norm_add_into, rms_norm_add_scaled_into,
-    rms_norm_in_place, scatter_heads_row_major, with_attention_workspace,
+    rms_norm_in_place, with_attention_workspace,
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -50,6 +50,17 @@ struct RopeTable {
     cos: Vec<f32>,
     sin: Vec<f32>,
     half_dim: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TextAttentionJob {
+    head: usize,
+    start: usize,
+    end: usize,
+    qb: usize,
+    qcount: usize,
+    key_lo: usize,
+    key_hi: usize,
 }
 
 fn build_rope_table(seq_len: usize, head_dim: usize, theta: f32) -> RopeTable {
@@ -673,7 +684,8 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
         let mut ple_layer = vec![0.0f32; total * per];
         let mut ple_gate = vec![0.0f32; total * per];
         const QUERY_BLOCK: usize = 32;
-        let mut attn_head_out = Vec::new();
+        let mut attention_jobs: Vec<TextAttentionJob> = Vec::new();
+        let mut attention_job_out = Vec::new();
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
             let attention = &layer.attention;
@@ -760,98 +772,115 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                 rope,
             );
 
-            attn_head_out.resize(q_heads * total * head_dim, 0.0);
-            let process_head = |head: usize, head_out: &mut [f32]| {
-                head_out.fill(0.0);
-                let kv_head = head / group_size;
-                let q_head_offset = head * head_dim;
-                let kv_head_offset = kv_head * head_dim;
+            attention_jobs.clear();
+            for &(start, end) in sequence_ranges {
+                let row_len = end - start;
+                let sequence_positions = &positions[start..end];
+                let mut qb = 0usize;
+                while qb < row_len {
+                    let qcount = (row_len - qb).min(QUERY_BLOCK);
+                    let (key_lo, key_hi) = match attention.kind {
+                        LayerKind::Full => (0usize, row_len),
+                        LayerKind::Sliding => {
+                            let min_pos = sequence_positions[qb];
+                            let max_pos = sequence_positions[qb + qcount - 1];
+                            let lower = min_pos.saturating_sub(cfg.sliding_window);
+                            let upper = max_pos.saturating_add(cfg.sliding_window);
+                            let lo = sequence_positions.partition_point(|&pos| pos < lower);
+                            let hi = sequence_positions.partition_point(|&pos| pos <= upper);
+                            (lo, hi.max(lo))
+                        }
+                    };
+                    for head in 0..q_heads {
+                        attention_jobs.push(TextAttentionJob {
+                            head,
+                            start,
+                            end,
+                            qb,
+                            qcount,
+                            key_lo,
+                            key_hi,
+                        });
+                    }
+                    qb += qcount;
+                }
+            }
+            let block_elems = QUERY_BLOCK * head_dim;
+            attention_job_out.resize(attention_jobs.len() * block_elems, 0.0);
+            let process_job = |job: &TextAttentionJob, out: &mut [f32]| {
+                if job.key_hi == job.key_lo {
+                    out[..job.qcount * head_dim].fill(0.0);
+                    return;
+                }
+                let kv_head_offset = (job.head / group_size) * head_dim;
+                let q_head_offset = job.head * head_dim;
                 with_attention_workspace(|workspace| {
                     let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
                     if workspace.scratch.len() < scratch_len {
                         workspace.scratch.resize(scratch_len, 0.0);
                     }
                     let scratch = &mut workspace.scratch[..scratch_len];
-                    for &(start, end) in sequence_ranges {
-                        let row_len = end - start;
-                        let sequence_positions = &positions[start..end];
-                        let mut qb = 0usize;
-                        while qb < row_len {
-                            let qcount = (row_len - qb).min(QUERY_BLOCK);
-                            let (key_lo, key_hi) = match attention.kind {
-                                LayerKind::Full => (0usize, row_len),
-                                LayerKind::Sliding => {
-                                    let min_pos = sequence_positions[qb];
-                                    let max_pos = sequence_positions[qb + qcount - 1];
-                                    let lower = min_pos.saturating_sub(cfg.sliding_window);
-                                    let upper = max_pos.saturating_add(cfg.sliding_window);
-                                    let lo = sequence_positions.partition_point(|&pos| pos < lower);
-                                    let hi =
-                                        sequence_positions.partition_point(|&pos| pos <= upper);
-                                    (lo, hi.max(lo))
-                                }
-                            };
-                            let key_count = key_hi.saturating_sub(key_lo);
-                            if key_count == 0 {
-                                qb += qcount;
-                                continue;
-                            }
-                            let q_start = (start + qb) * q_dim;
-                            let k_start = (start + key_lo) * kv_dim;
-                            let v_start = (start + key_lo) * kv_dim;
-                            let sliding = attention.kind == LayerKind::Sliding;
-                            let mask = AttentionMask {
-                                valid: key_valid.map(|mask| &mask[start + key_lo..start + key_hi]),
-                                q_positions: sliding
-                                    .then_some(&sequence_positions[qb..qb + qcount]),
-                                k_positions: sliding.then_some(&sequence_positions[key_lo..key_hi]),
-                                window: sliding.then_some(cfg.sliding_window),
-                            };
-                            attention_online(
-                                &q[q_start..end * q_dim],
-                                q_dim,
-                                q_head_offset,
-                                &k[k_start..(start + key_hi) * kv_dim],
-                                kv_dim,
-                                kv_head_offset,
-                                &v[v_start..(start + key_hi) * kv_dim],
-                                kv_dim,
-                                kv_head_offset,
-                                head_dim,
-                                qcount,
-                                key_count,
-                                1.0,
-                                mask,
-                                &mut head_out[(start + qb) * head_dim..end * head_dim],
-                                head_dim,
-                                0,
-                                scratch,
-                            );
-                            qb += qcount;
-                        }
-                    }
+                    let q_start = (job.start + job.qb) * q_dim;
+                    let k_start = (job.start + job.key_lo) * kv_dim;
+                    let v_start = (job.start + job.key_lo) * kv_dim;
+                    let sequence_positions = &positions[job.start..job.end];
+                    let sliding = attention.kind == LayerKind::Sliding;
+                    let mask = AttentionMask {
+                        valid: key_valid
+                            .map(|mask| &mask[job.start + job.key_lo..job.start + job.key_hi]),
+                        q_positions: sliding
+                            .then_some(&sequence_positions[job.qb..job.qb + job.qcount]),
+                        k_positions: sliding.then_some(&sequence_positions[job.key_lo..job.key_hi]),
+                        window: sliding.then_some(cfg.sliding_window),
+                    };
+                    attention_online(
+                        &q[q_start..job.end * q_dim],
+                        q_dim,
+                        q_head_offset,
+                        &k[k_start..(job.start + job.key_hi) * kv_dim],
+                        kv_dim,
+                        kv_head_offset,
+                        &v[v_start..(job.start + job.key_hi) * kv_dim],
+                        kv_dim,
+                        kv_head_offset,
+                        head_dim,
+                        job.qcount,
+                        job.key_hi - job.key_lo,
+                        1.0,
+                        mask,
+                        out,
+                        head_dim,
+                        0,
+                        scratch,
+                    );
                 });
             };
-            let head_chunk_len = total * head_dim;
-            if crate::runtime::threads() > 1 && total >= 32 && q_heads >= 2 {
+            if crate::runtime::threads() > 1 && total >= 32 && attention_jobs.len() > 1 {
                 crate::runtime::install(|| {
-                    attn_head_out
-                        .par_chunks_mut(head_chunk_len)
-                        .enumerate()
-                        .for_each(|(head, head_out)| process_head(head, head_out));
+                    attention_jobs
+                        .par_iter()
+                        .zip(attention_job_out.par_chunks_mut(block_elems))
+                        .for_each(|(job, out)| process_job(job, out));
                 });
             } else {
-                for (head, head_out) in attn_head_out.chunks_exact_mut(head_chunk_len).enumerate() {
-                    process_head(head, head_out);
+                for (job, out) in attention_jobs
+                    .iter()
+                    .zip(attention_job_out.chunks_exact_mut(block_elems))
+                {
+                    process_job(job, out);
                 }
             }
-            scatter_heads_row_major(
-                &attn_head_out,
-                q_heads,
-                total,
-                head_dim,
-                &mut attn_out[..total * q_dim],
-            );
+            for (job_index, job) in attention_jobs.iter().enumerate() {
+                let chunk =
+                    &attention_job_out[job_index * block_elems..(job_index + 1) * block_elems];
+                for row in 0..job.qcount {
+                    let dst_token = job.start + job.qb + row;
+                    let dst_start = dst_token * q_dim + job.head * head_dim;
+                    let src_start = row * head_dim;
+                    attn_out[dst_start..dst_start + head_dim]
+                        .copy_from_slice(&chunk[src_start..src_start + head_dim]);
+                }
+            }
 
             linear(
                 &attn_out[..total * q_dim],
