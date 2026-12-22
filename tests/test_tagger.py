@@ -324,7 +324,7 @@ class UpdateExportTests(unittest.TestCase):
             # a different floor is a different binding, and caption thresholds below it are refused
             r = runner.invoke(cli, ["update", project_dir, "--score-floor", "0.5", "-f"] + model, catch_exceptions=False)
             self.assertEqual(r.exit_code, 0, r.output)
-            r = runner.invoke(cli, ["captions", project_dir, "-t", "0.1"])
+            r = runner.invoke(cli, ["configure", project_dir, "-t", "0.1"])
             self.assertNotEqual(r.exit_code, 0)
             self.assertIn("0.5", r.output)
             r = runner.invoke(cli, ["update", project_dir, "--score-floor", "0", "-f"] + model, catch_exceptions=False)
@@ -335,7 +335,7 @@ class UpdateExportTests(unittest.TestCase):
                 run_out, exp_out = os.path.join(tmp, f"run_{style}.json"), os.path.join(tmp, f"exp_{style}.json")
                 caption = ["--style", style, "-t", "0.3", "--artist-threshold", "0.3"]
                 runner.invoke(cli, ["run", image_dir, "-o", run_out] + model + caption, catch_exceptions=False)
-                r = runner.invoke(cli, ["captions", project_dir, "--preview", "0"] + caption, catch_exceptions=False)
+                r = runner.invoke(cli, ["configure", project_dir, "--preview", "0"] + caption, catch_exceptions=False)
                 self.assertEqual(r.exit_code, 0, r.output)
                 r = runner.invoke(cli, ["export", project_dir, "-o", exp_out], catch_exceptions=False)
                 self.assertEqual(r.exit_code, 0, r.output)
@@ -353,7 +353,7 @@ class UpdateExportTests(unittest.TestCase):
                 self.assertEqual(f.read(), "hand made\n")
             with open(os.path.join(image_dir, "1.txt")) as f:
                 sdxl = f.read()
-            runner.invoke(cli, ["captions", project_dir, "--style", "anima", "--preview", "0"], catch_exceptions=False)
+            runner.invoke(cli, ["configure", project_dir, "--style", "anima", "--preview", "0"], catch_exceptions=False)
             runner.invoke(cli, ["export", project_dir], catch_exceptions=False)
             with open(os.path.join(image_dir, "1.txt")) as f:
                 self.assertNotEqual(f.read(), sdxl)

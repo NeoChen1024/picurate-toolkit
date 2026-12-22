@@ -2,7 +2,7 @@
 
 * ``run``: tag a directory and write captions next to its images in one go (no database).
 * ``update``: tag a project's images into its ``tags.sqlite``; resumable, incremental by mtime.
-* ``captions``: record how the project's captions are rendered from the scores and combined with imported ones.
+* ``configure``: record how the project's captions are rendered from the scores and combined with imported ones.
 * ``export``: write the project's captions next to the source images (or into one JSON file).
 """
 
@@ -311,7 +311,7 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
 
     Caption files are written as each batch finishes, each under a temporary name renamed into place, so after an
     interruption '--existing skip' carries on and no caption is left half-written. A JSON output is only written at
-    the end. For a project, use 'update', 'captions' and 'export'.
+    the end. For a project, use 'update', 'configure' and 'export'.
     """
     setup_logging(verbose)
     options = _render_options(kw)
@@ -377,7 +377,8 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
     Images that are excluded (a duplicate a decided group does not keep, excluded by a person, in the trash) or
     missing are not tagged; their rows are kept, and rows of images no longer in the project are dropped. Every batch
     is committed as it finishes, and images whose modification time matches their row are skipped, so an interrupted
-    update (Ctrl-C, crash, power loss) resumes where it stopped when run again.
+    update (Ctrl-C, crash, power loss) resumes where it stopped when run again. How the captions are rendered from
+    the scores is set with 'configure', not here.
     """
     setup_logging(verbose)
     project = _project(project_dir)
@@ -438,7 +439,7 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
         logger.info("Stored %d images; %d in the database", stored, len(store))
 
 
-@cli.command()
+@cli.command("configure")
 @project_dir_arg
 @render_options
 @click.option(
@@ -452,7 +453,7 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
 @click.option("--preview", type=click.IntRange(0), default=5, show_default=True, help="Show the captions of this many images.")
 @verbose_option
 @click.pass_context
-def captions(ctx: click.Context, project_dir: str, combine: str, preview: int, verbose: bool, **kw) -> None:
+def configure(ctx: click.Context, project_dir: str, combine: str, preview: int, verbose: bool, **kw) -> None:
     """Record how the captions of the project at PROJECT_DIR are rendered from its tag scores and combined with
     imported captions, and show a few. No model, no GPU: the captions follow right away, in the editor and its export
     too, except where a person edited them.

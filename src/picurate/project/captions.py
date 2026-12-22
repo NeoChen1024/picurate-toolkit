@@ -1,6 +1,6 @@
 """Captions combined on read: the imported caption and the one rendered from the project's tag scores.
 
-``picurate-tag update`` writes ``tags.sqlite`` in the project and ``picurate-tag captions`` records there how its
+``picurate-tag update`` writes ``tags.sqlite`` in the project and ``picurate-tag configure`` records there how its
 captions are rendered (style, thresholds, ...) and combined with an imported caption:
 
 * ``skip``: the imported caption if there is one, else the tags;

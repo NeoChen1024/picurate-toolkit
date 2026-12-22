@@ -54,6 +54,9 @@ class Tagger:
         self.model_id = model_identity(model, revision)
         self.batch_size = batch_size
         self.compiled = compile
+        if device.startswith("cuda") and self.tdtype == torch.float32:
+            # TF32 matmuls: the tagger's probabilities tolerate it (fp16 is the default here), unlike dedupe's distances.
+            torch.set_float32_matmul_precision("high")
         logger.info("Loading tagger %s on %s (%s%s)", model, device, dtype, ", compiled" if compile else "")
         loaded = load_model(model, revision=revision, device=device, dtype=self.tdtype)
         self.model = loaded.model

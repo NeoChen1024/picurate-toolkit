@@ -73,7 +73,7 @@ library --trash-dir trash` moves what the library already has. Details: [dedupli
 ```shell
 picurate-tag run dataset --style anima --prefix "masterpiece, best quality"   # a plain directory, in one go
 picurate-tag update library                                                   # or a project: scores into it...
-picurate-tag captions library --style sdxl --combine merge                    # ...captions from them, no GPU
+picurate-tag configure library --style sdxl --combine merge                   # ...captions from them, no GPU
 picurate-tag export library                                                   # .txt next to the images, if wanted
 ```
 

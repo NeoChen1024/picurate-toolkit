@@ -15,7 +15,7 @@ Layout:
 * ``sidecars``: the BLAKE3 of the caption ``export`` last wrote next to each image, so the next export knows the file
   is its own and may replace it.
 
-The caption options (``picurate-tag captions``) are kept in ``meta`` as ``caption_options``; they are not part of the
+The caption options (``picurate-tag configure``) are kept in ``meta`` as ``caption_options``; they are not part of the
 binding and survive a rebind. The project reads the database (:mod:`picurate.project.captions`) without writing it.
 
 Each batch is written in one transaction (image rows and their scores together), so an interrupted update leaves only
@@ -186,7 +186,7 @@ class TagDB:
             self._set_meta({**wanted, "category_thresholds": json.dumps(vocab.thresholds)})
 
     def caption_options(self) -> dict | None:
-        """What ``picurate-tag captions`` recorded: ``{"options": CaptionOptions JSON, "combine": mode}``."""
+        """What ``picurate-tag configure`` recorded: ``{"options": CaptionOptions JSON, "combine": mode}``."""
         value = self.get_meta(CAPTION_OPTIONS)
         return None if value is None else json.loads(value)
 

@@ -25,7 +25,7 @@ the options needs no GPU.
 
 ```shell
 picurate-tag update library                                          # GPU; Ctrl-C any time, rerun to resume
-picurate-tag captions library --style anima --combine merge --prefix "masterpiece"   # CPU, shows a few captions
+picurate-tag configure library --style anima --combine merge --prefix "masterpiece"  # CPU, shows a few captions
 picurate-tag export library -n                                       # .txt next to the source images
 ```
 
@@ -35,7 +35,7 @@ It commits every batch as it finishes and skips images whose mtime matches their
 (Ctrl-C, crash, power loss) loses at most the batch on the GPU. Rows of excluded and missing images are kept; rows of
 images no longer in the project are dropped.
 
-`captions` records the caption options (every option of `run` that shapes the caption) and how the result is
+`configure` records the caption options (every option of `run` that shapes the caption) and how the result is
 combined with an image's imported caption:
 
 | `--combine` | with an imported caption | without one |
@@ -45,7 +45,7 @@ combined with an image's imported caption:
 | `append` | the imported caption, then the tags it lacks, compared exactly (sd-scripts' `--append_tags`) | the tags |
 | `merge` | the same, compared like the editor's duplicate highlighting (case, underscores, escapes ignored) | the tags |
 
-The options given replace the recorded ones (left out: the defaults); without any, `captions` only shows them.
+The options given replace the recorded ones (left out: the defaults); without any, `configure` only shows them.
 Thresholds below the database's score floor are refused. A caption a person edited in the editor always wins; an
 image without scores keeps its imported caption. When an image changed after it was tagged (as `picurate-project
 sync` records), its old scores are still used, and the editor and `export` warn until `update` re-tags it. Captions
@@ -88,7 +88,7 @@ Tables `meta`, `tags(id, name, category)`, `images(id, item, source_id, path, mt
 and `scores(image_id, tag_id, prob)`; `item` is the [item ID](project.md#sources-and-identity), and the small integer
 `id` keeps the score rows short. Every tag scoring at least `--score-floor` (default 0.05) is kept, plus all
 ratings: about 60 rows per image. `sidecars(item, digest)` holds the BLAKE3 of the caption file `export` last wrote
-for each image, and `meta` the options `captions` recorded. The database is bound to the model revision, dtype and
+for each image, and `meta` the options `configure` recorded. The database is bound to the model revision, dtype and
 floor, like the embedding database is to its model; a mismatch, or a database of another schema version, is refused
 unless `update -f` rebuilds it (keeping the caption options).
 
@@ -96,5 +96,6 @@ unless `update -f` rebuilds it (keeping the caption options).
 
 The network is reimplemented in `src/picurate/tagger/model.py` without `trust_remote_code`, pinned to a verified
 checkpoint revision; fp32 outputs match the checkpoint's own code to 2e-6. Rotary position embeddings are kept in
-fp32, so fp16 (the default on CUDA) stays within ~1e-3 of fp32. `--compile` compiles one static shape, padding the
-last batch: about 50% faster, roughly 14 img/s on an RTX 4080-class GPU, and about 1 GiB of VRAM at batch 1.
+fp32, so fp16 (the default on CUDA) stays within ~1e-3 of fp32. Explicit fp32 on CUDA lets matmuls use TF32
+(`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--compile` compiles one static shape,
+padding the last batch: about 50% faster, roughly 14 img/s on an RTX 4080-class GPU, and about 1 GiB of VRAM at batch 1.
