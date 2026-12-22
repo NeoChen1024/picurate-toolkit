@@ -523,10 +523,11 @@ class Trainer:
             for p in self.model.parameters():
                 if not p.requires_grad and p is not self.model.scale and p is not self.model.bias:
                     p.data = p.data.to(self.dtype)  # frozen: nothing updates them, store them as autocast computes
-        # Compiled forwards are kept apart from the model, so parameter names (and checkpoints) stay the same.
+        # The image tower compiles its blocks in place; the text tower's compiled forward is kept apart from the
+        # model, so parameter names (and checkpoints) stay the same.
         self.image_forward, self.text_forward = self.model.image, self.model.text
         if config.model.compile:
-            self.image_forward = torch.compile(self.model.image)
+            self.model.image.compile_blocks()
             if self.model.text is not None:
                 self.text_forward = torch.compile(self.model.text)
         self.image_trained = any(p.requires_grad for p in self.model.image.parameters())

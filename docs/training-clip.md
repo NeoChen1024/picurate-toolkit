@@ -49,14 +49,13 @@ search model is free to lose the detail sensitivity the deduper needs.
   keep; its only metric is the variant/different gap on held-out groups.
 * Framework: no `transformers`, no timm. Both towers are ours (`picurate.common.siglip_image` and `siglip_text`),
   built from the one `google/siglip2-so400m-patch16-naflex` checkpoint. The image tower keeps timm's parameter names
-  and computes the same function as timm's `naflexvit_so400m_patch16_siglip.v2_webli` (checked bit-exact on real
-  images in FP32 and bf16), so a trained tower is in the layout the deduper loads. The position embedding is
-  resampled bicubically as timm does (the official code uses bilinear). Attention runs on flash-attn's
+  and follows Google's official implementation (position embedding and image preprocessing resampled bilinearly with
+  antialiasing), so a trained tower is in the layout the deduper loads. Attention runs on flash-attn's
   variable-length kernels when the package is installed (`model.attention = "flash"`, the default then): the valid
   patches of a batch are packed into one sequence, so padding costs nothing and no mask is needed. Without it
   (`"sdpa"`), the padded batch is masked in PyTorch's `scaled_dot_product_attention`, which then cannot use its
   flash kernel.
-* Preprocessing at training time must match inference: aspect ratio kept, bicubic, mean/std 0.5, the same patch
+* Preprocessing at training time must match inference: aspect ratio kept, bilinear, mean/std 0.5, the same patch
   budget (`--seq-len`, 1024 by default). A tower trained on 256-patch inputs and evaluated at 1024 is a different
   model.
 
@@ -150,7 +149,8 @@ archives are counted and skipped.
 and compares archive sizes with their listings, ids and tags with the tables, before anything is imported.
 
 Written for konachan_full (319k posts, 875 GB of originals, 2 Mpx median); the sister datasets with the same table
-columns should import the same way but have not been tried. Stored, a konachan image takes about 460 KiB.
+columns should import the same way but have not been tried. Stored, a konachan image takes about 460 KiB; konachan_full
+on top of cagliostrolab-860k-ordered makes a pack of 1.19 million images, 455 GiB and 269k tags.
 
 ## Training batches
 
@@ -159,7 +159,7 @@ same batches bit for bit: from any pack built from the same dataset (images are 
 order parallel encoding stored them), at any number of loader workers, and when resuming mid-epoch. Each sample is
 drawn from a generator seeded by the seed, the epoch and a hash of the image's key; outside the code, this rests on
 the versions of Pillow, libwebp, libjpeg and numpy. Images go to the model as uint8 patches, preprocessed exactly as
-the deduper does (aspect ratio kept, bicubic, at most `--seq-len` patches; `picurate.common.siglip_image.to_patches`) and
+the deduper does (aspect ratio kept, bilinear, at most `--seq-len` patches; `picurate.common.siglip_image.to_patches`) and
 normalized on the GPU. The held-out split hashes the keys, the smallest key of a group of identical images deciding
 for the group, so it depends neither on the seed nor on the stored bytes.
 
@@ -210,10 +210,11 @@ anyway). Checkpoints hold the FP32 weights either way, so a run can switch `offl
 for 16 GiB GPUs, where the 16.9 GiB of weights, gradients and AdamW state of both towers do not fit at all, and for
 leaving a larger card's memory to the desktop; an 8 GiB card is better served by frozen blocks or LoRA, since it has
 neither the room for micro-batches beyond one or two nor the compute for an epoch in reasonable time.
-`model.compile` compiles the towers' forward passes: on an RTX 4080-class GPU dedupe steps are 12-14% faster and
-search steps 5%, for 0.7 GiB more memory and one to three minutes of compiling, once each for training, GradCache's
-gradient-free pass and evaluation (the position-embedding resampling, done per distinct patch grid in the batch,
-still splits the image tower into several graphs). The
+`model.compile` compiles the image tower's transformer blocks and the text tower's forward pass. Only the image
+tower's blocks are compiled, since the position-embedding resampling groups images by patch grid in Python and would
+split the graph and recompile it for every new mix of grids; the 27 blocks share one compiled graph with dynamic
+shapes. On an RTX 4080-class GPU dedupe steps at a batch of 8 are 10% faster for a few seconds of compiling and no
+extra memory. The
 logit scale and bias start from the checkpoint's (search) or SigLIP's initial log 10 and -10 (dedupe: image-image
 similarities are distributed differently from image-text ones) and are learned at their own rate.
 

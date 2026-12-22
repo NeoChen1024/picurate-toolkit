@@ -121,7 +121,7 @@ class Runner:
         self.device = device
         self.micro = micro
         if compile:
-            model.image = torch.compile(model.image, dynamic=True)
+            model.image.compile_blocks()
             if model.text is not None:
                 model.text = torch.compile(model.text, dynamic=True)
 
@@ -218,7 +218,7 @@ def report(result: dict | None, batch: int) -> None:
 @click.option(
     "--seq-len", type=click.IntRange(16), default=1024, show_default=True, help="Image patches per image (the NaFlex budget)."
 )
-@click.option("--compile", is_flag=True, help="torch.compile the step's forward (dynamic shapes).")
+@click.option("--compile", is_flag=True, help="torch.compile the image tower's blocks and the text tower (dynamic shapes).")
 @click.option(
     "--attention",
     type=click.Choice(ATTENTIONS),

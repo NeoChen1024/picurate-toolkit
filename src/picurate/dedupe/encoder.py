@@ -45,7 +45,7 @@ Preprocessed = tuple[np.ndarray, np.ndarray]
 
 
 class _NaFlexPreprocess:
-    """PIL -> ``(patches, coords)``: the image resized (aspect ratio kept, bicubic) to at most ``seq_len`` patches,
+    """PIL -> ``(patches, coords)``: the image resized (aspect ratio kept, bilinear) to at most ``seq_len`` patches,
     normalized to [-1, 1] in FP32 as SigLIP was trained (then cast to ``dtype``) and patchified to ``(N, 16*16*3)``,
     plus ``(N, 2)`` int32 (row, column) patch coordinates. Picklable for worker processes."""
 
@@ -80,7 +80,8 @@ class CLIPImageEncoder:
     makes the stored fp16 embeddings lossless: every value the model emits is already an fp16 number.
 
     The workers deliver fully preprocessed arrays and ``submit`` only pads, pins, copies and runs. ``compile=True``
-    wraps the forward in ``torch.compile(dynamic=True)``, so batches of any size share one graph (20-30 s warm-up).
+    compiles the transformer blocks (``ImageTower.compile_blocks``) with dynamic shapes, so batches of any size and
+    any mix of patch grids share one graph.
     """
 
     def __init__(
@@ -117,7 +118,9 @@ class CLIPImageEncoder:
         # Embeddings depend on the patch budget, so it is part of the identity a database is bound to.
         self.model_id = f"{name}@{seq_len}"
         self.preprocess = _NaFlexPreprocess(seq_len, self.array_dtype)
-        self._forward = torch.compile(self.model, dynamic=True) if compile else self.model
+        if compile:
+            self.model.compile_blocks()
+        self._forward = self.model
 
     def get_preprocessor(self) -> _NaFlexPreprocess:
         """The full PIL -> numpy preprocessing, picklable so worker processes can run it. Its output is what

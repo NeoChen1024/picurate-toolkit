@@ -104,8 +104,8 @@ GNU GPL version 3 or later; see [LICENSE](LICENSE).
 
 ## Credits
 
-* Google's SigLIP2 for the image and text embeddings; the towers follow timm's
-  [NaFlex ViT](https://github.com/huggingface/pytorch-image-models) layout.
+* Google's SigLIP2 for the image and text embeddings; the towers follow the official
+  [SigLIP 2 NaFlex](https://huggingface.co/google/siglip2-so400m-patch16-naflex) implementation.
 * [PixAI](https://huggingface.co/pixai-labs/pixai-tagger-v1.0) for the tagger.
 * [Anima](https://huggingface.co/circlestone-labs/Anima)'s prompt format and kohya's
   [sd-scripts](https://github.com/kohya-ss/sd-scripts) WD14 tagger, whose caption layouts `picurate-tag` follows.

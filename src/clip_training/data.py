@@ -5,7 +5,7 @@ same dataset (images are numbered in key order, not in the order parallel encodi
 loader workers, and when resuming mid-epoch. Each sample is drawn from a generator seeded by ``(seed, epoch, a hash
 of the image's key)``, an epoch's order by ``(seed, epoch)``. What it rests on outside this module: libwebp decoding
 the same pixels, Pillow resizing and libjpeg/libwebp compressing alike (their versions), and numpy's generators.
-Images reach the model as SigLIP2 NaFlex input, exactly as the deduper preprocesses them (aspect ratio kept, bicubic resize to at most ``seq_len`` 16x16 patches), but as uint8
+Images reach the model as SigLIP2 NaFlex input, exactly as the deduper preprocesses them (aspect ratio kept, bilinear resize to at most ``seq_len`` 16x16 patches), but as uint8
 patches: :func:`to_device` normalizes them on the GPU, a quarter of the bytes of float32 over the bus.
 
 * ``search``: one image and a caption made up for it on the spot from its stored tags (:class:`CaptionMaker`).

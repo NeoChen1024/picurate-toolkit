@@ -1,11 +1,10 @@
-"""The SigLIP2 so400m NaFlex image tower, without timm or transformers.
+"""The SigLIP2 so400m NaFlex image tower, following Google's official implementation without timm or transformers.
 
-The network is timm's ``naflexvit_so400m_patch16_siglip.v2_webli`` (the ``vision_model`` of
-``google/siglip2-so400m-patch16-naflex``) with the same parameter names, so checkpoints trained on either load into
-the other: a linear patch embedding over 16x16 RGB patches, a learned 16x16 position embedding resampled to each
-image's patch grid (bicubically with antialiasing, as timm does; the official code resamples bilinearly), 27
-pre-LayerNorm blocks and a one-query attention pooling head. Images arrive as the deduper preprocesses them: a
-sequence of at most ``seq_len`` patches with their grid coordinates and a validity mask, padded to the same length.
+The network is the ``vision_model`` of ``google/siglip2-so400m-patch16-naflex`` with timm's parameter names, so
+checkpoints trained on either load into the other: a linear patch embedding over 16x16 RGB patches, a learned
+16x16 position embedding resampled bilinearly with antialiasing to each image's patch grid, 27 pre-LayerNorm blocks
+and a one-query attention pooling head. Images arrive as the deduper preprocesses them: a sequence of at most
+``seq_len`` patches with their grid coordinates and a validity mask, padded to the same length.
 
 Attention runs in one of two layouts. ``flash`` (flash-attn's variable-length kernels, when the package is installed)
 packs the valid patches of the batch into one sequence and attends within each image, so padding costs nothing and
@@ -71,10 +70,10 @@ def image_size_for_seq(height: int, width: int, seq_len: int = DEFAULT_SEQ_LEN, 
 
 def to_patches(image: PIL.Image.Image, seq_len: int = DEFAULT_SEQ_LEN) -> tuple[np.ndarray, np.ndarray]:
     """``(N, 16*16*3)`` uint8 patches and ``(N, 2)`` (row, column) coordinates of ``image``: resized to
-    :func:`image_size_for_seq` bicubically, patches row by row, each patch's pixels row by row, RGB. This is the
-    deduper's preprocessing (before normalization), the same as timm's NaFlex evaluation transform."""
+    :func:`image_size_for_seq` bilinearly, patches row by row, each patch's pixels row by row, RGB. This is the
+    deduper's preprocessing (before normalization), matching the official NaFlex image processor."""
     height, width = image_size_for_seq(image.height, image.width, seq_len)
-    pixels = np.asarray(image.convert("RGB").resize((width, height), PIL.Image.Resampling.BICUBIC))
+    pixels = np.asarray(image.convert("RGB").resize((width, height), PIL.Image.Resampling.BILINEAR))
     rows, columns = height // PATCH, width // PATCH
     patches = pixels.reshape(rows, PATCH, columns, PATCH, 3).transpose(0, 2, 1, 3, 4).reshape(rows * columns, -1)
     coords = np.stack(np.meshgrid(np.arange(rows), np.arange(columns), indexing="ij"), -1).reshape(-1, 2)
@@ -117,7 +116,9 @@ class _Layout:
         if kind == "flash":
             lengths = valid.sum(1, dtype=torch.int32)
             self.cu_seqlens = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
-            self.max_seqlen = int(lengths.max())
+            # flash-attn only sizes its launch grid by max_seqlen; the padded length is a bound that costs no host
+            # sync and does not change between batches, so compiled blocks are not specialized on it.
+            self.max_seqlen = valid.shape[1]
             self.cu_one = torch.arange(self.batch + 1, device=valid.device, dtype=torch.int32)
         else:
             self.mask = valid[:, None, None, :]  # (B, 1, 1, N): keys that may be attended
@@ -194,7 +195,7 @@ class Embeds(nn.Module):
             if (rows, columns) == tuple(table.shape[2:]):
                 resampled = table
             else:
-                resampled = F.interpolate(table.float(), size=(rows, columns), mode="bicubic", align_corners=False, antialias=True)
+                resampled = F.interpolate(table.float(), size=(rows, columns), mode="bilinear", align_corners=False, antialias=True)
             flat = resampled.flatten(2).transpose(1, 2)[0].to(x.dtype)  # (rows * columns, C)
             index = torch.as_tensor(images, device=x.device)
             keep = valid[index]
@@ -244,6 +245,17 @@ class ImageTower(nn.Module):
 
     def set_grad_checkpointing(self, enable: bool = True) -> None:
         self.grad_checkpointing = enable
+
+    def compile_blocks(self, **kwargs) -> None:
+        """``torch.compile`` the transformer blocks in place, with dynamic shapes unless ``kwargs`` say otherwise.
+
+        Only the blocks are compiled: the position-embedding resampling groups images by patch grid in Python and
+        the pooling head is small, so compiling the whole tower splits the graph and recompiles for every new mix of
+        grids until Dynamo gives up. The 27 blocks share one code object, so one compilation serves them all, and
+        parameter names stay unchanged (no ``_orig_mod`` prefix)."""
+        kwargs.setdefault("dynamic", True)
+        for block in self.blocks:
+            block.compile(**kwargs)
 
     def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         valid = batch["patch_valid"]

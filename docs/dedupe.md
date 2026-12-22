@@ -100,8 +100,10 @@ keeps, and is never re-derived: a human decision is only replaced by another one
 * `-b, --batch-size`: images per forward pass. The default model is compute bound already at 4.
 * `-j, --workers`: decoder processes (default: one per CPU). On network or spinning storage reads are the
   bottleneck, so more workers than CPUs helps there.
-* `--compile`: `torch.compile` the model with dynamic shapes, 20-30 s warm-up. No measurable gain today: the
-  position embedding is resampled per patch grid in the batch, which splits the graph.
+* `--compile`: `torch.compile` the transformer blocks with dynamic shapes, about 3 s of warm-up on an RTX 4080-class
+  GPU. Only the blocks are compiled: the position embedding is resampled per patch grid in Python, and compiling the
+  whole tower splits the graph there and recompiles it for every new mix of grids. The gain is small: the fused
+  LayerNorm, GELU and residual kernels save about 4% of GPU time, within noise once decoding and reads are counted.
 
 FP16 inference is not batch-invariant: the same image encoded in a different batch comes out up to ~0.04 away. That
 is far below the default threshold, but it is why near-identical files are not exactly zero apart.
@@ -188,14 +190,12 @@ others), and submits each batch to the GPU without waiting; a batch's result is 
 next one is queued. Memory is bounded by `2 * workers` arrays plus two batches.
 
 **Model.** Only the image tower is needed: SigLIP2 so400m NaFlex, our own implementation
-(`picurate.common.siglip_image`, the `vision_model` of `google/siglip2-so400m-patch16-naflex`; it computes exactly
-what timm's `naflexvit_so400m_patch16_siglip.v2_webli` does, whose name still identifies the model). NaFlex takes
+(`picurate.common.siglip_image`, the `vision_model` of `google/siglip2-so400m-patch16-naflex`, following Google's
+official implementation; `naflexvit_so400m_patch16_siglip.v2_webli` still identifies the model). NaFlex takes
 the image at its own aspect ratio, resized to at most `--seq-len` patches, so nothing is squashed or cropped; with
 flash-attn installed the valid patches of a batch are packed and attended without padding, otherwise padding is
-masked. That is what keeps lossy copies close: distance to the original / to the nearest different image is 0.5 /
-5.6 for a JPEG q90 re-save, 0.4 / 5.6 for a 50% downscale and 2.4 / 5.6 for a 25% one, against 0.7 / 8.7, 1.4 / 8.7
-and 4.3 / 8.7 for the fixed 512px SigLIP tower. The position embedding is resampled to the patch grid bicubically as timm does, where the
-official SigLIP2 code (and transformers) does it bilinearly: the stored embeddings are about 0.9 apart from the
-official ones (cosine ~0.98). Kept on purpose: lossy copies land slightly closer this way, and text queries against
-the stored embeddings still rank images the same. PE-Core towers are noticeably more sensitive to compression artifacts: a JPEG q90
-re-save lands 5 to 15 away from the original, overlapping with different pictures.
+masked. Images and the position embedding are resampled bilinearly with antialiasing, as in the official
+implementation. That is what keeps lossy copies close: distance to the original / to the nearest different image is
+0.5 / 5.6 for a JPEG q90 re-save, 0.4 / 5.6 for a 50% downscale and 2.4 / 5.6 for a 25% one, against 0.7 / 8.7,
+1.4 / 8.7 and 4.3 / 8.7 for the fixed 512px SigLIP tower. PE-Core towers are noticeably more sensitive to
+compression artifacts: a JPEG q90 re-save lands 5 to 15 away from the original, overlapping with different pictures.

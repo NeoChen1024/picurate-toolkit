@@ -1,16 +1,15 @@
 """The SigLIP2 so400m text tower, without transformers.
 
-It embeds text into the space of the image tower picurate-dedupe stores (timm's
-``naflexvit_so400m_patch16_siglip.v2_webli``, the same checkpoint as ``google/siglip2-so400m-patch16-naflex``). The
-network is a pre-LayerNorm transformer over a learned position embedding of 64, without an attention mask: texts are
-lowercased (the checkpoint's ``tokenizer.json`` does not do it, and cased queries rank images badly), tokenized with
-its Gemma tokenizer, ended with ``<eos>`` and padded with ``<pad>`` to exactly 64 tokens, and the hidden state of the
-last position (usually padding) goes through a linear head, as the model was trained. Only the ``text_model.*``
-tensors are read from the checkpoint (about 0.7 B parameters, 1.4 GiB in fp16).
+It embeds text into the space of the image tower picurate-dedupe stores (the ``vision_model`` of
+``google/siglip2-so400m-patch16-naflex``). The network is a pre-LayerNorm transformer over a learned position
+embedding of 64, without an attention mask: texts are lowercased (the checkpoint's ``tokenizer.json`` does not do it,
+and cased queries rank images badly), tokenized with its Gemma tokenizer, ended with ``<eos>`` and padded with
+``<pad>`` to exactly 64 tokens, and the hidden state of the last position (usually padding) goes through a linear
+head, as the model was trained. Only the ``text_model.*`` tensors are read from the checkpoint (about 0.7 B
+parameters, 1.4 GiB in fp16).
 
-The text tower was trained against image embeddings whose position embedding is resampled bilinearly; timm resamples
-it bicubically, so cosine similarities against the stored embeddings differ from the official ones by up to about
-0.014 (on SigLIP2's scale, where matches score 0.10-0.18 and unrelated images 0.02-0.06).
+The image tower resamples its position embedding and preprocesses images bilinearly with antialiasing, matching the
+official implementation the text tower was trained against.
 """
 
 from __future__ import annotations
