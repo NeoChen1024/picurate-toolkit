@@ -89,6 +89,7 @@ fn apply_axial_rope(
     rope_cos: &[f32],
     rope_sin: &[f32],
 ) {
+    let _profile = crate::profile::scope(crate::profile::Phase::Rope);
     let head_block = head_dim / 2;
     let y_offset = total_tokens * half_freqs;
     let row_width = heads * head_dim;

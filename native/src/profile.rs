@@ -18,9 +18,13 @@ pub enum Phase {
     LayerNorm = 5,
     Gelu = 6,
     LinearPack = 7,
+    Quantization = 8,
+    Rope = 9,
+    Residual = 10,
+    Preprocess = 11,
 }
 
-const PHASE_COUNT: usize = 8;
+const PHASE_COUNT: usize = 12;
 const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "linear",
     "attn_scores",
@@ -30,8 +34,16 @@ const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "layer_norm",
     "gelu",
     "linear_pack",
+    "quantize",
+    "rope",
+    "residual",
+    "preprocess",
 ];
 static NANOS: [AtomicU64; PHASE_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),

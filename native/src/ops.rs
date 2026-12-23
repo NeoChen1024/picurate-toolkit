@@ -22,10 +22,19 @@ struct QuantWorkspace {
 impl QuantWorkspace {
     fn resize(&mut self, rows: usize, in_dim: usize) {
         let padded_rows = rows.div_ceil(6) * 6;
-        self.q_x.clear();
-        self.q_x.resize(padded_rows * in_dim, 0);
-        self.scale_a.clear();
-        self.scale_a.resize(padded_rows, 0.0);
+        let q_len = padded_rows * in_dim;
+        if self.q_x.len() < q_len {
+            self.q_x.resize(q_len, 0);
+        } else {
+            self.q_x.truncate(q_len);
+        }
+        self.q_x[rows * in_dim..].fill(0);
+        if self.scale_a.len() < padded_rows {
+            self.scale_a.resize(padded_rows, 0.0);
+        } else {
+            self.scale_a.truncate(padded_rows);
+        }
+        self.scale_a[rows..].fill(0.0);
     }
 }
 
@@ -180,6 +189,7 @@ pub fn scatter_heads_row_major(
 
 /// `dst += src`, elementwise. Large vectors are split across the process worker pool.
 pub fn add_in_place(dst: &mut [f32], src: &[f32]) {
+    let _profile = crate::profile::scope(crate::profile::Phase::Residual);
     assert_eq!(dst.len(), src.len(), "add_in_place shape mismatch");
     if dst.is_empty() {
         return;
@@ -2512,25 +2522,64 @@ unsafe fn quantize_activation_rows(
     q_x: *mut u8,
     scale_a: *mut f32,
 ) {
+    use std::arch::x86_64::{
+        _mm_storeu_si128, _mm512_abs_ps, _mm512_add_epi32, _mm512_cvtps_epi32,
+        _mm512_cvtusepi32_epi8, _mm512_loadu_ps, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps,
+        _mm512_roundscale_ps, _mm512_set1_epi32, _mm512_set1_ps, _mm512_storeu_ps,
+    };
     unsafe {
-        let smooth = std::slice::from_raw_parts(smooth_inv, in_dim);
+        let zero = _mm512_set1_ps(0.0);
+        let min_q = _mm512_set1_ps(-127.0);
+        let max_q = _mm512_set1_ps(127.0);
+        let offset128 = _mm512_set1_epi32(128);
         for row in start_row..end_row {
-            let x_row = std::slice::from_raw_parts(x.add(row * in_dim), in_dim);
+            let x_row = x.add(row * in_dim);
+            let mut max_vec = zero;
+            let mut j = 0usize;
+            while j + 16 <= in_dim {
+                let xv = _mm512_loadu_ps(x_row.add(j));
+                let sv = _mm512_loadu_ps(smooth_inv.add(j));
+                let v = _mm512_mul_ps(xv, sv);
+                max_vec = _mm512_max_ps(max_vec, _mm512_abs_ps(v));
+                j += 16;
+            }
+            let mut lanes = [0.0f32; 16];
+            _mm512_storeu_ps(lanes.as_mut_ptr(), max_vec);
             let mut max_abs = 0.0f32;
-            for j in 0..in_dim {
-                let abs = (x_row[j] * smooth[j]).abs();
+            for value in lanes {
+                if value > max_abs {
+                    max_abs = value;
+                }
+            }
+            while j < in_dim {
+                let abs = (*x_row.add(j) * *smooth_inv.add(j)).abs();
                 if abs > max_abs {
                     max_abs = abs;
                 }
+                j += 1;
             }
             let scale = (max_abs / 127.0).max(1e-12);
             let inv = 1.0 / scale;
             *scale_a.add(row) = scale;
-            let dst = std::slice::from_raw_parts_mut(q_x.add(row * in_dim), in_dim);
-            for j in 0..in_dim {
-                let value = (x_row[j] * smooth[j] * inv).round_ties_even();
+            let inv_vec = _mm512_set1_ps(inv);
+            let dst = q_x.add(row * in_dim);
+            let mut j = 0usize;
+            while j + 16 <= in_dim {
+                let xv = _mm512_loadu_ps(x_row.add(j));
+                let sv = _mm512_loadu_ps(smooth_inv.add(j));
+                let v = _mm512_mul_ps(_mm512_mul_ps(xv, sv), inv_vec);
+                let clamped = _mm512_min_ps(_mm512_max_ps(v, min_q), max_q);
+                let rounded = _mm512_roundscale_ps::<8>(clamped);
+                let q = _mm512_add_epi32(_mm512_cvtps_epi32(rounded), offset128);
+                let bytes = _mm512_cvtusepi32_epi8(q);
+                _mm_storeu_si128(dst.add(j) as *mut std::arch::x86_64::__m128i, bytes);
+                j += 16;
+            }
+            while j < in_dim {
+                let value = (*x_row.add(j) * *smooth_inv.add(j) * inv).round_ties_even();
                 let quantized = value.clamp(-127.0, 127.0) as i32;
-                dst[j] = (quantized + 128) as u8;
+                *dst.add(j) = (quantized + 128) as u8;
+                j += 1;
             }
         }
     }
@@ -2692,23 +2741,37 @@ fn linear_int8_vnni_parts(
     let total_out: usize = specs.iter().map(|spec| spec.out_dim).sum();
     let work = rows.saturating_mul(in_dim).saturating_mul(total_out);
     let groups = rows.div_ceil(MR);
-    let panel_count = panels.len().max(1);
-    let ideal_bands = if threads > 1 {
-        ((((threads as f64) * (rows as f64)) / (total_out.max(1) as f64))
-            .sqrt()
-            .round() as usize)
-            .clamp(1, groups.max(1))
-    } else {
-        1
-    };
+    let parallel = threads > 1 && rows >= 12 && work >= 8_000_000;
     let max_rows_band = (768 * 1024 / in_dim.max(1)).max(MR * 2);
     let cache_bands = rows.div_ceil(max_rows_band).clamp(1, groups.max(1));
-    let row_bands = ideal_bands.max(cache_bands).clamp(1, groups.max(1));
-    let band_groups = groups.div_ceil(row_bands);
-    let band_count = groups.div_ceil(band_groups);
-    let n_chunks = threads.div_ceil(band_count).max(1).min(panel_count);
-    let panel_chunk = panel_count.div_ceil(n_chunks);
-    let n_chunks = panel_count.div_ceil(panel_chunk);
+    let (row_bands, n_chunks) = if parallel {
+        let r_min = cache_bands;
+        let r_max = groups.min(cache_bands.max(threads * 4));
+        let c_max = panels.len().min(threads).max(1);
+        let mut best: Option<(f64, u64, usize, usize)> = None;
+        for r in r_min..=r_max {
+            for c in 1..=c_max {
+                let tasks = r * c;
+                if tasks < threads || tasks > threads * 8 {
+                    continue;
+                }
+                let waves = tasks.div_ceil(threads);
+                let traffic = (c as u64) * (rows as u64) + (r as u64) * (total_out as u64);
+                let efficiency = ((waves * threads) as f64 / tasks as f64).max(1.0);
+                let score = traffic as f64 * efficiency;
+                let candidate = (score, traffic, r, c);
+                if best.is_none_or(|current| {
+                    score < current.0 - 1e-9
+                        || ((score - current.0).abs() <= 1e-9 && traffic < current.1)
+                }) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best.map_or((cache_bands, 1), |(_, _, r, c)| (r, c))
+    } else {
+        (1, 1)
+    };
     QUANT_WORKSPACE.with(|cell| {
         let mut workspace = cell.borrow_mut();
         workspace.resize(rows, in_dim);
@@ -2716,45 +2779,49 @@ fn linear_int8_vnni_parts(
         let scale_ptr = workspace.scale_a.as_ptr() as usize;
         let x_ptr = x.as_ptr() as usize;
         let smooth_ptr = smooth_inv.as_ptr() as usize;
-        if threads > 1 && rows >= 12 && work >= 8_000_000 {
+        if parallel {
             crate::runtime::install(move || {
-                let q_groups = rows.div_ceil(MR);
-                let q_band_groups = q_groups.div_ceil(threads).max(1);
-                let q_task_count = q_groups.div_ceil(q_band_groups);
-                (0..q_task_count).into_par_iter().for_each(|task| {
-                    let start_group = task * q_band_groups;
-                    let end_group = ((task + 1) * q_band_groups).min(q_groups);
-                    if start_group >= end_group {
-                        return;
-                    }
-                    let start_row = start_group * MR;
-                    let end_row = (end_group * MR).min(rows);
-                    // SAFETY: activation rows and output quantization buffers are disjoint.
-                    unsafe {
-                        quantize_activation_rows(
-                            x_ptr as *const f32,
-                            start_row,
-                            end_row,
-                            in_dim,
-                            smooth_ptr as *const f32,
-                            qx_ptr as *mut u8,
-                            scale_ptr as *mut f32,
-                        );
-                    }
-                });
-                let task_count = band_count * n_chunks;
+                {
+                    let _quant_profile = crate::profile::scope(crate::profile::Phase::Quantization);
+                    let q_groups = rows.div_ceil(MR);
+                    let q_band_groups = q_groups.div_ceil(threads).max(1);
+                    let q_task_count = q_groups.div_ceil(q_band_groups);
+                    (0..q_task_count).into_par_iter().for_each(|task| {
+                        let start_group = task * q_band_groups;
+                        let end_group = ((task + 1) * q_band_groups).min(q_groups);
+                        if start_group >= end_group {
+                            return;
+                        }
+                        let start_row = start_group * MR;
+                        let end_row = (end_group * MR).min(rows);
+                        // SAFETY: activation rows and output quantization buffers are disjoint.
+                        unsafe {
+                            quantize_activation_rows(
+                                x_ptr as *const f32,
+                                start_row,
+                                end_row,
+                                in_dim,
+                                smooth_ptr as *const f32,
+                                qx_ptr as *mut u8,
+                                scale_ptr as *mut f32,
+                            );
+                        }
+                    });
+                }
+                let task_count = row_bands * n_chunks;
                 (0..task_count).into_par_iter().for_each(|task| {
                     let band = task / n_chunks;
                     let n_chunk = task % n_chunks;
-                    let start_group = band * band_groups;
-                    let end_group = ((band + 1) * band_groups).min(groups);
+                    let start_group = band * groups / row_bands;
+                    let end_group = (band + 1) * groups / row_bands;
                     if start_group >= end_group {
                         return;
                     }
                     let start_row = start_group * MR;
                     let end_row = (end_group * MR).min(rows);
-                    let start_panel = n_chunk * panel_chunk;
-                    let end_panel = ((n_chunk + 1) * panel_chunk).min(panels.len());
+                    let panel_total = panels.len();
+                    let start_panel = n_chunk * panel_total / n_chunks;
+                    let end_panel = (n_chunk + 1) * panel_total / n_chunks;
                     for panel in &panels[start_panel..end_panel] {
                         let spec = specs[panel.spec_index];
                         // SAFETY: activation buffer is padded to whole MR blocks and remains
@@ -2775,17 +2842,20 @@ fn linear_int8_vnni_parts(
                 });
             });
         } else {
-            // SAFETY: validated dimensions and buffers are owned by this call.
-            unsafe {
-                quantize_activation_rows(
-                    x_ptr as *const f32,
-                    0,
-                    rows,
-                    in_dim,
-                    smooth_ptr as *const f32,
-                    qx_ptr as *mut u8,
-                    scale_ptr as *mut f32,
-                );
+            {
+                let _quant_profile = crate::profile::scope(crate::profile::Phase::Quantization);
+                // SAFETY: validated dimensions and buffers are owned by this call.
+                unsafe {
+                    quantize_activation_rows(
+                        x_ptr as *const f32,
+                        0,
+                        rows,
+                        in_dim,
+                        smooth_ptr as *const f32,
+                        qx_ptr as *mut u8,
+                        scale_ptr as *mut f32,
+                    );
+                }
             }
             for panel in panels {
                 let spec = specs[panel.spec_index];
@@ -3501,7 +3571,7 @@ pub fn rms_norm_add_scaled_into(
     residual: &mut [f32],
     scale: f32,
 ) {
-    let _profile = crate::profile::scope(crate::profile::Phase::RmsNorm);
+    let _profile = crate::profile::scope(crate::profile::Phase::Residual);
     assert_eq!(src.len(), rows * dim, "rms_norm_add source shape");
     assert_eq!(residual.len(), rows * dim, "rms_norm_add residual shape");
     if let Some(weight) = weight {

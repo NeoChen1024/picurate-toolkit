@@ -36,6 +36,7 @@ impl RgbImage {
 
 /// Decode an encoded image into RGB8 with a defensive pixel-count cap.
 pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
+    let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if bytes.is_empty() {
         return Err(Error::new("image data is empty"));
     }
@@ -704,6 +705,7 @@ pub fn preprocess_gemma_image(
     image: &RgbImage,
     max_soft_tokens: usize,
 ) -> Result<GemmaPreprocessedImage> {
+    let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if !GEMMA_SOFT_TOKEN_BUDGETS.contains(&max_soft_tokens) {
         return Err(Error::new(format!(
             "max_soft_tokens must be one of {GEMMA_SOFT_TOKEN_BUDGETS:?}, got {max_soft_tokens}"
@@ -793,6 +795,7 @@ pub fn preprocess_siglip_image(
     image: &RgbImage,
     seq_len: usize,
 ) -> Result<SiglipPreprocessedImage> {
+    let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if seq_len == 0 {
         return Err(Error::new("SigLIP2 seq_len must be positive"));
     }

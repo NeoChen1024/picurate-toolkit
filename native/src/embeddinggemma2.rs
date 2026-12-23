@@ -90,6 +90,7 @@ fn apply_rope(
     head_dim: usize,
     table: &RopeTable,
 ) {
+    let _profile = crate::profile::scope(crate::profile::Phase::Rope);
     assert_eq!(table.half_dim, head_dim / 2, "RoPE head dimension mismatch");
     assert_eq!(
         values.len(),
