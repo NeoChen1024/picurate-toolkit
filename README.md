@@ -10,16 +10,20 @@ commands so I can swap or script them without fighting a monolith.
 
 ## What's in here
 
-* [picurate-project](docs/project.md): create a dataset project, import image/caption pairs, sync changes, roll back
-  or trash excluded files.
-* [picurate-dedupe](docs/dedupe.md): find duplicates by SigLIP2 similarity, confirm them pixel by pixel, and exclude
-  the extra copies.
-* [picurate-curate](docs/curate.md): PySide6 GUI for the calls a script shouldn't make on its own: duplicate review
-  groups, and culling by text, tag or example image.
-* [picurate-tag](docs/tagger.md): Danbooru-tag captions with PixAI Tagger v1.0, in Anima or sd-scripts (SDXL) layout.
-* [picurate-dataset-editor](docs/dataset-editor.md): PySide6 GUI for going through a dataset by hand: caption editing
-  with Danbooru/e621 completion, crops, and watermark removal.
-* [picurate-cpu](native/README.md): standalone Rust x86-64 CPU inference engine and HTTP/UDS server (`AVX2` /
+Everything sits under one `picurate` CLI (`picurate <group> <command>`) plus the standalone Rust binary:
+
+* `picurate project` ([docs](docs/project.md)): create a dataset project, import image/caption pairs, sync changes,
+  inspect status, roll back, or trash excluded files.
+* `picurate dedupe` ([docs](docs/dedupe.md)): find duplicates by SigLIP2 similarity, confirm them pixel by pixel, and
+  exclude the extra copies.
+* `picurate tag` ([docs](docs/tagger.md)): Danbooru-tag captions with PixAI Tagger v1.0, in Anima or sd-scripts (SDXL)
+  layout.
+* `picurate gui` ([curation](docs/curate.md), [dataset editor](docs/dataset-editor.md)): PySide6 GUI for the calls a
+  script shouldn't make on its own: duplicate review, culling, caption editing with Danbooru/e621 completion, crops,
+  and watermark removal.
+* `picurate config`: shared two-layer inference backend defaults (`~/.config/picurate/config.toml` plus per-project
+  overrides in `project.json`).
+* `picurate-cpu` ([docs](native/README.md)): standalone Rust x86-64 CPU inference engine and HTTP/UDS server (`AVX2` /
   `AVX-VNNI` / `AVX512`, FP32 and W8A8 INT8) for EmbeddingGemma 2, SigLIP2 NaFlex and PixAI Tagger, plus the optional
   `picurate_native` Python extension.
 
@@ -63,17 +67,18 @@ Linux release tarball or `cargo build --release --bin picurate-cpu` inside `nati
 Everything works on a project (a library is just a project over your image folders):
 
 ```shell
-picurate-project init library
-picurate-project import library -r ~/pictures
-picurate-dedupe dedupe library -k highest-quality
+picurate project init library
+picurate project import library -r ~/pictures
+picurate project status library
+picurate dedupe run library -k highest-quality
 ```
 
 A few things I want from anything touching my own pictures:
 
-* Nothing is ever deleted. Extra copies are only marked excluded in the project; `picurate-project gc --trash-excluded`
+* Nothing is ever deleted. Extra copies are only marked excluded in the project; `picurate project gc --trash-excluded`
   moves them to trash when you are sure, and `rollback` puts them back.
 * The default distance threshold (`0.1`) is deliberately conservative: it catches re-encodes, not lossy edits or heavy
-  downscales. `picurate-dedupe calibrate` shows where variants land on your collection.
+  downscales. `picurate dedupe calibrate` shows where variants land on your collection.
 * Every automatic match passes a pixel check first, so a signed, cropped or revised copy is never excluded without a
   human, no matter how close its embedding is.
 * Keeping rules (`largest`, `highest-quality`, `newest`, or custom TOML) decide which copy survives.
@@ -82,18 +87,18 @@ For borderline cases, match with a looser review threshold and decide in the GUI
 an existing library before importing them:
 
 ```shell
-picurate-dedupe dedupe library --review-threshold 1.5
-picurate-curate library
-picurate-dedupe dedupe-import -i incoming library --trash-dir trash
+picurate dedupe run library --review-threshold 1.5
+picurate gui library --mode curate
+picurate dedupe import -i incoming library --trash-dir trash
 ```
 
 ### Tagging
 
 ```shell
-picurate-tag run dataset --style anima --prefix "masterpiece, best quality"
-picurate-tag update library                                      # scores into tags.sqlite, resumable
-picurate-tag configure library --style sdxl --combine merge      # render captions from scores, no GPU
-picurate-tag export library                                      # write .txt next to images
+picurate tag run dataset --style anima --prefix "masterpiece, best quality"
+picurate tag update library                                      # scores into tags.sqlite, resumable
+picurate tag configure library --style sdxl --combine merge      # render captions from scores, no GPU
+picurate tag export library                                      # write .txt next to images
 ```
 
 Uses [pixai-tagger-v1.0](https://huggingface.co/pixai-labs/pixai-tagger-v1.0), reimplemented cleanly without
@@ -103,9 +108,9 @@ any time and pick up where it stopped, which is the thing I missed most in kohya
 ### Dataset editing
 
 ```shell
-picurate-project init my-dataset
-picurate-project import my-dataset -r ~/pictures/set-a           # brings same-stem .txt captions along
-picurate-dataset-editor my-dataset
+picurate project init my-dataset
+picurate project import my-dataset -r ~/pictures/set-a           # brings same-stem .txt captions along
+picurate gui my-dataset
 ```
 
 Source images are only referenced, never edited in place; captions, crops and watermark masks live in the project and
@@ -120,8 +125,9 @@ plus `/v1/tag`:
 
 ```shell
 picurate-cpu serve --siglip2-dir ./models/siglip2-int8 --tagger-dir ./models/pixai-tagger-int8 --port 8000
-picurate-dedupe dedupe library --native-endpoint http://127.0.0.1:8000
-picurate-tag update library --native-endpoint http://127.0.0.1:8000
+picurate config set native_endpoint http://127.0.0.1:8000        # shared by all picurate CLI & GUI commands
+picurate dedupe run library
+picurate tag update library
 ```
 
 You can also pass `--native-model-dir <dir>` to run in-process through `picurate_native` without starting a daemon or

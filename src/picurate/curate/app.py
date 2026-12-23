@@ -6,8 +6,9 @@ import sys
 
 import click
 
+from ..common.config import resolve_siglip_backend
 from ..common.log import setup_logging
-from ..common.native_client import ENV_NATIVE_ENDPOINT, ENV_NATIVE_ISA, ENV_NATIVE_MODEL_DIR, NATIVE_ISA_CHOICES
+from ..common.native_client import NATIVE_ISA_CHOICES
 from ..dedupe.keeping import PolicyError, load_policies
 
 
@@ -30,24 +31,20 @@ from ..dedupe.keeping import PolicyError, load_policies
     "--native-model-dir",
     type=click.Path(exists=True, file_okay=False),
     default=None,
-    envvar=ENV_NATIVE_MODEL_DIR,
     help="Encode text queries and external example images in-process with picurate_native using a packed SigLIP2 "
-    f"directory via instant mmap (also ${ENV_NATIVE_MODEL_DIR}).",
+    "directory via instant mmap (overrides env and config).",
 )
 @click.option(
     "--native-isa",
     type=click.Choice(NATIVE_ISA_CHOICES, case_sensitive=False),
-    default="auto",
-    show_default=True,
-    envvar=ENV_NATIVE_ISA,
-    help=f"SIMD ISA for --native-model-dir (also ${ENV_NATIVE_ISA}).",
+    default=None,
+    help="SIMD ISA for --native-model-dir (default: auto or config).",
 )
 @click.option(
     "--native-endpoint",
     default=None,
-    envvar=ENV_NATIVE_ENDPOINT,
     help="Encode text queries and external example images through a running 'picurate-cpu serve' daemon "
-    f"(http://host:port or unix:///path/to.sock; also ${ENV_NATIVE_ENDPOINT}).",
+    "(http://host:port or unix:///path/to.sock; overrides env and config).",
 )
 @click.option("--verbose", "-v", is_flag=True, help="Debug logging.")
 def main(
@@ -55,16 +52,22 @@ def main(
     keeping_config: str | None,
     prefetch: int,
     native_model_dir: str | None,
-    native_isa: str,
+    native_isa: str | None,
     native_endpoint: str | None,
     verbose: bool,
 ) -> None:
     """Decide about the images of the project at PROJECT_DIR: which copies of duplicate groups (found by
-    `picurate-dedupe dedupe`) to keep, and which images to cull by text query, tag condition or example image. Needs no
-    other picurate-curate or dedupe run on the project."""
+    `picurate dedupe run`) to keep, and which images to cull by text query, tag condition or example image."""
     setup_logging(verbose)
-    if native_model_dir and native_endpoint:
-        raise click.ClickException("Specify only one of --native-model-dir or --native-endpoint, not both.")
+    try:
+        resolved = resolve_siglip_backend(
+            project_dir,
+            native_model_dir=native_model_dir,
+            native_endpoint=native_endpoint,
+            native_isa=native_isa,
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
     try:
         policies = load_policies(keeping_config)
     except (PolicyError, OSError) as e:
@@ -80,9 +83,9 @@ def main(
             project_dir,
             policies=policies,
             prefetch=prefetch,
-            native_model_dir=native_model_dir,
-            native_isa=native_isa,
-            native_endpoint=native_endpoint,
+            native_model_dir=resolved.native_model_dir,
+            native_isa=resolved.native_isa,
+            native_endpoint=resolved.native_endpoint,
         )
     except ValueError as e:
         raise click.ClickException(str(e)) from e

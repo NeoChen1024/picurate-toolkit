@@ -13,6 +13,7 @@ import humanize
 import numpy as np
 import tqdm
 
+from ..common.config import resolve_siglip_backend
 from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
 from ..common.log import setup_logging
 from ..common.native_client import (
@@ -111,32 +112,27 @@ model_options = _options(
     click.option(
         "--seq-len",
         type=int,
-        default=default_seq_len,
-        show_default=True,
-        help="Patch budget per image (16x16 patches, aspect ratio kept). 1024 matches a 512px fixed model in speed and VRAM; part of the model identity a DB is bound to.",
+        default=None,
+        help=f"Patch budget per image (16x16 patches, aspect ratio kept; default {default_seq_len} or config). Part of the model identity a DB is bound to.",
     ),
     click.option(
         "--native-model-dir",
         type=click.Path(exists=True, file_okay=False),
         default=None,
-        envvar=ENV_NATIVE_MODEL_DIR,
         help="Encode images in-process with picurate_native using a packed SigLIP2 model directory "
-        f"(also ${ENV_NATIVE_MODEL_DIR}). Binds embeddings.sqlite to :native-fp32 or :native-w8a8.",
+        f"(overrides ${ENV_NATIVE_MODEL_DIR} and config). Binds embeddings.sqlite to :native-fp32 or :native-w8a8.",
     ),
     click.option(
         "--native-isa",
         type=click.Choice(NATIVE_ISA_CHOICES, case_sensitive=False),
-        default="auto",
-        show_default=True,
-        envvar=ENV_NATIVE_ISA,
-        help=f"SIMD ISA for --native-model-dir (also ${ENV_NATIVE_ISA}).",
+        default=None,
+        help=f"SIMD ISA for --native-model-dir (default: auto, or ${ENV_NATIVE_ISA} / config).",
     ),
     click.option(
         "--native-endpoint",
         default=None,
-        envvar=ENV_NATIVE_ENDPOINT,
         help="Encode images through a running 'picurate-cpu serve' daemon (http://host:port or unix:///path/to.sock; "
-        f"also ${ENV_NATIVE_ENDPOINT}). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8).",
+        f"overrides ${ENV_NATIVE_ENDPOINT} and config). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8).",
     ),
 )
 
@@ -407,11 +403,49 @@ def _policy(name: str, config: str | None):
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 @click.option("--verbose", "-v", is_flag=True, help="Debug logging.")
 def cli(verbose: bool) -> None:
-    """Image deduplication by CLIP embedding similarity, on a project (see picurate-project)."""
+    """Image deduplication by CLIP embedding similarity, on a project (see 'picurate project')."""
     setup_logging(verbose)
 
 
-@cli.command()
+def _resolve_backend_args(
+    project_dir: str | None,
+    *,
+    device: str | None,
+    batch_size: int | None,
+    seq_len: int | None,
+    native_model_dir: str | None,
+    native_isa: str | None,
+    native_endpoint: str | None,
+) -> tuple[str, int, int, str | None, str, str | None]:
+    try:
+        resolved = resolve_siglip_backend(
+            project_dir,
+            native_model_dir=native_model_dir,
+            native_endpoint=native_endpoint,
+            native_isa=native_isa,
+            device=device,
+            batch_size=batch_size,
+            seq_len=seq_len,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    eff_device = _resolve_device(
+        resolved.device, native_model_dir=resolved.native_model_dir, native_endpoint=resolved.native_endpoint
+    )
+    eff_batch = _resolve_batch_size(
+        resolved.batch_size, eff_device, native_model_dir=resolved.native_model_dir, native_endpoint=resolved.native_endpoint
+    )
+    return (
+        eff_device,
+        eff_batch,
+        resolved.seq_len,
+        resolved.native_model_dir,
+        resolved.native_isa,
+        resolved.native_endpoint,
+    )
+
+
+@cli.command("run")
 @project_arg
 @model_options
 @update_options
@@ -420,7 +454,7 @@ def cli(verbose: bool) -> None:
     "--review-threshold",
     type=float,
     default=None,
-    help="Match at this looser distance; groups beyond what starts decided wait for review in picurate-curate "
+    help="Match at this looser distance; groups beyond what starts decided wait for review in the GUI "
     "(default: --threshold, so only the groups decided automatically are stored).",
 )
 @click.option(
@@ -438,9 +472,9 @@ def dedupe(
     model_id: str,
     device: str | None,
     compile_: bool,
-    seq_len: int,
+    seq_len: int | None,
     native_model_dir: str | None,
-    native_isa: str,
+    native_isa: str | None,
     native_endpoint: str | None,
     batch_size: int | None,
     workers: int | None,
@@ -458,12 +492,19 @@ def dedupe(
     New and changed images are encoded into the project's embeddings.sqlite, and the groups go to its review.sqlite.
     Groups whose every pair differs by compression alone (with --no-pixel-check: lie within --threshold) start decided,
     keeping the policy's winner; the others, and groups holding several pages of one work (a policy's variants
-    pattern), wait for review in picurate-curate. The images a decided group does not
-    keep count as excluded: the editor does not export them. Nothing is moved here. Images a person excluded take no part; run 'picurate-project sync' first to
-    pick up new files. Needs picurate-curate to be closed.
+    pattern), wait for review in the GUI. The images a decided group does not keep count as excluded: the editor does
+    not export them. Nothing is moved here. Images a person excluded take no part; run 'picurate project sync' first to
+    pick up new files.
     """
-    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
-    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    device, batch_size, seq_len, native_model_dir, native_isa, native_endpoint = _resolve_backend_args(
+        project_dir,
+        device=device,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    )
     policy = _policy(keeping_logic, keeping_config)  # validate before spending time on encoding
     if review_threshold is None:
         review_threshold = threshold
@@ -557,7 +598,7 @@ def _review_pixel_check(
     return out
 
 
-@cli.command("dedupe-import")
+@cli.command("import")
 @click.option(
     "--import-image-dir",
     "-i",
@@ -595,9 +636,9 @@ def dedupe_import(
     model_id: str,
     device: str | None,
     compile_: bool,
-    seq_len: int,
+    seq_len: int | None,
     native_model_dir: str | None,
-    native_isa: str,
+    native_isa: str | None,
     native_endpoint: str | None,
     batch_size: int | None,
     workers: int | None,
@@ -612,8 +653,15 @@ def dedupe_import(
     The project's images that are excluded (by a person or as duplicates) do not count. Duplicates within the import
     directory are not looked for. The project's embeddings are brought up to date first unless --skip-update.
     """
-    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
-    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    device, batch_size, seq_len, native_model_dir, native_isa, native_endpoint = _resolve_backend_args(
+        project_dir,
+        device=device,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    )
     project = _project(project_dir)
     with contextlib.ExitStack() as stack:
         if import_db is None:
@@ -693,9 +741,9 @@ def update_db(
     model_id: str,
     device: str | None,
     compile_: bool,
-    seq_len: int,
+    seq_len: int | None,
     native_model_dir: str | None,
-    native_isa: str,
+    native_isa: str | None,
     native_endpoint: str | None,
     batch_size: int | None,
     workers: int | None,
@@ -704,8 +752,15 @@ def update_db(
     reuse_from: str | None,
 ) -> None:
     """Only (re)encode the project's images into its embedding database, without matching."""
-    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
-    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    device, batch_size, seq_len, native_model_dir, native_isa, native_endpoint = _resolve_backend_args(
+        project_dir,
+        device=device,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    )
     project = _project(project_dir)
     if not skip_update:
         with _encoder(
@@ -737,9 +792,9 @@ def encode_test(
     model_id: str,
     device: str | None,
     compile_: bool,
-    seq_len: int,
+    seq_len: int | None,
     native_model_dir: str | None,
-    native_isa: str,
+    native_isa: str | None,
     native_endpoint: str | None,
     dtype: str | None,
     image_paths: tuple[str, ...],
@@ -747,7 +802,15 @@ def encode_test(
     """Encode a few images and print their pairwise distance matrix (for picking a threshold)."""
     import PIL.Image
 
-    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    device, _, seq_len, native_model_dir, native_isa, native_endpoint = _resolve_backend_args(
+        None,
+        device=device,
+        batch_size=None,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    )
     with _encoder(
         model_id,
         device,
@@ -774,14 +837,14 @@ def encode_test(
     click.echo(euclidean_distance(features, features))
 
 
-@cli.command("review-status")
+@cli.command("status")
 @project_arg
 def review_status(project_dir: str) -> None:
     """Print what the project's review database holds."""
     project = _project(project_dir)
     path = project.directory / REVIEW
     if not path.exists():
-        raise click.ClickException(f"No review database at {path}. Run dedupe first.")
+        raise click.ClickException(f"No review database at {path}. Run 'picurate dedupe run' first.")
     with _review(path) as review:
         counts = review.counts()
         click.echo(
@@ -836,9 +899,9 @@ def calibrate_cmd(
     model_id: str,
     device: str | None,
     compile_: bool,
-    seq_len: int,
+    seq_len: int | None,
     native_model_dir: str | None,
-    native_isa: str,
+    native_isa: str | None,
     native_endpoint: str | None,
     batch_size: int | None,
     workers: int | None,
@@ -854,8 +917,15 @@ def calibrate_cmd(
     Samples images of the project at PROJECT_DIR from its embedding database, synthesizes variants (JPEG re-save, downscale, ...) and prints histograms of
     their distance to the stored embedding next to the distance to the nearest different image.
     """
-    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
-    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    device, batch_size, seq_len, native_model_dir, native_isa, native_endpoint = _resolve_backend_args(
+        project_dir,
+        device=device,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    )
     variant_names = [v.strip() for v in variants.split(",") if v.strip()]
     unknown = [v for v in variant_names if v not in VARIANTS]
     if unknown:

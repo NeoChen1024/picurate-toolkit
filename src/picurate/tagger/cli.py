@@ -20,6 +20,7 @@ import tqdm
 from blake3 import blake3
 from click.core import ParameterSource
 
+from ..common.config import resolve_tagger_backend
 from ..common.files import write_text_atomic
 from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
 from ..common.log import setup_logging
@@ -222,7 +223,7 @@ model_options = _options(
     click.option("--model", "-m", default=DEFAULT_TAGGER_REPO, show_default=True, help="Hugging Face repo id, or a local directory with config.json + model.safetensors."),
     click.option("--revision", default=None, help="Hub revision (default: the snapshot this implementation was verified against, for the default model)."),
     click.option("--native-model-dir", type=click.Path(exists=True, file_okay=False), default=None, help="Run in-process on CPU via picurate_native using this packed pixai-tagger model directory (no PyTorch required)."),
-    click.option("--native-isa", type=click.Choice(("auto", "avx2", "avx-vnni", "avx512")), default="auto", show_default=True, help="SIMD instruction set override for --native-model-dir."),
+    click.option("--native-isa", type=click.Choice(("auto", "avx2", "avx-vnni", "avx512")), default=None, help="SIMD instruction set override for --native-model-dir (default: auto or config)."),
     click.option("--native-endpoint", default=None, help="Tag images through a running 'picurate-cpu serve --tagger-dir' daemon (http://host:port or unix:///path/to.sock; no PyTorch required)."),
     click.option("--device", "-c", default=None, help="PyTorch device (default: cuda if available, else cpu). Ignored with --native-model-dir or --native-endpoint."),
     click.option("--dtype", type=click.Choice(PRECISIONS), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),
@@ -275,7 +276,7 @@ def _output_path(value: str | None) -> str | None:
     return value
 
 
-def _tagger(kw: dict) -> Tagger | NativeTagger | RemoteNativeTagger:
+def _tagger(kw: dict, *, project_dir: str | None = None) -> Tagger | NativeTagger | RemoteNativeTagger:
     native_dir = kw.pop("native_model_dir")
     native_isa = kw.pop("native_isa")
     native_endpoint = kw.pop("native_endpoint")
@@ -286,27 +287,36 @@ def _tagger(kw: dict) -> Tagger | NativeTagger | RemoteNativeTagger:
     compile_ = kw.pop("compile_")
     if native_dir is not None and native_endpoint is not None:
         raise click.UsageError("--native-model-dir and --native-endpoint cannot be used together")
-    if native_endpoint is not None:
-        if kw["batch_size"] is None:
-            kw["batch_size"] = 4
+    try:
+        resolved = resolve_tagger_backend(
+            project_dir,
+            native_model_dir=native_dir,
+            native_endpoint=native_endpoint,
+            native_isa=native_isa,
+            device=device,
+            batch_size=kw["batch_size"],
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if resolved.native_endpoint is not None:
+        kw["batch_size"] = resolved.batch_size if resolved.batch_size is not None else 4
         try:
-            return RemoteNativeTagger(native_endpoint, batch_size=kw["batch_size"])
+            return RemoteNativeTagger(resolved.native_endpoint, batch_size=kw["batch_size"])
         except (ValueError, NativeDaemonError) as exc:
             raise click.ClickException(str(exc)) from exc
-    if native_dir is not None:
-        if kw["batch_size"] is None:
-            kw["batch_size"] = 4
-        return NativeTagger(native_dir, isa=native_isa, batch_size=kw["batch_size"])
-    if device is None:
+    if resolved.native_model_dir is not None:
+        kw["batch_size"] = resolved.batch_size if resolved.batch_size is not None else 4
+        return NativeTagger(resolved.native_model_dir, isa=resolved.native_isa, batch_size=kw["batch_size"])
+    eff_device = resolved.device
+    if eff_device is None:
         import torch
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if kw["batch_size"] is None:
-        kw["batch_size"] = 16 if device.startswith("cuda") else 4
+        eff_device = "cuda" if torch.cuda.is_available() else "cpu"
+    kw["batch_size"] = resolved.batch_size if resolved.batch_size is not None else (16 if eff_device.startswith("cuda") else 4)
     return Tagger(
         model,
         revision=revision,
-        device=device,
+        device=eff_device,
         dtype=dtype,
         compile=compile_,
         batch_size=kw["batch_size"],
@@ -441,7 +451,7 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
         if not candidates:
             return
 
-        tagger = _tagger(kw)
+        tagger = _tagger(kw, project_dir=project_dir)
         vocab = Vocabulary.from_config(tagger.config)
         try:
             store.bind(Binding(tagger.model_id, tagger.dtype_name, score_floor), vocab, reset_on_mismatch=force_update)

@@ -212,7 +212,7 @@ def main() -> int:
             res = runner.invoke(
                 dedupe_cli,
                 [
-                    "dedupe",
+                    "run",
                     str(proj_dir),
                     "--native-endpoint",
                     w8a8_ep,
@@ -228,7 +228,7 @@ def main() -> int:
                     "3.0",
                 ],
             )
-            check(res.exit_code == 0, f"picurate-dedupe dedupe exited 0 ({res.output.strip()[:120]})")
+            check(res.exit_code == 0, f"picurate dedupe run exited 0 ({res.output.strip()[:120]})")
 
             emb_path = proj_dir / EMBEDDINGS
             with sqlite3.connect(emb_path) as conn:

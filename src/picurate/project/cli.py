@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import re
 
 import click
@@ -157,6 +158,83 @@ def sync(project_dir: str, verbose: bool) -> None:
         f"{len(project.items)} images, {sum(row['missing'] for row in project.items.values())} missing.",
         err=True,
     )
+
+
+@main.command()
+@click.argument("project_dir", type=click.Path(exists=True, file_okay=False))
+@click.option("--json", "as_json", is_flag=True, help="Print status as machine-readable JSON.")
+def status(project_dir: str, as_json: bool) -> None:
+    """Show a complete status overview of the project at PROJECT_DIR (sources, counts, embeddings, duplicates, tags, backend)."""
+    project = _open(project_dir)
+    try:
+        info = project.status_summary()
+    finally:
+        project.close()
+    if as_json:
+        click.echo(json.dumps(info, ensure_ascii=False, indent=2))
+        return
+
+    img = info["images"]
+    click.echo(f"Project: {info['directory']}")
+    click.echo(
+        f"Images:  {img['total']} total · {img['active']} active · "
+        f"{img['excluded_total']} excluded ({img['excluded_dedupe']} dedupe, {img['excluded_human']} human) · "
+        f"{img['trashed']} trashed · {img['missing']} missing"
+    )
+    rev_st = img["review"]
+    click.echo(
+        f"Review:  {rev_st['approved']} approved · {rev_st['unreviewed']} unreviewed · {rev_st['skip']} skip"
+        + (f" · {img['trash_candidates']} ready for gc --trash-excluded" if img["trash_candidates"] else "")
+    )
+    click.echo(f"Sources: {len(info['sources'])}")
+    for src in info["sources"]:
+        flag = "" if src["exists"] else " [MISSING]"
+        click.echo(f"  - {src['path']} ({src['items']} images){flag}")
+
+    emb = info["embeddings"]
+    if emb is None:
+        click.echo("Embeddings: none (run 'picurate dedupe update-db')")
+    elif emb.get("schema_mismatch"):
+        click.echo(f"Embeddings: schema mismatch ({emb.get('schema_version')})")
+    else:
+        click.echo(
+            f"Embeddings: {emb['model_id']} ({emb['dtype']}, dim={emb['dim']}) · "
+            f"{emb['active_encoded']}/{img['active']} active encoded ({emb['rows']} rows)"
+        )
+
+    rev = info["review"]
+    if rev is None:
+        click.echo("Duplicates: none (run 'picurate dedupe run')")
+    elif rev.get("schema_mismatch"):
+        click.echo(f"Duplicates: schema mismatch ({rev.get('error')})")
+    else:
+        c = rev["counts"]
+        click.echo(
+            f"Duplicates: policy={rev['policy']}, threshold={rev['auto_threshold']}/{rev['review_threshold']}, "
+            f"pixel_check={rev['pixel_check']} · "
+            f"{c.get('pending', 0)} pending, {c.get('decided', 0)} decided, {c.get('skipped', 0)} skipped, {c.get('stale', 0)} stale "
+            f"({rev['excluded']} excluded)"
+        )
+
+    tags = info["tags"]
+    if tags is None:
+        click.echo("Tags:       none (run 'picurate tag update')")
+    elif tags.get("schema_mismatch"):
+        click.echo(f"Tags:       schema mismatch ({tags.get('error')})")
+    else:
+        click.echo(
+            f"Tags:       {tags['model_id']} ({tags['dtype']}, floor={tags['score_floor']}) · "
+            f"{tags['active_tagged']}/{img['active']} active tagged · "
+            f"caption style={tags['caption_style']}, combine={tags['caption_combine']}"
+        )
+
+    backend = info["backend"]
+    if backend:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(backend.items()))
+        click.echo(f"Backend:    {summary}")
+    else:
+        click.echo("Backend:    default (auto -> PyTorch)")
+    click.echo(f"History:    {info['ops_count']} operations")
 
 
 @main.command()

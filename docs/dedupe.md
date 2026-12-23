@@ -1,4 +1,4 @@
-# Deduplication (`picurate-dedupe`)
+# Deduplication (`picurate dedupe`)
 
 Finds duplicates among the images of a [project](project.md) by CLIP image-embedding distance and confirms them pixel
 by pixel. A library is cleaned as a project over the library folders. Embeddings live in the project's
@@ -7,39 +7,39 @@ by pixel. A library is cleaned as a project over the library folders. Embeddings
 export them, and `picurate-project gc --trash-excluded` moves them out of the library when you are sure. Everything is held in memory during matching: about 2.3 KiB per image in FP16 for the default
 1152-dimensional model, so a million images need about 2.3 GiB of RAM and VRAM.
 
-`picurate-dedupe <subcommand> --help` lists every option. Groups the pixel check does not settle are decided by a
-human in [picurate-curate](curate.md).
+`picurate dedupe <subcommand> --help` lists every option. Groups the pixel check does not settle are decided by a
+human in [curation](curate.md).
 
 ## Usage
 
-Find the duplicate groups of a project (`picurate-project sync` first picks up new and changed files):
+Find the duplicate groups of a project (`picurate project sync` first picks up new and changed files):
 
 ```shell
-picurate-dedupe dedupe library -k highest-quality                  # only what the pixel check decides
-picurate-dedupe dedupe library --review-threshold 1.5              # also store looser groups for review
-picurate-dedupe review-status library
+picurate dedupe run library -k highest-quality                     # only what the pixel check decides
+picurate dedupe run library --review-threshold 1.5                 # also store looser groups for review
+picurate dedupe status library
 ```
 
 Move the images of an incoming directory that the project already has to a trash directory, before adding the rest
 to the library:
 
 ```shell
-picurate-dedupe dedupe-import -i incoming library --trash-dir trash --import-db incoming.sqlite
-picurate-dedupe update-db library --reuse-from incoming.sqlite     # after moving incoming into the library and syncing
+picurate dedupe import -i incoming library --trash-dir trash --import-db incoming.sqlite
+picurate dedupe update-db library --reuse-from incoming.sqlite     # after moving incoming into the library and syncing
 ```
 
 Only (re)encode a project into its database, or print the distance matrix of a few images to pick a threshold:
 
 ```shell
-picurate-dedupe update-db library
-picurate-dedupe encode-test a.jpg a_copy.png b.jpg
+picurate dedupe update-db library
+picurate dedupe encode-test a.jpg a_copy.png b.jpg
 ```
 
 Calibrate a threshold from the collection itself: sample images, synthesize lossy copies of them, and print
 histograms of how far the copies land from the stored embedding next to how far the nearest *different* image is:
 
 ```shell
-picurate-dedupe calibrate library -s 200 --seed 0 --variants jpeg90,half,quarter
+picurate dedupe calibrate library -s 200 --seed 0 --variants jpeg90,half,quarter
 ```
 
 ## What takes part

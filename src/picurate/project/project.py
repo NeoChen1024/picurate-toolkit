@@ -931,6 +931,152 @@ class Project:
             ],
         }
 
+    def status_summary(self) -> dict:
+        """Collect a complete read-only status snapshot of the project and its stage databases."""
+        from ..common.config import effective_backend_config, load_project_backend_config
+        from ..dedupe.review import ReviewDB
+        from ..tagger.tag_db import TagDB, TagDBMismatchError
+
+        states = self.states(captions=False)
+        source_counts: dict[bytes, int] = {}
+        for row in self.items.values():
+            sid = row["source_id"]
+            source_counts[sid] = source_counts.get(sid, 0) + 1
+
+        sources = [
+            {
+                "id": sid.hex()[:12],
+                "path": str(path),
+                "exists": Path(path).exists(),
+                "items": source_counts.get(sid, 0),
+            }
+            for sid, path in self.sources.items()
+        ]
+
+        total = len(self.items)
+        missing = trashed = excluded_dedupe = excluded_human = active = 0
+        review_counts = {k: 0 for k in REVIEW_STATUSES}
+        active_ids: set[bytes] = set()
+        for st in states:
+            item = st["item_id"]
+            if self.items[item]["missing"]:
+                missing += 1
+                continue
+            by = st["excluded_by"]
+            if by is not None:
+                kind = by["by"]
+                if kind == "trash":
+                    trashed += 1
+                elif kind == "human":
+                    excluded_human += 1
+                else:
+                    excluded_dedupe += 1
+                continue
+            active += 1
+            active_ids.add(item)
+            rs = st.get("review_status") or "unreviewed"
+            review_counts[rs] = review_counts.get(rs, 0) + 1
+
+        trash_candidates = len(self.trash_candidates("all"))
+
+        # Embeddings database summary
+        emb_info = None
+        emb_path = self.directory / EMBEDDINGS
+        if emb_path.exists():
+            conn = sqlite3.connect(f"{emb_path.as_uri()}?mode=ro", uri=True)
+            try:
+                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+                schema_ok = meta.get("schema_version") == EMBEDDING_SCHEMA
+                if schema_ok:
+                    encoded_ids = {row[0] for row in conn.execute("SELECT id FROM embeddings")}
+                    act_enc = len(active_ids & encoded_ids)
+                    emb_info = {
+                        "model_id": meta.get("model_id"),
+                        "dim": int(meta["dim"]) if meta.get("dim") else None,
+                        "dtype": meta.get("dtype"),
+                        "rows": len(encoded_ids),
+                        "active_encoded": act_enc,
+                        "active_unencoded": len(active_ids) - act_enc,
+                        "schema_mismatch": False,
+                    }
+                else:
+                    emb_info = {"schema_mismatch": True, "schema_version": meta.get("schema_version")}
+            finally:
+                conn.close()
+
+        # Review database summary
+        rev_info = None
+        rev_path = self.directory / REVIEW
+        if rev_path.exists():
+            try:
+                rev = ReviewDB(str(rev_path))
+                try:
+                    rev_info = {
+                        "model_id": rev.get_meta("model_id"),
+                        "policy": rev.get_meta("policy"),
+                        "review_threshold": rev.review_threshold,
+                        "auto_threshold": rev.auto_threshold,
+                        "pixel_check": rev.get_meta("pixel_check") or "off",
+                        "counts": rev.counts(),
+                        "excluded": rev.excluded_count(),
+                        "schema_mismatch": False,
+                    }
+                finally:
+                    rev.close()
+            except ValueError as exc:
+                rev_info = {"schema_mismatch": True, "error": str(exc)}
+
+        # Tag database summary
+        tag_info = None
+        tag_path = self.directory / tag_captions.TAGS
+        if tag_path.exists():
+            try:
+                tdb = TagDB(str(tag_path), readonly=True)
+                try:
+                    tagged_ids = set(tdb.load_index())
+                    act_tag = len(active_ids & tagged_ids)
+                    opts, combine = tag_captions.settings(tdb)
+                    tag_info = {
+                        "model_id": tdb.get_meta("model_id"),
+                        "dtype": tdb.get_meta("dtype"),
+                        "score_floor": tdb.score_floor,
+                        "rows": len(tagged_ids),
+                        "active_tagged": act_tag,
+                        "active_untagged": len(active_ids) - act_tag,
+                        "caption_style": opts.style,
+                        "caption_combine": combine,
+                        "schema_mismatch": False,
+                    }
+                finally:
+                    tdb.close()
+            except TagDBMismatchError as exc:
+                tag_info = {"schema_mismatch": True, "error": str(exc)}
+
+        ops_count = int(self.db.execute("SELECT COUNT(*) FROM ops").fetchone()[0])
+
+        return {
+            "directory": str(self.directory),
+            "project_id": self.settings["project_id"],
+            "sources": sources,
+            "images": {
+                "total": total,
+                "active": active,
+                "missing": missing,
+                "trashed": trashed,
+                "excluded_total": excluded_dedupe + excluded_human,
+                "excluded_dedupe": excluded_dedupe,
+                "excluded_human": excluded_human,
+                "trash_candidates": trash_candidates,
+                "review": review_counts,
+            },
+            "embeddings": emb_info,
+            "review": rev_info,
+            "tags": tag_info,
+            "ops_count": ops_count,
+            "backend": effective_backend_config(self.directory),
+            "backend_override": load_project_backend_config(self.directory),
+        }
+
 
 def move_file(source: Path, target: Path) -> None:
     """Move a file, also across filesystems, without ever leaving neither copy complete: a cross-device move copies

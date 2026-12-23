@@ -91,7 +91,7 @@ class PixelCheckCliTests(unittest.TestCase):
         from picurate.dedupe import review as rv
 
         project, records = self.project(self.img, {"a.png": 3, "b.jpg": 1, "c.png": 2})
-        res = self.run_cli("dedupe", str(project.directory), "--review-threshold", "0.5", records=records)
+        res = self.run_cli("run", str(project.directory), "--review-threshold", "0.5", records=records)
         self.assertEqual(res.exit_code, 0, res.output)
         a, b = records[0].id, records[1].id
         with rv.ReviewDB(str(project.directory / REVIEW)) as review:
@@ -101,9 +101,9 @@ class PixelCheckCliTests(unittest.TestCase):
             self.assertEqual(review.get_meta("pixel_check"), "on")
         self.assertEqual(sorted(os.listdir(self.img)), ["a.png", "b.jpg", "c.png"])  # nothing moved
         with mock.patch.object(cli_mod, "check_pairs", side_effect=AssertionError("nothing should be re-read")):
-            res = self.run_cli("dedupe", str(project.directory), "--review-threshold", "0.5", records=records)
+            res = self.run_cli("run", str(project.directory), "--review-threshold", "0.5", records=records)
         self.assertEqual(res.exit_code, 0, res.output)
-        res = CliRunner().invoke(cli, ["review-status", str(project.directory)])
+        res = CliRunner().invoke(cli, ["status", str(project.directory)])
         self.assertIn("with pixel differences", res.output)
 
     def test_dedupe_import_ignores_an_edited_copy(self):
@@ -127,7 +127,7 @@ class PixelCheckCliTests(unittest.TestCase):
             res = CliRunner().invoke(
                 cli,
                 [
-                    "dedupe-import",
+                    "import",
                     "-i",
                     self.img,
                     str(project.directory),

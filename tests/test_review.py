@@ -211,7 +211,7 @@ class CliReviewTests(unittest.TestCase):
         ):
             store.return_value.__enter__.return_value.model_id = "m"
             return CliRunner().invoke(
-                cli, ["dedupe", str(self.project.directory), "--skip-update", "--no-pixel-check", "-c", "cpu", *extra]
+                cli, ["run", str(self.project.directory), "--skip-update", "--no-pixel-check", "-c", "cpu", *extra]
             )
 
     def test_review_threshold_stores_groups_and_moves_nothing(self):
@@ -224,7 +224,7 @@ class CliReviewTests(unittest.TestCase):
             self.assertEqual({m.path: m.keep for m in review.members(g.id)}, {"a.png": False, "b.png": False, "c.png": True})
             self.assertEqual(review.get_meta("model_id"), "m")
             self.assertEqual(review.auto_threshold, 0.1)
-        res = CliRunner().invoke(cli, ["review-status", str(self.project.directory)])
+        res = CliRunner().invoke(cli, ["status", str(self.project.directory)])
         self.assertEqual(res.exit_code, 0, res.output)
         self.assertIn("pending  1", res.output)
         self.assertIn("0 images excluded", res.output)

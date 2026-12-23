@@ -42,11 +42,7 @@ golden = ["pyarrow", "scipy", "sentence-transformers>=6.1", "soundfile", "transf
 all = ["picurate-toolkit[gui,repair,training,golden]"]
 
 [project.scripts]
-picurate-dedupe = "picurate.dedupe.cli:cli"
-picurate-curate = "picurate.curate.app:main"
-picurate-tag = "picurate.tagger.cli:main"
-picurate-project = "picurate.project.cli:main"
-picurate-dataset-editor = "picurate.dataset_editor.app:main"
+picurate = "picurate.cli:main"
 clip-train-bench = "clip_training.bench_train:main"
 clip-pack = "clip_training.pack:main"
 clip-data = "clip_training.data:main"

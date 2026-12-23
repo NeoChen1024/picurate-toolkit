@@ -1,4 +1,4 @@
-# Projects (`picurate-project`)
+# Projects (`picurate project`)
 
 A project is a directory that references images where they already are and owns everything derived from them:
 captions, review status, edits and the exported dataset. Source images and their caption files are only ever read,
@@ -7,10 +7,11 @@ For curating a training dataset the stages are meant to run in order on one proj
 [culling](curate.md#culling), optional batch tagging, then the [dataset editor](dataset-editor.md).
 
 ```shell
-picurate-project init my-dataset
-picurate-project import my-dataset -r ~/pictures/set-a ~/pictures/extra.png
-picurate-project sync my-dataset             # later: pick up new, changed and vanished images
-picurate-dataset-editor my-dataset
+picurate project init my-dataset
+picurate project import my-dataset -r ~/pictures/set-a ~/pictures/extra.png
+picurate project sync my-dataset             # later: pick up new, changed and vanished images
+picurate project status my-dataset           # overview of counts, embeddings, duplicates, tags, backend
+picurate gui my-dataset
 ```
 
 ## Importing
@@ -80,10 +81,10 @@ and operation with the value before and after it; a field that ends an operation
 Only one editor can have a project open at a time, and the commands below refuse to run while it is open.
 
 ```shell
-picurate-project history my-dataset            # recent operations: ID, time, kind, changes, image
-picurate-project rollback my-dataset 42        # undo operation 42
-picurate-project gc my-dataset --keep-revisions 3 --older-than 30d -n
-picurate-project gc my-dataset --trash-excluded --move-type dedupe -n
+picurate project history my-dataset            # recent operations: ID, time, kind, changes, image
+picurate project rollback my-dataset 42        # undo operation 42
+picurate project gc my-dataset --keep-revisions 3 --older-than 30d -n
+picurate project gc my-dataset --trash-excluded --move-type dedupe -n
 ```
 
 **Rollback** gives every field the operation changed its earlier value back, as a new operation (so a rollback can be
@@ -116,7 +117,7 @@ file moves; a run interrupted in between is finished by the next `gc --trash-exc
 ## Project directory
 
 ```
-project.json        schema version, source folders (ID → path and how it was imported), export and completion settings
+project.json        schema version, source folders (ID → path and how it was imported), optional backend overrides, export and completion settings
 project.sqlite      items     one row per image: ID, source ID and relative path, size, mtime, the imported caption
                               and where it came from, output name, missing (as of the last sync)
                     state     the current decisions, one row per image and changed field (JSON)

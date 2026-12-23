@@ -1,17 +1,17 @@
-# Tagging (`picurate-tag`)
+# Tagging (`picurate tag`)
 
 Writes Danbooru-tag captions (`image.txt` next to `image.png`) for training, with
 [pixai-labs/pixai-tagger-v1.0](https://huggingface.co/pixai-labs/pixai-tagger-v1.0) (1.9 GiB download, 30877 tags in
 general/character/copyright/artist/meta/rating). It shares the decoder pipeline with the deduper.
-`picurate-tag <subcommand> --help` lists every option.
+`picurate tag <subcommand> --help` lists every option.
 
 ## Usage
 
 `run` tags a plain directory and writes the captions next to its images in one go:
 
 ```shell
-picurate-tag run dataset --style anima --prefix "masterpiece, best quality"   # tag + write captions in one go
-picurate-tag run dataset --style sdxl -r --existing skip                       # sd-scripts WD14-style captions
+picurate tag run dataset --style anima --prefix "masterpiece, best quality"   # tag + write captions in one go
+picurate tag run dataset --style sdxl -r --existing skip                       # sd-scripts WD14-style captions
 ```
 
 Each caption file is written under a temporary name and renamed into place, so an interrupted run never leaves a
@@ -24,9 +24,9 @@ them whenever the project is read: the editor, its export and `export` below all
 the options needs no GPU.
 
 ```shell
-picurate-tag update library                                          # GPU; Ctrl-C any time, rerun to resume
-picurate-tag configure library --style anima --combine merge --prefix "masterpiece"  # CPU, shows a few captions
-picurate-tag export library -n                                       # .txt next to the source images
+picurate tag update library                                          # GPU or configured native backend; Ctrl-C to resume
+picurate tag configure library --style anima --combine merge --prefix "masterpiece"  # CPU, shows a few captions
+picurate tag export library -n                                       # .txt next to the source images
 ```
 
 `update` tags the images that take part: present, and not excluded (a duplicate a decided group does not keep, an

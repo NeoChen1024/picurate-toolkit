@@ -351,12 +351,12 @@ def render_model_card(
     lines.append("```")
     lines.append("")
     if model_key == "pixai_tagger":
-        lines.append("Use with `picurate-tag` (zero PyTorch required):")
+        lines.append("Use with `picurate tag` (zero PyTorch required):")
         lines.append("")
         lines.append("```bash")
-        lines.append(f"picurate-tag run ./images --native-model-dir {local_dir}")
+        lines.append(f"picurate tag run ./images --native-model-dir {local_dir}")
         lines.append("# Or talk to a running daemon:")
-        lines.append("picurate-tag run ./images --native-endpoint http://127.0.0.1:8787")
+        lines.append("picurate tag run ./images --native-endpoint http://127.0.0.1:8787")
         lines.append("```")
         lines.append("")
     elif spec["bench_flag"]:

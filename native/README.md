@@ -162,7 +162,7 @@ curl -s http://127.0.0.1:8000/v1/tag \
   }" | jq '.data[0].caption'
 ```
 
-`encoding_format` accepts `"sparse"` (default), `"caption"` (returns formatted `caption` and `entries`, plus per-category `scored` when `include_scored: true`), or `"probs_base64"` (full 30,877-element little-endian `f32` vector used by `picurate-tag --native-endpoint`). All `picurate-tag` captioning options (`style`, `threshold`, `general_threshold`, `character_threshold`, `copyright_threshold`, `meta_threshold`, `artist_threshold`, `no_artist`, `override_artist_tag`, `rating`, `meta`, `resolution`, `prefix`, `always_first_tags`, `undesired_tags`, `tag_replacement`, `caption_separator`) can be passed flat at the top level or under a `"caption"` object. Fetch the full vocabulary and per-category F1 thresholds once from `GET /v1/tagger/vocabulary`.
+`encoding_format` accepts `"sparse"` (default), `"caption"` (returns formatted `caption` and `entries`, plus per-category `scored` when `include_scored: true`), or `"probs_base64"` (full 30,877-element little-endian `f32` vector used by `picurate tag --native-endpoint`). All `picurate tag` captioning options (`style`, `threshold`, `general_threshold`, `character_threshold`, `copyright_threshold`, `meta_threshold`, `artist_threshold`, `no_artist`, `override_artist_tag`, `rating`, `meta`, `resolution`, `prefix`, `always_first_tags`, `undesired_tags`, `tag_replacement`, `caption_separator`) can be passed flat at the top level or under a `"caption"` object. Fetch the full vocabulary and per-category F1 thresholds once from `GET /v1/tagger/vocabulary`.
 
 ## Built-in benchmarking
 
