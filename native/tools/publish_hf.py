@@ -203,7 +203,6 @@ def render_model_card(
 
     total_bytes = sum(p.stat().st_size for p in files)
     is_w8a8 = precision == "w8a8"
-    relation = "quantized" if is_w8a8 else "converted"
 
     tags = [
         "picurate-cpu",
@@ -216,7 +215,7 @@ def render_model_card(
         *spec["extra_tags"],
     ]
     if is_w8a8:
-        tags.extend(["smoothquant", "gptq", "int8"])
+        tags.extend(["quantized", "smoothquant", "gptq", "int8"])
 
     hf_datasets = _extract_hf_dataset_ids(quant.get("datasets", {})) if quant else []
 
@@ -224,7 +223,10 @@ def render_model_card(
     lines.append(f"license: {license_id}")
     if upstream_repo != "unknown":
         lines.append(f"base_model: {upstream_repo}")
-        lines.append(f"base_model_relation: {relation}")
+        if is_w8a8:
+            # Hugging Face Hub only accepts quantized/finetune/adapter/merge for base_model_relation;
+            # omit the field on the fp32 branch rather than emitting an invalid enum value.
+            lines.append("base_model_relation: quantized")
     lines.append(f"pipeline_tag: {spec['pipeline_tag']}")
     lines.append("library_name: picurate-cpu")
     if hf_datasets:
@@ -335,7 +337,11 @@ def render_model_card(
     lines.append("## Usage")
     lines.append("")
     lines.append(
-        "`picurate-cpu` stays offline and reads model directories from local disk. Download this branch with the Hugging Face CLI:"
+        "Install `picurate-cpu` (pre-built binaries or source) from "
+        "[picurate-toolkit](https://github.com/NeoChen1024/picurate-toolkit) "
+        "(see [Releases](https://github.com/NeoChen1024/picurate-toolkit/releases)). "
+        "`picurate-cpu` stays offline and reads model directories from local disk. "
+        "Download this branch with the Hugging Face CLI:"
     )
     lines.append("")
     local_dir = f"./models/{spec['default_slug']}" + (f"-{revision}" if revision != "main" else "")
