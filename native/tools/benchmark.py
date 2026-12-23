@@ -157,27 +157,34 @@ class NativeServer:
         siglip_seq_len: int,
         log_dir: Path,
         threads: int = 0,
+        max_batch_size: int | None = None,
+        batch_window_ms: int | None = None,
     ) -> None:
         self.port = _free_port()
         self.log_path = log_dir / f"server-{siglip_seq_len}-{self.port}.log"
         self._log = self.log_path.open("w", encoding="utf-8")
+        command = [
+            str(binary),
+            "serve",
+            "--embeddinggemma-blob",
+            str(gemma_blob),
+            "--siglip2-blob",
+            str(siglip_blob),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--siglip-seq-len",
+            str(siglip_seq_len),
+            "--threads",
+            str(threads),
+        ]
+        if max_batch_size is not None:
+            command.extend(["--max-batch-size", str(max_batch_size)])
+        if batch_window_ms is not None:
+            command.extend(["--batch-window-ms", str(batch_window_ms)])
         self.process = subprocess.Popen(
-            [
-                str(binary),
-                "serve",
-                "--embeddinggemma-blob",
-                str(gemma_blob),
-                "--siglip2-blob",
-                str(siglip_blob),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                "--siglip-seq-len",
-                str(siglip_seq_len),
-                "--threads",
-                str(threads),
-            ],
+            command,
             stdout=self._log,
             stderr=subprocess.STDOUT,
             text=True,
@@ -190,6 +197,8 @@ class NativeServer:
         self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1800)
         self.siglip_seq_len = siglip_seq_len
         self.threads = int(health.get("threads", 0) or 0)
+        self.max_batch_size = int(health.get("max_batch_size", 0) or 0)
+        self.batch_window_ms = int(health.get("batch_window_ms", 0) or 0)
 
     def embeddings(self, body: bytes) -> dict[str, Any]:
         self.connection.request(

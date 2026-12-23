@@ -1,5 +1,6 @@
 //! SigLIP2 NaFlex image tower, matching Google's official bilinear position resampling and attention pooling.
 
+use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::image::{SIGLIP_PATCH, resize_f32_bilinear_aa_hwc};
@@ -252,7 +253,7 @@ impl<'a> Siglip2VisionModel<'a> {
         }
         let m = batch * seq_len;
 
-        let mut x = vec![0.0f32; m * hidden];
+        let mut x = ScratchVec::zeroed(m * hidden);
         linear(
             patches,
             m,
@@ -325,13 +326,13 @@ impl<'a> Siglip2VisionModel<'a> {
         }
         trace("image_patch_embedding", &x, &[batch, seq_len, hidden])?;
 
-        let mut normed = vec![0.0f32; m * hidden];
-        let mut q = vec![0.0f32; m * hidden];
-        let mut k = vec![0.0f32; m * hidden];
-        let mut v = vec![0.0f32; m * hidden];
-        let mut attn = vec![0.0f32; m * hidden];
-        let mut proj = vec![0.0f32; m * hidden];
-        let mut mlp_hidden = vec![0.0f32; m * mlp];
+        let mut normed = ScratchVec::zeroed(m * hidden);
+        let mut q = ScratchVec::zeroed(m * hidden);
+        let mut k = ScratchVec::zeroed(m * hidden);
+        let mut v = ScratchVec::zeroed(m * hidden);
+        let mut attn = ScratchVec::zeroed(m * hidden);
+        let mut proj = ScratchVec::zeroed(m * hidden);
+        let mut mlp_hidden = ScratchVec::zeroed(m * mlp);
         const QUERY_BLOCK: usize = 32;
         let packed_key_cols = padded_attention_keys(seq_len);
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
@@ -524,8 +525,8 @@ impl<'a> Siglip2VisionModel<'a> {
         trace("image_final_norm", &normed, &[batch, seq_len, hidden])?;
 
         // ONE-query attention pool with the learned probe.
-        let mut pool_q = vec![0.0f32; batch * hidden];
-        let mut pool_latent_batch = vec![0.0f32; batch * hidden];
+        let mut pool_q = ScratchVec::zeroed(batch * hidden);
+        let mut pool_latent_batch = ScratchVec::zeroed(batch * hidden);
         for b in 0..batch {
             pool_latent_batch[b * hidden..(b + 1) * hidden].copy_from_slice(self.pool_latent);
         }
@@ -538,7 +539,7 @@ impl<'a> Siglip2VisionModel<'a> {
             Some(self.pool_q_bias),
             &mut pool_q,
         );
-        let mut pool_kv = vec![0.0f32; m * hidden * 2];
+        let mut pool_kv = ScratchVec::zeroed(m * hidden * 2);
         linear(
             &normed,
             m,
@@ -548,7 +549,7 @@ impl<'a> Siglip2VisionModel<'a> {
             Some(self.pool_kv_bias),
             &mut pool_kv,
         );
-        let mut pooled = vec![0.0f32; batch * hidden];
+        let mut pooled = ScratchVec::zeroed(batch * hidden);
         let mut pool_head_out = vec![0.0f32; heads * batch * head_dim];
         let process_pool_head = |head: usize, head_out: &mut [f32]| {
             head_out.fill(0.0);
@@ -615,7 +616,7 @@ impl<'a> Siglip2VisionModel<'a> {
             Some(self.pool_out_bias),
             &mut pool_proj,
         );
-        let mut pool_norm = vec![0.0f32; batch * hidden];
+        let mut pool_norm = ScratchVec::zeroed(batch * hidden);
         layer_norm(
             &pool_proj,
             batch,
@@ -625,7 +626,7 @@ impl<'a> Siglip2VisionModel<'a> {
             eps,
             &mut pool_norm,
         );
-        let mut pool_mlp = vec![0.0f32; batch * mlp];
+        let mut pool_mlp = ScratchVec::zeroed(batch * mlp);
         linear(
             &pool_norm,
             batch,
@@ -636,7 +637,7 @@ impl<'a> Siglip2VisionModel<'a> {
             &mut pool_mlp,
         );
         gelu_tanh_in_place(&mut pool_mlp);
-        let mut pool_residual = vec![0.0f32; batch * hidden];
+        let mut pool_residual = ScratchVec::zeroed(batch * hidden);
         linear(
             &pool_mlp,
             batch,

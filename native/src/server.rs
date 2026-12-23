@@ -19,7 +19,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 
 const GEMMA_DIMENSIONS: [usize; 4] = [128, 256, 512, 768];
 const SIGLIP_DIMENSIONS: [usize; 1] = [1152];
@@ -42,6 +44,10 @@ pub struct ServerConfig {
     pub port: u16,
     pub siglip_seq_len: usize,
     pub threads: usize,
+    /// Maximum samples coalesced into one CPU text micro-batch (1..=15).
+    pub max_batch_size: usize,
+    /// Time to wait for peer text requests before dispatching a micro-batch.
+    pub batch_window_ms: u64,
 }
 
 struct ModelSet {
@@ -161,6 +167,21 @@ struct ComputedEmbeddings {
     dimensions: usize,
     prompt_tokens: usize,
     encoding_format: EncodingFormat,
+}
+
+struct PendingRequest {
+    request: ParsedRequest,
+    response: oneshot::Sender<std::result::Result<ComputedEmbeddings, ApiError>>,
+}
+
+struct AppState {
+    models: Arc<ModelSet>,
+    embeddinggemma_text: mpsc::Sender<PendingRequest>,
+    siglip2_text: mpsc::Sender<PendingRequest>,
+    embeddinggemma_heavy: mpsc::Sender<PendingRequest>,
+    siglip2_heavy: mpsc::Sender<PendingRequest>,
+    max_batch_size: usize,
+    batch_window_ms: u64,
 }
 
 struct ApiError {
@@ -727,6 +748,148 @@ fn compute_embeddings(
     }
 }
 
+fn compute_text_batch(
+    models: &ModelSet,
+    model_kind: ModelKind,
+    requests: &[ParsedRequest],
+) -> std::result::Result<Vec<ComputedEmbeddings>, ApiError> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    match model_kind {
+        ModelKind::EmbeddingGemma2 => {
+            let mut formatted = Vec::new();
+            let mut spans = Vec::with_capacity(requests.len());
+            for request in requests {
+                let texts = text_only_strings(&request.samples)
+                    .ok_or_else(|| ApiError::internal("text worker received a non-text request"))?;
+                let start = formatted.len();
+                for text in texts {
+                    let value = match &request.prompt {
+                        Some(prefix) => format!("{prefix}{text}"),
+                        None => text,
+                    };
+                    formatted.push(value);
+                }
+                spans.push((start, formatted.len() - start));
+            }
+            let batch = models
+                .embeddinggemma_tokenizer
+                .encode_batch_packed(&formatted)
+                .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
+            if batch.max_seq_len > models.embeddinggemma_config.max_length {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "input has {} tokens; the EmbeddingGemma 2 context limit is {}",
+                        batch.max_seq_len, models.embeddinggemma_config.max_length
+                    ),
+                    Some("input"),
+                ));
+            }
+            let model = EmbeddingGemma2TextModel::from_blob(&models.embeddinggemma_blob)
+                .map_err(|error| ApiError::internal(format!("load EmbeddingGemma 2: {error}")))?;
+            let raw = model
+                .encode_packed(&batch.input_ids, &batch.cu_seqlens)
+                .map_err(|error| {
+                    ApiError::internal(format!("EmbeddingGemma 2 inference: {error}"))
+                })?;
+            let full_dim = model.config().embedding_dim;
+            if raw.len() != formatted.len() * full_dim {
+                return Err(ApiError::internal(format!(
+                    "EmbeddingGemma 2 returned {} floats for {} samples",
+                    raw.len(),
+                    formatted.len()
+                )));
+            }
+            let mut results = Vec::with_capacity(requests.len());
+            for (request, &(start, count)) in requests.iter().zip(&spans) {
+                let rows = &raw[start * full_dim..(start + count) * full_dim];
+                let vectors = l2_normalize_prefix_rows(rows, full_dim, request.dimensions);
+                let prompt_tokens = (start..start + count)
+                    .map(|index| batch.cu_seqlens[index + 1] - batch.cu_seqlens[index])
+                    .sum();
+                results.push(ComputedEmbeddings {
+                    model_id: request.model.id(),
+                    vectors,
+                    count: request.samples.len(),
+                    dimensions: request.dimensions,
+                    prompt_tokens,
+                    encoding_format: request.encoding_format,
+                });
+            }
+            Ok(results)
+        }
+        ModelKind::Siglip2 => {
+            let mut texts = Vec::new();
+            let mut spans = Vec::with_capacity(requests.len());
+            for request in requests {
+                let request_texts = text_only_strings(&request.samples)
+                    .ok_or_else(|| ApiError::internal("text worker received a non-text request"))?;
+                let start = texts.len();
+                texts.extend(request_texts);
+                spans.push((start, texts.len() - start));
+            }
+            let token_ids = models
+                .siglip2_tokenizer
+                .encode_batch(&texts)
+                .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
+            let model = Siglip2TextModel::from_blob(&models.siglip2_blob)
+                .map_err(|error| ApiError::internal(format!("load SigLIP2: {error}")))?;
+            let dimensions = model.config().projection_size;
+            if requests
+                .iter()
+                .any(|request| request.dimensions != dimensions)
+            {
+                return Err(ApiError::internal("SigLIP2 dimensions mismatch"));
+            }
+            let mut raw = model
+                .encode_ids(&token_ids, texts.len())
+                .map_err(|error| ApiError::internal(format!("SigLIP2 inference: {error}")))?;
+            l2_normalize_rows(&mut raw, dimensions);
+            let context = models.siglip2_tokenizer.context();
+            let mut results = Vec::with_capacity(requests.len());
+            for (request, &(start, count)) in requests.iter().zip(&spans) {
+                let vectors = raw[start * dimensions..(start + count) * dimensions].to_vec();
+                let prompt_tokens = token_ids[start * context..(start + count) * context]
+                    .iter()
+                    .filter(|&&id| id != 0)
+                    .count();
+                results.push(ComputedEmbeddings {
+                    model_id: request.model.id(),
+                    vectors,
+                    count: request.samples.len(),
+                    dimensions: request.dimensions,
+                    prompt_tokens,
+                    encoding_format: request.encoding_format,
+                });
+            }
+            Ok(results)
+        }
+    }
+}
+
+fn compute_text_batch_with_fallback(
+    models: &ModelSet,
+    model_kind: ModelKind,
+    requests: &[ParsedRequest],
+) -> Vec<std::result::Result<ComputedEmbeddings, ApiError>> {
+    match compute_text_batch(models, model_kind, requests) {
+        Ok(results) => results.into_iter().map(Ok).collect(),
+        Err(_) => requests
+            .iter()
+            .map(|request| {
+                compute_text_batch(models, model_kind, std::slice::from_ref(request)).map(
+                    |mut results| {
+                        results
+                            .pop()
+                            .expect("single-request batch returns one result")
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
 fn encode_base64(values: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for value in values {
@@ -767,7 +930,7 @@ fn embeddings_response(computed: ComputedEmbeddings) -> Response {
     .into_response()
 }
 
-async fn embeddings(State(models): State<Arc<ModelSet>>, body: Bytes) -> Response {
+async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let value: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => {
@@ -779,24 +942,43 @@ async fn embeddings(State(models): State<Arc<ModelSet>>, body: Bytes) -> Respons
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
-    match tokio::task::spawn_blocking(move || compute_embeddings(&models, request)).await {
+    let text_only = text_only_strings(&request.samples).is_some();
+    let sender = match (request.model, text_only) {
+        (ModelKind::EmbeddingGemma2, true) => state.embeddinggemma_text.clone(),
+        (ModelKind::EmbeddingGemma2, false) => state.embeddinggemma_heavy.clone(),
+        (ModelKind::Siglip2, true) => state.siglip2_text.clone(),
+        (ModelKind::Siglip2, false) => state.siglip2_heavy.clone(),
+    };
+    let (response_tx, response_rx) = oneshot::channel();
+    if sender
+        .send(PendingRequest {
+            request,
+            response: response_tx,
+        })
+        .await
+        .is_err()
+    {
+        return ApiError::internal("inference queue is closed").into_response();
+    }
+    match response_rx.await {
         Ok(Ok(computed)) => embeddings_response(computed),
         Ok(Err(error)) => error.into_response(),
-        Err(error) => {
-            ApiError::internal(format!("inference worker failed: {error}")).into_response()
-        }
+        Err(_) => ApiError::internal("inference worker dropped the response").into_response(),
     }
 }
 
-async fn health() -> Json<Value> {
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "models": ["embeddinggemma-2", "siglip2-so400m-patch16-naflex"],
         "threads": crate::runtime::threads(),
+        "max_batch_size": state.max_batch_size,
+        "batch_window_ms": state.batch_window_ms,
     }))
 }
 
-async fn model_list(State(models): State<Arc<ModelSet>>) -> Json<Value> {
+async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let models = &state.models;
     let gemma_meta = models.embeddinggemma_blob.metadata();
     let siglip_meta = models.siglip2_blob.metadata();
     let logit_scale = siglip_meta
@@ -921,7 +1103,101 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
     })
 }
 
+async fn text_worker(
+    model_kind: ModelKind,
+    mut receiver: mpsc::Receiver<PendingRequest>,
+    models: Arc<ModelSet>,
+    max_batch_size: usize,
+    batch_window_ms: u64,
+) {
+    let window = Duration::from_millis(batch_window_ms);
+    let mut pending = None;
+    loop {
+        let first = match pending.take() {
+            Some(item) => item,
+            None => match receiver.recv().await {
+                Some(item) => item,
+                None => break,
+            },
+        };
+        let mut batch = vec![first];
+        let mut samples = batch[0].request.samples.len();
+        if samples < max_batch_size && max_batch_size > 1 {
+            let deadline = tokio::time::Instant::now() + window;
+            while samples < max_batch_size {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, receiver.recv()).await {
+                    Ok(Some(item)) => {
+                        let count = item.request.samples.len();
+                        if count >= max_batch_size || samples + count > max_batch_size {
+                            pending = Some(item);
+                            break;
+                        }
+                        samples += count;
+                        batch.push(item);
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        process_text_batch(model_kind, &models, batch).await;
+    }
+}
+
+async fn process_text_batch(
+    model_kind: ModelKind,
+    models: &Arc<ModelSet>,
+    batch: Vec<PendingRequest>,
+) {
+    let (requests, senders): (Vec<_>, Vec<_>) = batch
+        .into_iter()
+        .map(|pending| (pending.request, pending.response))
+        .unzip();
+    let worker_models = models.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        compute_text_batch_with_fallback(&worker_models, model_kind, &requests)
+    })
+    .await;
+    match result {
+        Ok(results) => {
+            for (sender, result) in senders.into_iter().zip(results) {
+                let _ = sender.send(result);
+            }
+        }
+        Err(error) => {
+            let message = format!("inference worker failed: {error}");
+            for sender in senders {
+                let _ = sender.send(Err(ApiError::internal(message.clone())));
+            }
+        }
+    }
+}
+
+async fn heavy_worker(mut receiver: mpsc::Receiver<PendingRequest>, models: Arc<ModelSet>) {
+    while let Some(pending) = receiver.recv().await {
+        let PendingRequest { request, response } = pending;
+        let worker_models = models.clone();
+        let result =
+            tokio::task::spawn_blocking(move || compute_embeddings(&worker_models, request)).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => Err(ApiError::internal(format!(
+                "inference worker failed: {error}"
+            ))),
+        };
+        let _ = response.send(result);
+    }
+}
+
 pub fn serve(config: ServerConfig) -> Result<()> {
+    if config.max_batch_size == 0 || config.max_batch_size >= 16 {
+        return Err(Error::new(
+            "--max-batch-size must be between 1 and 15 on CPU",
+        ));
+    }
     crate::runtime::init(config.threads)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -932,12 +1208,42 @@ pub fn serve(config: ServerConfig) -> Result<()> {
 
 async fn serve_async(config: ServerConfig) -> Result<()> {
     let models = Arc::new(load_models(&config)?);
+    const QUEUE_CAPACITY: usize = 256;
+    let (embeddinggemma_text, embeddinggemma_text_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (siglip2_text, siglip2_text_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (embeddinggemma_heavy, embeddinggemma_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (siglip2_heavy, siglip2_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
+    tokio::spawn(text_worker(
+        ModelKind::EmbeddingGemma2,
+        embeddinggemma_text_rx,
+        models.clone(),
+        config.max_batch_size,
+        config.batch_window_ms,
+    ));
+    tokio::spawn(text_worker(
+        ModelKind::Siglip2,
+        siglip2_text_rx,
+        models.clone(),
+        config.max_batch_size,
+        config.batch_window_ms,
+    ));
+    tokio::spawn(heavy_worker(embeddinggemma_heavy_rx, models.clone()));
+    tokio::spawn(heavy_worker(siglip2_heavy_rx, models.clone()));
+    let state = Arc::new(AppState {
+        models,
+        embeddinggemma_text,
+        siglip2_text,
+        embeddinggemma_heavy,
+        siglip2_heavy,
+        max_batch_size: config.max_batch_size,
+        batch_window_ms: config.batch_window_ms,
+    });
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(model_list))
         .route("/v1/embeddings", post(embeddings))
         .fallback(not_found)
-        .with_state(models);
+        .with_state(state);
     let address = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&address).await?;
     eprintln!("{ENGINE_NAME} listening on http://{address}");

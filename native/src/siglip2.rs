@@ -1,3 +1,4 @@
+use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{LinearWeight, gelu_tanh_in_place, layer_norm, linear, self_attention};
@@ -206,7 +207,7 @@ impl<'a> Siglip2TextModel<'a> {
         }
 
         let m = batch * seq;
-        let mut x = vec![0.0f32; m * hidden];
+        let mut x = ScratchVec::zeroed(m * hidden);
         for b in 0..batch {
             for pos in 0..seq {
                 let token = token_ids[b * seq + pos] as usize;
@@ -227,13 +228,13 @@ impl<'a> Siglip2TextModel<'a> {
         let token_shape = [batch, seq, hidden];
         trace("text_initial_embedding", &x, &token_shape)?;
 
-        let mut normed = vec![0.0f32; m * hidden];
-        let mut q = vec![0.0f32; m * hidden];
-        let mut k = vec![0.0f32; m * hidden];
-        let mut v = vec![0.0f32; m * hidden];
-        let mut attn = vec![0.0f32; m * hidden];
-        let mut proj = vec![0.0f32; m * hidden];
-        let mut mlp_hidden = vec![0.0f32; m * mlp];
+        let mut normed = ScratchVec::zeroed(m * hidden);
+        let mut q = ScratchVec::zeroed(m * hidden);
+        let mut k = ScratchVec::zeroed(m * hidden);
+        let mut v = ScratchVec::zeroed(m * hidden);
+        let mut attn = ScratchVec::zeroed(m * hidden);
+        let mut proj = ScratchVec::zeroed(m * hidden);
+        let mut mlp_hidden = ScratchVec::zeroed(m * mlp);
 
         for (index, layer) in self.layers.iter().enumerate() {
             layer_norm(
@@ -336,7 +337,7 @@ impl<'a> Siglip2TextModel<'a> {
         );
         trace("text_final_norm", &normed, &token_shape)?;
 
-        let mut last = vec![0.0f32; batch * hidden];
+        let mut last = ScratchVec::zeroed(batch * hidden);
         for b in 0..batch {
             let start = (b * seq + (seq - 1)) * hidden;
             last[b * hidden..(b + 1) * hidden].copy_from_slice(&normed[start..start + hidden]);

@@ -2,6 +2,7 @@
 //!
 //! Model forwards are hand-written compositions of the shared FP32 ops; there is no graph runtime.
 
+mod arena;
 pub mod blob;
 pub mod embeddinggemma2;
 pub mod embeddinggemma2_model;

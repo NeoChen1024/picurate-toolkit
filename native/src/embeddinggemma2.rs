@@ -1,3 +1,4 @@
+use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{
@@ -561,7 +562,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
         let eps = cfg.rms_norm_eps;
 
         let embed_scale = (hidden as f32).sqrt();
-        let mut x = vec![0.0f32; total * hidden];
+        let mut x = ScratchVec::zeroed(total * hidden);
         let mut image_token_positions = Vec::new();
         for token_index in 0..total {
             let token_id = token_ids[token_index];
@@ -616,7 +617,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
         }
 
         // Projection-only PLE: one projection from scaled token embeddings, split per layer and RMS-normalized.
-        let mut ple = vec![0.0f32; total * ple_dim];
+        let mut ple = ScratchVec::zeroed(total * ple_dim);
         linear(
             &x,
             total,
@@ -627,7 +628,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
             &mut ple,
         );
         let ple_scale = (hidden as f32).powf(-0.5);
-        for value in &mut ple {
+        for value in ple.iter_mut() {
             *value *= ple_scale;
         }
         rms_norm_in_place(
@@ -673,19 +674,19 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
             .max()
             .unwrap_or(0);
 
-        let mut normed = vec![0.0f32; total * hidden];
-        let mut q = vec![0.0f32; total * max_q_dim];
-        let mut k = vec![0.0f32; total * max_kv_dim];
-        let mut v = vec![0.0f32; total * max_kv_dim];
-        let mut attn_out = vec![0.0f32; total * max_q_dim];
-        let mut proj_out = vec![0.0f32; total * hidden];
-        let mut mlp_gate = vec![0.0f32; total * intermediate];
-        let mut mlp_up = vec![0.0f32; total * intermediate];
-        let mut ple_layer = vec![0.0f32; total * per];
-        let mut ple_gate = vec![0.0f32; total * per];
+        let mut normed = ScratchVec::zeroed(total * hidden);
+        let mut q = ScratchVec::zeroed(total * max_q_dim);
+        let mut k = ScratchVec::zeroed(total * max_kv_dim);
+        let mut v = ScratchVec::zeroed(total * max_kv_dim);
+        let mut attn_out = ScratchVec::zeroed(total * max_q_dim);
+        let mut proj_out = ScratchVec::zeroed(total * hidden);
+        let mut mlp_gate = ScratchVec::zeroed(total * intermediate);
+        let mut mlp_up = ScratchVec::zeroed(total * intermediate);
+        let mut ple_layer = ScratchVec::zeroed(total * per);
+        let mut ple_gate = ScratchVec::zeroed(total * per);
         const QUERY_BLOCK: usize = 32;
         let mut attention_jobs: Vec<TextAttentionJob> = Vec::new();
-        let mut attention_job_out = Vec::new();
+        let mut attention_job_out = ScratchVec::zeroed(0);
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
             let attention = &layer.attention;
@@ -806,7 +807,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                 }
             }
             let block_elems = QUERY_BLOCK * head_dim;
-            attention_job_out.resize(attention_jobs.len() * block_elems, 0.0);
+            attention_job_out.resize_zeroed(attention_jobs.len() * block_elems);
             let process_job = |job: &TextAttentionJob, out: &mut [f32]| {
                 if job.key_hi == job.key_lo {
                     out[..job.qcount * head_dim].fill(0.0);
@@ -997,7 +998,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                 &[trace_batch, trace_seq, hidden],
             )?;
         }
-        let mut projected = vec![0.0f32; total * embedding_dim];
+        let mut projected = ScratchVec::zeroed(total * embedding_dim);
         linear(
             &normed,
             total,

@@ -1,6 +1,7 @@
 //! EmbeddingGemma 2 (Gemma 4) vision tower: patch embedder, 16 bidirectional layers with axial 2D RoPE,
 //! 3x3 patch pooling, and the scale-free RMSNorm + linear projection into the text hidden size.
 
+use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{
@@ -324,11 +325,11 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
 
         // Patch embedding: pixels in [0,1] are transformed by 2*(x - 0.5), then projected. Padding pixels are zero
         // and therefore become the constant -1 vector; only their position embedding is zeroed.
-        let mut scaled_pixels = vec![0.0f32; total_tokens * patch_dim];
+        let mut scaled_pixels = ScratchVec::zeroed(total_tokens * patch_dim);
         for (dst, &src) in scaled_pixels.iter_mut().zip(pixel_values.iter()) {
             *dst = 2.0 * (src - 0.5);
         }
-        let mut x = vec![0.0f32; total_tokens * hidden];
+        let mut x = ScratchVec::zeroed(total_tokens * hidden);
         linear(
             &scaled_pixels,
             total_tokens,
@@ -364,8 +365,8 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
             let exponent = (2 * i) as f32 / spatial_dim as f32;
             inv_freq.push(1.0 / cfg.rope_theta.powf(exponent));
         }
-        let mut rope_cos = vec![0.0f32; 2 * total_tokens * half_freqs];
-        let mut rope_sin = vec![0.0f32; 2 * total_tokens * half_freqs];
+        let mut rope_cos = ScratchVec::zeroed(2 * total_tokens * half_freqs);
+        let mut rope_sin = ScratchVec::zeroed(2 * total_tokens * half_freqs);
         for token in 0..total_tokens {
             let pos_x = position_ids[token * 2] as f32;
             let pos_y = position_ids[token * 2 + 1] as f32;
@@ -381,14 +382,14 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
         }
 
         let q_dim = heads * head_dim;
-        let mut normed = vec![0.0f32; total_tokens * hidden];
-        let mut q = vec![0.0f32; total_tokens * q_dim];
-        let mut k = vec![0.0f32; total_tokens * q_dim];
-        let mut v = vec![0.0f32; total_tokens * q_dim];
-        let mut attn = vec![0.0f32; total_tokens * hidden];
-        let mut proj = vec![0.0f32; total_tokens * hidden];
-        let mut mlp_gate = vec![0.0f32; total_tokens * intermediate];
-        let mut mlp_up = vec![0.0f32; total_tokens * intermediate];
+        let mut normed = ScratchVec::zeroed(total_tokens * hidden);
+        let mut q = ScratchVec::zeroed(total_tokens * q_dim);
+        let mut k = ScratchVec::zeroed(total_tokens * q_dim);
+        let mut v = ScratchVec::zeroed(total_tokens * q_dim);
+        let mut attn = ScratchVec::zeroed(total_tokens * hidden);
+        let mut proj = ScratchVec::zeroed(total_tokens * hidden);
+        let mut mlp_gate = ScratchVec::zeroed(total_tokens * intermediate);
+        let mut mlp_up = ScratchVec::zeroed(total_tokens * intermediate);
         const QUERY_BLOCK: usize = 32;
         let packed_key_cols = padded_attention_keys(max_patches);
         let mut attn_head_out = Vec::new();
@@ -692,7 +693,7 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
         )?;
 
         // Multimodal embedder: scale-free RMSNorm followed by the 768 -> 512 linear projection.
-        let mut normed_soft = vec![0.0f32; total_valid_blocks * hidden];
+        let mut normed_soft = ScratchVec::zeroed(total_valid_blocks * hidden);
         rms_norm(
             &pooled_valid,
             total_valid_blocks,
