@@ -29,8 +29,10 @@ picurate-dataset-editor my-dataset
   is never changed, and later changes to it are not picked up.
 * An image already in the project, through any source folder that contains it, is skipped and keeps its edits, so
   importing a directory again only adds what is new; nothing appears without an import or a sync.
-* Images are only statted (size, mtime), never read, so importing a large library over the network is quick. Progress
-  is committed every 1000 images; an interrupted import is resumed by running it again.
+* Images are only statted (size, mtime), never read, so importing a large library over the network is quick. When
+  `picurate_native` is installed, directory walking and sequential metadata statting (`list_image_files`,
+  `stat_paths`) run in Rust without holding the GIL. Progress is committed every 1000 images; an interrupted import is
+  resumed by running it again.
 
 **Sync** brings a project up to date with its source folders, as they were imported: new images of an imported
 directory are added (recursive, hidden and filtered as the last import of that directory was; a folder from which only single files were imported

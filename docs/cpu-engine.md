@@ -14,7 +14,7 @@ Out of scope: text generation, KV caches, GPUs, ARM, pre-AVX2 x86 CPUs, AVIF, tr
 
 ## Ground truth
 
-Google's official model releases define the numerical specification: `google/embeddinggemma-2` for EmbeddingGemma 2 and `google/siglip2-so400m-patch16-naflex` for SigLIP2 NaFlex. In this repository, `src/picurate/common/siglip_image.py` and `src/picurate/common/siglip_text.py` implement the SigLIP2 reference towers. If this document and the official implementation disagree, the official implementation wins.
+Official model releases define the numerical specification: `google/embeddinggemma-2` for EmbeddingGemma 2, `google/siglip2-so400m-patch16-naflex` for SigLIP2 NaFlex, and `pixai-labs/pixai-tagger-v1.0` for PixAI Tagger v1.0. In this repository, `src/picurate/common/siglip_image.py` and `src/picurate/common/siglip_text.py` implement the SigLIP2 reference towers, and `src/picurate/tagger/model.py` plus `src/picurate/tagger/captions.py` implement the tagger and captioner reference. If this document and the official implementation disagree, the official implementation wins.
 
 ## EmbeddingGemma 2 specification
 
@@ -106,11 +106,11 @@ Long sequences and high patch budgets are bound by attention. Short text queries
 
 ## Model directory format
 
-`native/tools/pack_model.py` converts pinned HuggingFace checkpoints into self-contained model directories under `native/models/<name>/`. Each directory contains three standard files:
+`native/tools/pack_model.py` converts pinned HuggingFace checkpoints into self-contained model directories under `native/models/<name>/`. Each directory contains standard files:
 
 - `model.safetensors`: pre-packed tensor weights in standard `safetensors` format, with the header padded so tensor data starts on a 64-byte boundary.
-- `config.json`: model kind, precision (`fp32` or `w8a8`), source repository, revision, tower geometry, and SigLIP2 logit parameters.
-- `tokenizer.json`: the HuggingFace tokenizer definition loaded directly by the `tokenizers` crate.
+- `config.json`: model kind, precision (`fp32` or `w8a8`), source repository, revision, tower geometry, quantization holdout stats, and model-specific metadata (SigLIP2 logit parameters or PixAI tagger vocabulary and thresholds).
+- `tokenizer.json`: the HuggingFace tokenizer definition loaded directly by the `tokenizers` crate (text and multimodal models only; omitted for `pixai_tagger`).
 
 Offline weight layouts in `model.safetensors`:
 
@@ -161,7 +161,7 @@ Shared execution mechanisms:
 - Pre-norm groups (`qkv`, `gate_up`, and `fc1`) fold `smooth_inv` offline into the preceding `RMSNorm` or `LayerNorm` weights, omitting runtime `.smooth_inv` tensors and multiplications.
 - Audio Conformer `ClippableLinear` layers apply `input_min` and `input_max` clamps between the norm and the linear projection, so they store explicit `.smooth_inv` vectors instead of folding across clamps.
 - Internal transformer and Conformer linear groups use symmetric per-output-channel INT8 weights and dynamic per-token INT8 activations.
-- Token embedding tables, EmbeddingGemma 2 patch/audio-stem/multimodal/output projections, relative-position key projections, the SigLIP2 text head, and the SigLIP2 MAP pooling head remain FP32.
+- Token embedding tables, EmbeddingGemma 2 patch/audio-stem/multimodal/output projections, relative-position key projections, the SigLIP2 text head, the SigLIP2 MAP pooling head, and PixAI Tagger `patch_embed`, `attn_pool`, and 30,877-class linear head remain FP32. PixAI Tagger W8A8 quantizes all 32 ViTDet transformer blocks and calibrates on local image collections (`--image-dir`).
 - On W8A8 models, attention `QK^T` subtracts the per-head key mean, quantizes keys per 16-key panel and queries per row, fuses online-softmax row `exp` with dynamic per-block `u8` probability quantization, and runs INT8 `PV` over 32-key blocks.
 
 ## Image and audio preprocessing
@@ -259,6 +259,8 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 | FP32 per-layer traces | Official PyTorch FP32 hooks (same input features) | Max relative error `<= 1e-4` |
 | FP32 final embedding | Official PyTorch FP32 golden | Cosine similarity `>= 0.99999` |
 | W8A8 INT8 final embedding | FP32 engine | Mean cosine `>= 0.995`, minimum cosine `>= 0.98` |
+| PixAI Tagger FP32 / W8A8 | PyTorch FP32 `ViTDetTagger` / FP32 engine | FP32 rel L2 `<= 1e-4`; W8A8 mean cosine `>= 0.9999`, Danbooru tag F1 `>= 0.99` |
+| PixAI Tagger server captions | `src/picurate/tagger/captions.py` | Exact character-for-character match across `anima` and `sdxl` options |
 | Determinism | Repeat run on same build and ISA | Bitwise identical output |
 
 ## Agreed future work

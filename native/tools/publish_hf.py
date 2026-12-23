@@ -238,7 +238,7 @@ def render_model_card(
     lines.append("")
 
     prec_label = "W8A8 INT8" if is_w8a8 else "FP32"
-    lines.append(f"# {spec['display_name']} — `picurate-cpu` ({prec_label})")
+    lines.append(f"# {spec['display_name']} ({prec_label}, `picurate-cpu`)")
     lines.append("")
     lines.append(
         f"This repository branch (`{revision}`) contains a pre-packed `{precision}` build of "
@@ -461,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     config_text = (model_dir / "config.json").read_text(encoding="utf-8")
     leaks = scan_for_privacy_leaks(card, label="README.md") + scan_for_privacy_leaks(config_text, label="config.json")
     if leaks:
-        print("PRIVACY CHECK FAILED — refusing to publish:", file=sys.stderr)
+        print("PRIVACY CHECK FAILED (refusing to publish):", file=sys.stderr)
         for item in leaks:
             print(f"  - {item}", file=sys.stderr)
         return 2

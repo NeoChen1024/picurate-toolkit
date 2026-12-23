@@ -38,6 +38,8 @@ training = [
 ]
 # Reference model stack for the native CPU engine's golden dumps and baselines (docs/cpu-engine.md).
 golden = ["pyarrow", "scipy", "sentence-transformers>=6.1", "soundfile", "transformers>=5.19"]
+# Every optional runtime feature (GUIs, watermark repair, CLIP training, and native model packing/calibration).
+all = ["picurate-toolkit[gui,repair,training,golden]"]
 
 [project.scripts]
 picurate-dedupe = "picurate.dedupe.cli:cli"

@@ -53,8 +53,9 @@ search model is free to lose the detail sensitivity the deduper needs.
   antialiasing), so a trained tower is in the layout the deduper loads. Attention runs on flash-attn's
   variable-length kernels when the package is installed (`model.attention = "flash"`, the default then): the valid
   patches of a batch are packed into one sequence, so padding costs nothing and no mask is needed. Without it
-  (`"sdpa"`), the padded batch is masked in PyTorch's `scaled_dot_product_attention`, which then cannot use its
-  flash kernel.
+  (`"sdpa"`), training masks the padded batch in PyTorch's `scaled_dot_product_attention`, which cannot use its flash
+  kernel (inference in `picurate-dedupe` uses PyTorch's built-in `aten._flash_attention_forward` on CUDA in `fp16` or
+  `bf16`).
 * Preprocessing at training time must match inference: aspect ratio kept, bilinear, mean/std 0.5, the same patch
   budget (`--seq-len`, 1024 by default). A tower trained on 256-patch inputs and evaluated at 1024 is a different
   model.
@@ -245,7 +246,7 @@ percentile). The real duplicate groups of a deduplicated library are the validat
 `export` writes a checkpoint's evaluation weights in FP32 with LoRA merged, as safetensors: `image.*` in timm's
 layout, for the search route `text.*` in `TextTower`'s, `logit_scale` and `logit_bias`, and a name in the metadata.
 The name identifies the model the way a timm model ID does: a database is bound to it, so a test version needs a
-name of its own. The deduper cannot load an export yet.
+name of its own. Pass the exported file path to `picurate-dedupe -m <export.safetensors>` to use it for deduplication.
 
 ## Text side: token limits
 

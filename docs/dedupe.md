@@ -176,13 +176,15 @@ deduplicated with `dedupe-import --import-db` and then moved into the library av
 
 The review database is described under [picurate-curate](curate.md#review-database).
 
-**Matching.** Embeddings are loaded as one `(N, D)` array and uploaded once. The self-dedupe searches the upper
-triangle of the distance matrix in blocks of rows (each distance block under 256 MiB), collects all pairs under the
-threshold and merges them into connected components, since A~B and B~C does not imply A~C. 100k images take about a
-second on an RTX 4080-class GPU. On CUDA with Triton (bundled with PyTorch on Linux) a small kernel reads the FP16
-embeddings and computes `sum((a-b)^2)` in FP32 directly. Elsewhere they are upcast to FP32 and `torch.cdist` is used,
-whose `|a|^2+|b|^2-2ab` form cancels near zero distance: on SigLIP2 embeddings (norm about 11) a distance of 0.1 is
-off by up to about 5e-4, and the error grows with the square of the norm.
+**Matching.** Embeddings are loaded as one `(N, D)` array. Self-dedupe searches the upper triangle of the distance
+matrix in blocks of rows (each distance block under 256 MiB), collects every pair under the threshold, and merges them
+into connected components, since A~B and B~C does not imply A~C. 100k images take about a second on an RTX 4080-class
+GPU. On CUDA with Triton (bundled with PyTorch on Linux), a small kernel reads the FP16 embeddings and computes
+`sum((a-b)^2)` in FP32 directly. On CPU with `picurate_native` installed, Rust computes the same direct difference
+with `F16C` plus `AVX2` or `AVX512F` kernels without importing PyTorch and without cancellation error. Without Triton
+or `picurate_native`, embeddings are upcast to FP32 and matched with `torch.cdist`, whose `|a|^2+|b|^2-2ab` form
+cancels near zero distance: on SigLIP2 embeddings (norm about 11), a distance of 0.1 is off by up to about 5e-4, and
+the error grows with the square of the norm.
 
 **Pixel check.** Both images are reduced to the smaller one's size (at most 1024 px on the long side, box filter),
 blurred with a Gaussian of sigma 1.5 px to remove JPEG block edges and ringing, and compared per pixel (largest
@@ -192,22 +194,26 @@ the mean at most 3 (a global colour change fails here) and the peak at most 20 t
 otherwise identical copy fails here: compression noise is spread out, an edit is not). Pairs whose aspect ratios
 differ by more than 1% (crops) and unreadable files never pass; transparency is composited on grey first. On
 synthetic variants of real illustrations: JPEG q60-q90, WebP 80, double compression and a halved re-encode pass
-94.5-100%; 2%-high text and a 6-level colour shift 0%; 1%-high text and 1.5-3% patches 1-2%. Pairs sharing images go
-to the same process, which keeps decoded images within its share of `--pixel-buffer`.
+94.5-100%; 2%-high text and a 6-level colour shift 0%; 1%-high text and 1.5-3% patches 1-2%. When `picurate_native`
+is installed, `check_pixel_pairs` runs this check in Rust on Rayon threads with connected-component scheduling and
+per-worker LRU caches; otherwise pairs sharing images go to the same Python worker process, which keeps decoded images
+within its share of `--pixel-buffer`.
 
-**Encoding pipeline.** `--workers` processes each open a file, decode it and run the model's full preprocessing
-(resize, normalize, patchify, cast to the model dtype), so the main process only stacks ready arrays. It keeps
-`2 * workers` decode jobs in flight, gathers results into batches as they complete (a slow file never blocks the
-others), and submits each batch to the GPU without waiting; a batch's result is written to the database once the
-next one is queued. Memory is bounded by `2 * workers` arrays plus two batches.
+**Encoding pipeline.** When `picurate_native` is installed, GPU encoding reads files sequentially on one I/O thread,
+decodes and resizes on Rayon threads, and streams compact `uint8` patches into a double-buffered pinned host ring with
+on-GPU normalization (unsupported or truncated files fall back to Pillow in Python). With `--native-model-dir`, the
+entire pipeline runs in-process on CPU in Rust without importing PyTorch. Without `picurate_native`, `--workers`
+Python processes each open, decode, and preprocess images, keeping `2 * workers` jobs in flight and committing one
+batch while the next runs on the GPU.
 
 **Model.** Only the image tower is needed: SigLIP2 so400m NaFlex, our own implementation
 (`picurate.common.siglip_image`, the `vision_model` of `google/siglip2-so400m-patch16-naflex`, following Google's
 official implementation; `naflexvit_so400m_patch16_siglip.v2_webli` still identifies the model). NaFlex takes
-the image at its own aspect ratio, resized to at most `--seq-len` patches, so nothing is squashed or cropped; with
-flash-attn installed the valid patches of a batch are packed and attended without padding, otherwise padding is
-masked. Images and the position embedding are resampled bilinearly with antialiasing, as in the official
-implementation. That is what keeps lossy copies close: distance to the original / to the nearest different image is
-0.5 / 5.6 for a JPEG q90 re-save, 0.4 / 5.6 for a 50% downscale and 2.4 / 5.6 for a 25% one, against 0.7 / 8.7,
-1.4 / 8.7 and 4.3 / 8.7 for the fixed 512px SigLIP tower. PE-Core towers are noticeably more sensitive to
-compression artifacts: a JPEG q90 re-save lands 5 to 15 away from the original, overlapping with different pictures.
+the image at its own aspect ratio, resized to at most `--seq-len` patches, so nothing is squashed or cropped. On CUDA
+in `fp16` or `bf16`, valid patches are packed and attended without padding using `flash-attn` when installed or
+PyTorch's built-in `aten._flash_attention_forward` otherwise; on CPU or FP32, padding is masked in SDPA. Images and
+the position embedding are resampled bilinearly with antialiasing, as in the official implementation. That is what
+keeps lossy copies close: distance to the original / to the nearest different image is 0.5 / 5.6 for a JPEG q90
+re-save, 0.4 / 5.6 for a 50% downscale and 2.4 / 5.6 for a 25% one, against 0.7 / 8.7, 1.4 / 8.7 and 4.3 / 8.7 for
+the fixed 512px SigLIP tower. PE-Core towers are noticeably more sensitive to compression artifacts: a JPEG q90
+re-save lands 5 to 15 away from the original, overlapping with different pictures.
