@@ -5,10 +5,11 @@ use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::image::{SIGLIP_PATCH, resize_f32_bilinear_aa_hwc};
 use crate::ops::{
-    AttentionMask, Int8PackedKeys, LinearPart, LinearWeight, PrepackedKeys, add_in_place,
-    attention_key_panels, attention_online, attention_online_packed, attention_scratch_len,
-    avx512_vnni_supported, gelu_tanh_in_place, layer_norm, linear, linear_fused,
-    pack_attention_keys, pack_attention_keys_u8, pack_attention_values, padded_attention_keys,
+    AttentionMask, Int8PackedKeys, Int8PackedValues, LinearPart, LinearWeight, PrepackedKeys,
+    add_in_place, attention_key_panels, attention_online, attention_online_packed,
+    attention_scratch_len, attention_value_blocks, avx512_vnni_supported, gelu_tanh_in_place,
+    layer_norm, linear, linear_fused, pack_attention_keys, pack_attention_keys_u8,
+    pack_attention_values, pack_attention_values_i8, padded_attention_keys,
     scatter_heads_row_major, with_attention_workspace,
 };
 use crate::siglip2::Siglip2TextModel;
@@ -339,6 +340,8 @@ impl<'a> Siglip2VisionModel<'a> {
         const QUERY_BLOCK: usize = 32;
         let packed_key_cols = padded_attention_keys(seq_len);
         let packed_key_panels = attention_key_panels(seq_len);
+        let padded_head_dim = head_dim.next_multiple_of(16);
+        let value_blocks = attention_value_blocks(seq_len);
         let int8_attention = self.int8_attention;
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
         let mut attn_head_out = Vec::new();
@@ -382,6 +385,8 @@ impl<'a> Siglip2VisionModel<'a> {
                     let keys_len = head_dim * packed_key_cols;
                     let values_len = seq_len * head_dim;
                     let u8_keys_len = packed_key_panels * head_dim * 16;
+                    let u8_values_len = value_blocks * 32 * padded_head_dim;
+                    let value_scales_len = value_blocks * padded_head_dim;
                     let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
                     if !int8_attention && workspace.packed_keys.len() < keys_len {
                         workspace.packed_keys.resize(keys_len, 0.0);
@@ -392,7 +397,13 @@ impl<'a> Siglip2VisionModel<'a> {
                     if int8_attention && workspace.packed_key_scales.len() < packed_key_panels {
                         workspace.packed_key_scales.resize(packed_key_panels, 0.0);
                     }
-                    if workspace.packed_values.len() < values_len {
+                    if int8_attention && workspace.packed_values_i8.len() < u8_values_len {
+                        workspace.packed_values_i8.resize(u8_values_len, 0);
+                    }
+                    if int8_attention && workspace.packed_value_scales.len() < value_scales_len {
+                        workspace.packed_value_scales.resize(value_scales_len, 0.0);
+                    }
+                    if !int8_attention && workspace.packed_values.len() < values_len {
                         workspace.packed_values.resize(values_len, 0.0);
                     }
                     if workspace.scratch.len() < scratch_len {
@@ -413,7 +424,21 @@ impl<'a> Siglip2VisionModel<'a> {
                     } else {
                         &mut workspace.packed_key_scales[..0]
                     };
-                    let packed_values = &mut workspace.packed_values[..values_len];
+                    let packed_values = if int8_attention {
+                        &mut workspace.packed_values[..0]
+                    } else {
+                        &mut workspace.packed_values[..values_len]
+                    };
+                    let packed_values_i8 = if int8_attention {
+                        &mut workspace.packed_values_i8[..u8_values_len]
+                    } else {
+                        &mut workspace.packed_values_i8[..0]
+                    };
+                    let packed_value_scales = if int8_attention {
+                        &mut workspace.packed_value_scales[..value_scales_len]
+                    } else {
+                        &mut workspace.packed_value_scales[..0]
+                    };
                     let scratch = &mut workspace.scratch[..scratch_len];
                     let int8_scratch = &mut workspace.int8;
                     for b in 0..batch {
@@ -446,14 +471,29 @@ impl<'a> Siglip2VisionModel<'a> {
                                 packed_keys,
                             );
                         }
-                        pack_attention_values(
-                            v_batch,
-                            hidden,
-                            head_offset,
-                            head_dim,
-                            seq_len,
-                            packed_values,
-                        );
+                        if int8_attention {
+                            pack_attention_values_i8(
+                                v_batch,
+                                hidden,
+                                head_offset,
+                                head_dim,
+                                seq_len,
+                                Some(valid),
+                                value_blocks,
+                                packed_values_i8,
+                                packed_value_scales,
+                                false,
+                            );
+                        } else {
+                            pack_attention_values(
+                                v_batch,
+                                hidden,
+                                head_offset,
+                                head_dim,
+                                seq_len,
+                                packed_values,
+                            );
+                        }
                         let prepacked = if int8_attention {
                             PrepackedKeys::Int8(Int8PackedKeys {
                                 data: packed_keys_u8,
@@ -466,6 +506,21 @@ impl<'a> Siglip2VisionModel<'a> {
                                 stride: packed_key_cols,
                             }
                         };
+                        let prepacked_values = if int8_attention {
+                            Some(Int8PackedValues {
+                                data: packed_values_i8,
+                                scales: packed_value_scales,
+                                padded_head_dim,
+                                blocks: value_blocks,
+                            })
+                        } else {
+                            None
+                        };
+                        let (v_arg, v_stride_arg, v_head_offset_arg) = if int8_attention {
+                            (v_batch, hidden, head_offset)
+                        } else {
+                            (&packed_values[..], head_dim, 0)
+                        };
                         let mut qb = 0usize;
                         while qb < seq_len {
                             let qcount = (seq_len - qb).min(QUERY_BLOCK);
@@ -477,9 +532,10 @@ impl<'a> Siglip2VisionModel<'a> {
                                 hidden,
                                 head_offset,
                                 prepacked,
-                                packed_values,
-                                head_dim,
-                                0,
+                                prepacked_values,
+                                v_arg,
+                                v_stride_arg,
+                                v_head_offset_arg,
                                 head_dim,
                                 qcount,
                                 seq_len,

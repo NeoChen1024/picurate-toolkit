@@ -48,6 +48,8 @@ pub struct Int8AttentionScratch {
     k_packed: Vec<u8>,
     k_scales: Vec<f32>,
     k_mean: Vec<f32>,
+    p_u8: Vec<u8>,
+    p_scales: Vec<f32>,
 }
 
 /// Per-worker scratch for packed attention and online softmax.
@@ -58,6 +60,8 @@ pub struct AttentionWorkspace {
     pub packed_values: Vec<f32>,
     pub packed_keys_u8: Vec<u8>,
     pub packed_key_scales: Vec<f32>,
+    pub packed_values_i8: Vec<i8>,
+    pub packed_value_scales: Vec<f32>,
     pub int8: Int8AttentionScratch,
 }
 
@@ -74,6 +78,15 @@ pub struct Int8PackedKeys<'a> {
     pub data: &'a [u8],
     pub scales: &'a [f32],
     pub panels: usize,
+}
+
+/// Packed per-head V panels for INT8 PV attention.
+#[derive(Clone, Copy)]
+pub struct Int8PackedValues<'a> {
+    pub data: &'a [i8],
+    pub scales: &'a [f32],
+    pub padded_head_dim: usize,
+    pub blocks: usize,
 }
 
 /// Key representation supplied to [`attention_online_packed`].
@@ -1153,6 +1166,12 @@ pub fn attention_key_panels(keys: usize) -> usize {
     keys.div_ceil(16)
 }
 
+/// Number of 32-key blocks used by INT8 PV values for `keys` positions.
+#[inline]
+pub fn attention_value_blocks(keys: usize) -> usize {
+    keys.div_ceil(32)
+}
+
 #[inline]
 fn attention_key_panel_bytes(head_dim: usize) -> usize {
     head_dim * 16
@@ -1628,6 +1647,102 @@ unsafe fn quantize_attention_queries_avx512(
     }
 }
 
+fn quantize_probabilities_u8(
+    score_block: &[f32],
+    queries: usize,
+    key_count: usize,
+    scratch: &mut Int8AttentionScratch,
+) {
+    let padded_queries = queries.next_multiple_of(6);
+    scratch.p_u8.resize(padded_queries * 32, 0);
+    scratch.p_scales.resize(padded_queries, 0.0);
+    scratch.p_u8.fill(0);
+    scratch.p_scales.fill(0.0);
+    if avx512_vnni_supported() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            quantize_probabilities_u8_avx512(score_block, queries, key_count, scratch);
+        }
+    } else {
+        for qi in 0..queries {
+            let row = &score_block[qi * key_count..(qi + 1) * key_count];
+            let max_p = row.iter().copied().fold(0.0f32, f32::max);
+            if max_p <= 0.0 {
+                continue;
+            }
+            let scale = (max_p / 255.0).max(1e-12);
+            let inv = 1.0 / scale;
+            scratch.p_scales[qi] = scale;
+            let dst = &mut scratch.p_u8[qi * 32..qi * 32 + key_count];
+            for (slot, &value) in dst.iter_mut().zip(row.iter()) {
+                *slot = (value * inv).round_ties_even().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn quantize_probabilities_u8_avx512(
+    score_block: &[f32],
+    queries: usize,
+    key_count: usize,
+    scratch: &mut Int8AttentionScratch,
+) {
+    use std::arch::x86_64::{
+        __m128i, __mmask16, _mm_storeu_si128, _mm512_cvtps_epi32, _mm512_cvtusepi32_epi8,
+        _mm512_loadu_ps, _mm512_maskz_loadu_ps, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps,
+        _mm512_roundscale_ps, _mm512_set1_ps, _mm512_setzero_ps, _mm512_storeu_ps,
+    };
+    unsafe {
+        let chunks = key_count / 16;
+        let tail = key_count % 16;
+        let tail_mask: __mmask16 = if tail == 0 {
+            0
+        } else {
+            ((1u32 << tail) - 1) as __mmask16
+        };
+        let zero = _mm512_setzero_ps();
+        let min_q = _mm512_set1_ps(0.0);
+        let max_q = _mm512_set1_ps(255.0);
+        for qi in 0..queries {
+            let row_ptr = score_block.as_ptr().add(qi * key_count);
+            let mut max_vec = zero;
+            for chunk in 0..chunks {
+                max_vec = _mm512_max_ps(max_vec, _mm512_loadu_ps(row_ptr.add(chunk * 16)));
+            }
+            if tail > 0 {
+                let v = _mm512_maskz_loadu_ps(tail_mask, row_ptr.add(chunks * 16));
+                max_vec = _mm512_max_ps(max_vec, v);
+            }
+            let mut lanes = [0.0f32; 16];
+            _mm512_storeu_ps(lanes.as_mut_ptr(), max_vec);
+            let max_p = lanes.iter().copied().fold(0.0f32, f32::max);
+            if max_p <= 0.0 {
+                continue;
+            }
+            let scale = (max_p / 255.0).max(1e-12);
+            scratch.p_scales[qi] = scale;
+            let inv_vec = _mm512_set1_ps(1.0 / scale);
+            let dst = scratch.p_u8.as_mut_ptr().add(qi * 32);
+            for chunk in 0..chunks {
+                let offset = chunk * 16;
+                let v = _mm512_mul_ps(_mm512_loadu_ps(row_ptr.add(offset)), inv_vec);
+                let clamped = _mm512_min_ps(_mm512_max_ps(v, min_q), max_q);
+                let rounded = _mm512_roundscale_ps::<8>(clamped);
+                let q_i32 = _mm512_cvtps_epi32(rounded);
+                let bytes: __m128i = _mm512_cvtusepi32_epi8(q_i32);
+                _mm_storeu_si128(dst.add(offset) as *mut __m128i, bytes);
+            }
+            let scale_scalar = scale;
+            for j in chunks * 16..key_count {
+                let value = *row_ptr.add(j) / scale_scalar;
+                *dst.add(j) = value.round_ties_even().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 /// Copy one head's V rows into contiguous `[keys][head_dim]` layout.
 pub fn pack_attention_values(
     v: &[f32],
@@ -1645,6 +1760,252 @@ pub fn pack_attention_values(
     for kj in 0..keys {
         let src = &v[kj * v_stride + v_head_offset..kj * v_stride + v_head_offset + head_dim];
         out[kj * head_dim..(kj + 1) * head_dim].copy_from_slice(src);
+    }
+}
+
+/// Pack one head's V into INT8 VNNI panels grouped by 32-key blocks.
+///
+/// Layout per block: `[panel][key_group][16 output dims][4 keys]` signed i8, where
+/// `panel` covers 16 padded output dims and `key_group` covers 4 keys. Scales are
+/// one f32 per output dim per block.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_attention_values_i8(
+    v: &[f32],
+    v_stride: usize,
+    v_head_offset: usize,
+    head_dim: usize,
+    keys: usize,
+    valid: Option<&[u8]>,
+    blocks: usize,
+    out: &mut [i8],
+    scales: &mut [f32],
+    parallel_blocks: bool,
+) {
+    let _profile = crate::profile::scope(crate::profile::Phase::AttentionQuant);
+    assert!(head_dim > 0, "INT8 PV head_dim");
+    let padded_head_dim = head_dim.next_multiple_of(16);
+    let block_bytes = 32 * padded_head_dim;
+    assert!(blocks * 32 >= keys, "INT8 V blocks too small");
+    assert!(out.len() >= blocks * block_bytes, "INT8 V packed bounds");
+    assert!(
+        scales.len() >= blocks * padded_head_dim,
+        "INT8 V scale bounds"
+    );
+    assert!(v_stride >= v_head_offset + head_dim, "INT8 V stride");
+    assert!(
+        keys == 0 || v.len() >= (keys - 1) * v_stride + v_head_offset + head_dim,
+        "INT8 V bounds"
+    );
+    assert!(
+        valid.is_none_or(|mask| mask.len() >= keys),
+        "INT8 V mask bounds"
+    );
+    if avx512_vnni_supported() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let pack_block = |block: usize, out_block: &mut [i8], scale_block: &mut [f32]| unsafe {
+                pack_value_block_avx512(
+                    v,
+                    v_stride,
+                    v_head_offset,
+                    head_dim,
+                    keys,
+                    valid,
+                    block,
+                    padded_head_dim,
+                    out_block,
+                    scale_block,
+                );
+            };
+            if parallel_blocks && crate::runtime::threads() > 1 && blocks > 1 {
+                crate::runtime::install(|| {
+                    out[..blocks * block_bytes]
+                        .par_chunks_mut(block_bytes)
+                        .zip(scales[..blocks * padded_head_dim].par_chunks_mut(padded_head_dim))
+                        .enumerate()
+                        .for_each(|(block, (out_block, scale_block))| {
+                            pack_block(block, out_block, scale_block);
+                        });
+                });
+            } else {
+                for block in 0..blocks {
+                    pack_block(
+                        block,
+                        &mut out[block * block_bytes..(block + 1) * block_bytes],
+                        &mut scales[block * padded_head_dim..(block + 1) * padded_head_dim],
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("avx512_vnni_supported is false on non-x86_64");
+    } else {
+        for block in 0..blocks {
+            pack_value_block_scalar(
+                v,
+                v_stride,
+                v_head_offset,
+                head_dim,
+                keys,
+                valid,
+                block,
+                padded_head_dim,
+                &mut out[block * block_bytes..(block + 1) * block_bytes],
+                &mut scales[block * padded_head_dim..(block + 1) * padded_head_dim],
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_value_block_scalar(
+    v: &[f32],
+    v_stride: usize,
+    v_head_offset: usize,
+    head_dim: usize,
+    keys: usize,
+    valid: Option<&[u8]>,
+    block: usize,
+    padded_head_dim: usize,
+    out: &mut [i8],
+    scales: &mut [f32],
+) {
+    out.fill(0);
+    let block_start = block * 32;
+    let count = keys.saturating_sub(block_start).min(32);
+    let panels = padded_head_dim / 16;
+    let valid_key =
+        |local: usize| local < count && !valid.is_some_and(|mask| mask[block_start + local] == 0);
+    for panel in 0..panels {
+        let dim_start = panel * 16;
+        for lane in 0..16 {
+            let d = dim_start + lane;
+            if d >= head_dim {
+                scales[panel * 16 + lane] = 1e-12;
+                continue;
+            }
+            let mut max_abs = 0.0f32;
+            for local in 0..count {
+                if !valid_key(local) {
+                    continue;
+                }
+                max_abs =
+                    max_abs.max(v[(block_start + local) * v_stride + v_head_offset + d].abs());
+            }
+            let scale = (max_abs / 127.0).max(1e-12);
+            scales[panel * 16 + lane] = scale;
+            let inv = 1.0 / scale;
+            for group in 0..8 {
+                for lane_key in 0..4 {
+                    let local = group * 4 + lane_key;
+                    if !valid_key(local) {
+                        continue;
+                    }
+                    let value = v[(block_start + local) * v_stride + v_head_offset + d] * inv;
+                    let q = value.round_ties_even().clamp(-127.0, 127.0) as i8;
+                    out[panel * 512 + group * 64 + lane * 4 + lane_key] = q;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pack_value_block_avx512(
+    v: &[f32],
+    v_stride: usize,
+    v_head_offset: usize,
+    head_dim: usize,
+    keys: usize,
+    valid: Option<&[u8]>,
+    block: usize,
+    padded_head_dim: usize,
+    out: &mut [i8],
+    scales: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        __m128i, __mmask16, _mm_set1_epi8, _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi8,
+        _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_xor_si128, _mm512_abs_ps,
+        _mm512_add_epi32, _mm512_cvtps_epi32, _mm512_cvtusepi32_epi8, _mm512_div_ps,
+        _mm512_maskz_loadu_ps, _mm512_max_ps, _mm512_min_ps, _mm512_mul_ps, _mm512_roundscale_ps,
+        _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps, _mm512_storeu_ps,
+    };
+    unsafe {
+        out.fill(0);
+        let block_start = block * 32;
+        let count = keys.saturating_sub(block_start).min(32);
+        let panels = padded_head_dim / 16;
+        let valid_key = |local: usize| {
+            local < count && !valid.is_some_and(|mask| mask[block_start + local] == 0)
+        };
+        let zero_ps = _mm512_setzero_ps();
+        let min_q = _mm512_set1_ps(-127.0);
+        let max_q = _mm512_set1_ps(127.0);
+        let offset128 = _mm512_set1_epi32(128);
+        let sign_bit = _mm_set1_epi8(-128i8);
+        for panel in 0..panels {
+            let dim_start = panel * 16;
+            let cols = head_dim.saturating_sub(dim_start).min(16);
+            let dim_mask: __mmask16 = if cols == 16 {
+                u16::MAX
+            } else if cols == 0 {
+                0
+            } else {
+                ((1u32 << cols) - 1) as u16
+            };
+            let mut max_vec = zero_ps;
+            for local in 0..count {
+                if !valid_key(local) {
+                    continue;
+                }
+                let row = v
+                    .as_ptr()
+                    .add((block_start + local) * v_stride + v_head_offset + dim_start);
+                let x = _mm512_maskz_loadu_ps(dim_mask, row);
+                max_vec = _mm512_max_ps(max_vec, _mm512_abs_ps(x));
+            }
+            let scale_vec = _mm512_max_ps(
+                _mm512_mul_ps(max_vec, _mm512_set1_ps(1.0 / 127.0)),
+                _mm512_set1_ps(1e-12),
+            );
+            _mm512_storeu_ps(scales.as_mut_ptr().add(panel * 16), scale_vec);
+            let inv_vec = _mm512_div_ps(_mm512_set1_ps(1.0), scale_vec);
+            for group in 0..8 {
+                let mut rows = [_mm_setzero_si128(); 4];
+                for (lane_key, row_bytes) in rows.iter_mut().enumerate() {
+                    let local = group * 4 + lane_key;
+                    if !valid_key(local) {
+                        continue;
+                    }
+                    let row = v
+                        .as_ptr()
+                        .add((block_start + local) * v_stride + v_head_offset + dim_start);
+                    let x = _mm512_maskz_loadu_ps(dim_mask, row);
+                    let scaled = _mm512_mul_ps(x, inv_vec);
+                    let clamped = _mm512_min_ps(_mm512_max_ps(scaled, min_q), max_q);
+                    let rounded = _mm512_roundscale_ps::<8>(clamped);
+                    let q_i32 = _mm512_cvtps_epi32(rounded);
+                    let unsigned = _mm512_add_epi32(q_i32, offset128);
+                    let bytes: __m128i = _mm512_cvtusepi32_epi8(unsigned);
+                    *row_bytes = _mm_xor_si128(bytes, sign_bit);
+                }
+                let lo01 = _mm_unpacklo_epi8(rows[0], rows[1]);
+                let hi01 = _mm_unpackhi_epi8(rows[0], rows[1]);
+                let lo23 = _mm_unpacklo_epi8(rows[2], rows[3]);
+                let hi23 = _mm_unpackhi_epi8(rows[2], rows[3]);
+                let out0 = _mm_unpacklo_epi16(lo01, lo23);
+                let out1 = _mm_unpackhi_epi16(lo01, lo23);
+                let out2 = _mm_unpacklo_epi16(hi01, hi23);
+                let out3 = _mm_unpackhi_epi16(hi01, hi23);
+                let dst = out.as_mut_ptr().add(panel * 512 + group * 64);
+                _mm_storeu_si128(dst as *mut __m128i, out0);
+                _mm_storeu_si128(dst.add(16) as *mut __m128i, out1);
+                _mm_storeu_si128(dst.add(32) as *mut __m128i, out2);
+                _mm_storeu_si128(dst.add(48) as *mut __m128i, out3);
+            }
+        }
     }
 }
 
@@ -2234,6 +2595,227 @@ pub fn attention_values_add(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn attention_values_int8_add(
+    p_u8: &[u8],
+    p_scales: &[f32],
+    values: Int8PackedValues<'_>,
+    block_index: usize,
+    head_dim: usize,
+    queries: usize,
+    key_count: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_head_offset: usize,
+) {
+    let padded_head_dim = values.padded_head_dim;
+    assert!(
+        head_dim > 0 && head_dim <= padded_head_dim,
+        "INT8 PV head_dim"
+    );
+    assert_eq!(padded_head_dim % 16, 0, "INT8 PV padded head_dim");
+    let block_bytes = 32 * padded_head_dim;
+    assert!(block_index < values.blocks, "INT8 PV block index");
+    assert!(
+        values.data.len() >= (block_index + 1) * block_bytes,
+        "INT8 PV data bounds"
+    );
+    assert!(
+        values.scales.len() >= (block_index + 1) * padded_head_dim,
+        "INT8 PV scale bounds"
+    );
+    assert!(
+        p_u8.len() >= queries.next_multiple_of(6) * 32,
+        "INT8 PV probability bounds"
+    );
+    assert!(
+        p_scales.len() >= queries.next_multiple_of(6),
+        "INT8 PV probability scale bounds"
+    );
+    assert!(
+        out.len() >= (queries - 1) * out_stride + out_head_offset + head_dim,
+        "INT8 PV output bounds"
+    );
+    if avx512_vnni_supported() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            attention_values_int8_vnni(
+                p_u8,
+                p_scales,
+                values,
+                block_index,
+                head_dim,
+                queries,
+                key_count,
+                out,
+                out_stride,
+                out_head_offset,
+            );
+        }
+        return;
+    }
+    let block_base = block_index * block_bytes;
+    let scale_base = block_index * padded_head_dim;
+    for qi in 0..queries {
+        let p_row = &p_u8[qi * 32..qi * 32 + key_count];
+        let p_scale = p_scales[qi];
+        for d in 0..head_dim {
+            let panel = d / 16;
+            let lane = d % 16;
+            let mut acc = 0i32;
+            for (k, &p) in p_row.iter().enumerate() {
+                let group = k / 4;
+                let lane_key = k % 4;
+                let v = values.data[block_base + panel * 512 + group * 64 + lane * 4 + lane_key];
+                acc += i32::from(p) * i32::from(v);
+            }
+            out[qi * out_stride + out_head_offset + d] +=
+                acc as f32 * p_scale * values.scales[scale_base + d];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attention_values_int8_vnni(
+    p_u8: &[u8],
+    p_scales: &[f32],
+    values: Int8PackedValues<'_>,
+    block_index: usize,
+    head_dim: usize,
+    queries: usize,
+    key_count: usize,
+    out: &mut [f32],
+    out_stride: usize,
+    out_head_offset: usize,
+) {
+    unsafe {
+        let padded_head_dim = values.padded_head_dim;
+        let panels = padded_head_dim / 16;
+        let block_bytes = 32 * padded_head_dim;
+        let block_base = block_index * block_bytes;
+        let scale_base = block_index * padded_head_dim;
+        let key_groups = key_count.div_ceil(4);
+        let mut q_start = 0usize;
+        while q_start < queries {
+            let rows = (queries - q_start).min(6);
+            for panel in 0..panels {
+                let cols = (head_dim - panel * 16).min(16);
+                micro_6x16_vnni_pv(
+                    p_u8.as_ptr().add(q_start * 32),
+                    p_scales.as_ptr().add(q_start),
+                    values.data.as_ptr().add(block_base + panel * 512),
+                    values.scales.as_ptr().add(scale_base + panel * 16),
+                    key_groups,
+                    out.as_mut_ptr()
+                        .add(q_start * out_stride + out_head_offset + panel * 16),
+                    out_stride,
+                    rows,
+                    cols,
+                );
+            }
+            q_start += 6;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn micro_6x16_vnni_pv(
+    p_rows: *const u8,
+    p_scales: *const f32,
+    v_panel: *const i8,
+    scale_v: *const f32,
+    key_groups: usize,
+    out: *mut f32,
+    out_stride: usize,
+    valid_rows: usize,
+    valid_cols: usize,
+) {
+    use std::arch::x86_64::{
+        _mm512_add_ps, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32, _mm512_loadu_ps,
+        _mm512_loadu_si512, _mm512_mask_storeu_ps, _mm512_maskz_loadu_ps, _mm512_mul_ps,
+        _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_si512, _mm512_storeu_ps,
+    };
+    unsafe {
+        assert!(
+            valid_cols > 0 && valid_cols <= 16,
+            "INT8 PV output tail width"
+        );
+        let mut c0 = _mm512_setzero_si512();
+        let mut c1 = _mm512_setzero_si512();
+        let mut c2 = _mm512_setzero_si512();
+        let mut c3 = _mm512_setzero_si512();
+        let mut c4 = _mm512_setzero_si512();
+        let mut c5 = _mm512_setzero_si512();
+        let mut p0 = p_rows;
+        let mut p1 = p_rows.add(32);
+        let mut p2 = p_rows.add(64);
+        let mut p3 = p_rows.add(96);
+        let mut p4 = p_rows.add(128);
+        let mut p5 = p_rows.add(160);
+        let mut vp = v_panel;
+        for _ in 0..key_groups {
+            let v = _mm512_loadu_si512(vp as *const std::arch::x86_64::__m512i);
+            vp = vp.add(64);
+            let a0 = _mm512_set1_epi32(std::ptr::read_unaligned(p0 as *const u32) as i32);
+            let a1 = _mm512_set1_epi32(std::ptr::read_unaligned(p1 as *const u32) as i32);
+            let a2 = _mm512_set1_epi32(std::ptr::read_unaligned(p2 as *const u32) as i32);
+            let a3 = _mm512_set1_epi32(std::ptr::read_unaligned(p3 as *const u32) as i32);
+            let a4 = _mm512_set1_epi32(std::ptr::read_unaligned(p4 as *const u32) as i32);
+            let a5 = _mm512_set1_epi32(std::ptr::read_unaligned(p5 as *const u32) as i32);
+            p0 = p0.add(4);
+            p1 = p1.add(4);
+            p2 = p2.add(4);
+            p3 = p3.add(4);
+            p4 = p4.add(4);
+            p5 = p5.add(4);
+            c0 = _mm512_dpbusd_epi32(c0, a0, v);
+            c1 = _mm512_dpbusd_epi32(c1, a1, v);
+            c2 = _mm512_dpbusd_epi32(c2, a2, v);
+            c3 = _mm512_dpbusd_epi32(c3, a3, v);
+            c4 = _mm512_dpbusd_epi32(c4, a4, v);
+            c5 = _mm512_dpbusd_epi32(c5, a5, v);
+        }
+        let scale_v_vec = _mm512_loadu_ps(scale_v);
+        let mask = if valid_cols == 16 {
+            u16::MAX
+        } else {
+            ((1u32 << valid_cols) - 1) as u16
+        };
+        let finish = |acc: std::arch::x86_64::__m512i, row: usize| {
+            if row >= valid_rows {
+                return;
+            }
+            let scale_p = *p_scales.add(row);
+            let values = _mm512_mul_ps(
+                _mm512_cvtepi32_ps(acc),
+                _mm512_mul_ps(scale_v_vec, _mm512_set1_ps(scale_p)),
+            );
+            let dst = out.add(row * out_stride);
+            let existing = if valid_cols == 16 {
+                _mm512_loadu_ps(dst)
+            } else {
+                _mm512_maskz_loadu_ps(mask, dst)
+            };
+            let sum = _mm512_add_ps(existing, values);
+            if valid_cols == 16 {
+                _mm512_storeu_ps(dst, sum);
+            } else {
+                _mm512_mask_storeu_ps(dst, mask, sum);
+            }
+        };
+        finish(c0, 0);
+        finish(c1, 1);
+        finish(c2, 2);
+        finish(c3, 3);
+        finish(c4, 4);
+        finish(c5, 5);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attention_values_impl(
     probabilities: &[f32],
     probability_stride: usize,
@@ -2424,6 +3006,7 @@ pub fn attention_online(
         k_stride,
         k_head_offset,
         None,
+        None,
         v,
         v_stride,
         v_head_offset,
@@ -2451,6 +3034,7 @@ pub fn attention_online_packed(
     k_stride: usize,
     k_head_offset: usize,
     prepacked_keys: PrepackedKeys<'_>,
+    prepacked_values: Option<Int8PackedValues<'_>>,
     v: &[f32],
     v_stride: usize,
     v_head_offset: usize,
@@ -2473,6 +3057,7 @@ pub fn attention_online_packed(
         k_stride,
         k_head_offset,
         Some(prepacked_keys),
+        prepacked_values,
         v,
         v_stride,
         v_head_offset,
@@ -2498,6 +3083,7 @@ fn attention_online_internal(
     k_stride: usize,
     k_head_offset: usize,
     prepacked_keys: Option<PrepackedKeys<'_>>,
+    prepacked_values: Option<Int8PackedValues<'_>>,
     v: &[f32],
     v_stride: usize,
     v_head_offset: usize,
@@ -2580,6 +3166,8 @@ fn attention_online_internal(
         Some(PrepackedKeys::Int8(keys)) if use_int8 => Some(keys),
         _ => None,
     };
+    let prepacked_values = prepacked_values.filter(|_| use_int8);
+    let use_int8_pv = prepacked_values.is_some();
     if use_int8 {
         let _profile = crate::profile::scope(crate::profile::Phase::AttentionQuant);
         quantize_attention_queries(q, q_stride, q_head_offset, head_dim, queries, int8_scratch);
@@ -2596,7 +3184,6 @@ fn attention_online_internal(
             );
         }
     }
-
     for qi in 0..queries {
         out[qi * out_stride + out_head_offset..qi * out_stride + out_head_offset + head_dim]
             .fill(0.0);
@@ -2832,19 +3419,36 @@ fn attention_online_internal(
         }
         {
             let _profile = crate::profile::scope(crate::profile::Phase::AttentionValues);
-            attention_values_add(
-                score_block,
-                key_count,
-                &v[key_start * v_stride..(key_start + key_count) * v_stride],
-                v_stride,
-                v_head_offset,
-                head_dim,
-                queries,
-                key_count,
-                out,
-                out_stride,
-                out_head_offset,
-            );
+            if use_int8_pv {
+                quantize_probabilities_u8(score_block, queries, key_count, int8_scratch);
+                let values = prepacked_values.expect("prepacked INT8 values");
+                attention_values_int8_add(
+                    &int8_scratch.p_u8,
+                    &int8_scratch.p_scales,
+                    values,
+                    key_start / 32,
+                    head_dim,
+                    queries,
+                    key_count,
+                    out,
+                    out_stride,
+                    out_head_offset,
+                );
+            } else {
+                attention_values_add(
+                    score_block,
+                    key_count,
+                    &v[key_start * v_stride..(key_start + key_count) * v_stride],
+                    v_stride,
+                    v_head_offset,
+                    head_dim,
+                    queries,
+                    key_count,
+                    out,
+                    out_stride,
+                    out_head_offset,
+                );
+            }
         }
         key_start += key_count;
     }

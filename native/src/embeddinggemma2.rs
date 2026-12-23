@@ -2,11 +2,11 @@ use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{
-    AttentionMask, Int8PackedKeys, LinearPart, LinearWeight, PrepackedKeys, apply_rope_row,
-    attention_key_panels, attention_online, attention_online_packed, attention_scratch_len,
-    avx512_vnni_supported, gelu_mul_in_place, linear, linear_fused, pack_attention_keys_u8,
-    rms_norm, rms_norm_add_into, rms_norm_add_scaled_into, rms_norm_in_place,
-    with_attention_workspace,
+    AttentionMask, Int8PackedKeys, Int8PackedValues, LinearPart, LinearWeight, PrepackedKeys,
+    apply_rope_row, attention_key_panels, attention_online, attention_online_packed,
+    attention_scratch_len, attention_value_blocks, avx512_vnni_supported, gelu_mul_in_place,
+    linear, linear_fused, pack_attention_keys_u8, pack_attention_values_i8, rms_norm,
+    rms_norm_add_into, rms_norm_add_scaled_into, rms_norm_in_place, with_attention_workspace,
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -696,6 +696,9 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
         let mut packed_k_u8 = Vec::new();
         let mut packed_k_scales = Vec::new();
         let mut seq_base_panels = Vec::with_capacity(sequence_ranges.len());
+        let mut packed_v_i8 = Vec::new();
+        let mut packed_v_scales = Vec::new();
+        let mut seq_base_v_blocks = Vec::with_capacity(sequence_ranges.len());
 
         let int8_attention = self.int8_attention;
         for (layer_index, layer) in self.layers.iter().enumerate() {
@@ -814,6 +817,45 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                     }
                 }
                 debug_assert_eq!(seq_base_panels.len(), sequence_ranges.len());
+
+                let padded_head_dim = head_dim.next_multiple_of(16);
+                let v_block_bytes = 32 * padded_head_dim;
+                seq_base_v_blocks.clear();
+                let mut total_v_blocks = 0usize;
+                for &(start, end) in sequence_ranges {
+                    seq_base_v_blocks.push(total_v_blocks);
+                    let row_len = end - start;
+                    let blocks = attention_value_blocks(row_len);
+                    total_v_blocks += blocks * kv_heads;
+                }
+                packed_v_i8.resize(total_v_blocks * v_block_bytes, 0);
+                packed_v_scales.resize(total_v_blocks * padded_head_dim, 0.0);
+                let mut v_block_cursor = 0usize;
+                for &(start, end) in sequence_ranges {
+                    let row_len = end - start;
+                    let blocks = attention_value_blocks(row_len);
+                    let seq_v = &v[start * kv_dim..end * kv_dim];
+                    let valid = key_valid.map(|mask| &mask[start..end]);
+                    for kv_head in 0..kv_heads {
+                        let data_start = v_block_cursor * v_block_bytes;
+                        let data_end = data_start + blocks * v_block_bytes;
+                        let scale_start = v_block_cursor * padded_head_dim;
+                        let scale_end = scale_start + blocks * padded_head_dim;
+                        pack_attention_values_i8(
+                            seq_v,
+                            kv_dim,
+                            kv_head * head_dim,
+                            head_dim,
+                            row_len,
+                            valid,
+                            blocks,
+                            &mut packed_v_i8[data_start..data_end],
+                            &mut packed_v_scales[scale_start..scale_end],
+                            true,
+                        );
+                        v_block_cursor += blocks;
+                    }
+                }
             }
 
             attention_jobs.clear();
@@ -836,7 +878,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                         }
                     };
                     if int8_attention {
-                        key_lo = (key_lo / 16) * 16;
+                        key_lo = (key_lo / 32) * 32;
                     }
                     for head in 0..q_heads {
                         attention_jobs.push(TextAttentionJob {
@@ -896,6 +938,23 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                             scales: &packed_k_scales[panel_start..panel_start + needed_panels],
                             panels: needed_panels,
                         };
+                        let padded_head_dim = head_dim.next_multiple_of(16);
+                        let v_block_bytes = 32 * padded_head_dim;
+                        let seq_v_blocks = attention_value_blocks(job.end - job.start);
+                        let v_block_start = seq_base_v_blocks[job.seq_index]
+                            + kv_head * seq_v_blocks
+                            + job.key_lo / 32;
+                        let needed_v_blocks = attention_value_blocks(job.key_hi - job.key_lo);
+                        let v_data_start = v_block_start * v_block_bytes;
+                        let v_data_end = v_data_start + needed_v_blocks * v_block_bytes;
+                        let v_scale_start = v_block_start * padded_head_dim;
+                        let v_scale_end = v_scale_start + needed_v_blocks * padded_head_dim;
+                        let int8_values = Int8PackedValues {
+                            data: &packed_v_i8[v_data_start..v_data_end],
+                            scales: &packed_v_scales[v_scale_start..v_scale_end],
+                            padded_head_dim,
+                            blocks: needed_v_blocks,
+                        };
                         attention_online_packed(
                             &q[q_start..job.end * q_dim],
                             q_dim,
@@ -904,6 +963,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                             kv_dim,
                             kv_head_offset,
                             PrepackedKeys::Int8(int8_keys),
+                            Some(int8_values),
                             &v[v_start..(job.start + job.key_hi) * kv_dim],
                             kv_dim,
                             kv_head_offset,

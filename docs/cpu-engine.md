@@ -12,7 +12,7 @@ Build a CPU-only engine that does one thing: produce text and image embeddings o
 around decode; embedding is prefill-only, with bidirectional attention and pooling.
 
 - ISA: AVX2 + FMA minimum (Haswell / Zen 1 and newer). Optional faster paths: AVX-VNNI, AVX512-VNNI, AMX-INT8.
-- Precision: W8A8 INT8 for linear layers and attention QK^T; FP32 for attention PV, softmax, norms, RoPE, pooling and output head.
+- Precision: W8A8 INT8 for linear layers and attention QK^T/PV (FP32 dequant and accumulation); FP32 for softmax, norms, RoPE, pooling and output head.
 - Inputs: text (incl. code) and images. Audio is undecided; keep the encoder interface open for it.
 - Output: L2-normalized vectors; 768-d for EmbeddingGemma 2 with MRL truncation to 512 / 256 / 128 (re-normalized), 1152-d for SigLIP2 so400m.
 
@@ -150,7 +150,7 @@ Linear layers in both towers are W8A8. Everything numerically sensitive stays FP
 | Linear inputs | INT8 symmetric, per-token dynamic, stored as u8 (`s8 XOR 0x80`) |
 | Residual, norms, softmax, RoPE, pooling, output head | FP32 |
 | Attention QK^T | INT8 per query row x per 16-key panel (AVX512 VNNI) |
-| Attention PV | FP32 |
+| Attention PV | INT8 u8 P x s8 V per 32-key block / output dim (AVX512 VNNI); FP32 dequant/accumulate |
 | Embedding table | FP32 (gather only) |
 | Vision patch embedding | FP32 (fallback) |
 
@@ -161,7 +161,7 @@ Linear layers in both towers are W8A8. Everything numerically sensitive stays FP
 - Calibration data: multilingual text incl. Traditional Chinese, code, photos, screenshots, document images, at several lengths and budgets.
 - Current W8A8 implementation: SmoothQuant (`alpha=0.5`) is calibrated per projection group, with one shared `smooth_inv` vector per fused QKV or gate/up group. `native/tools/fake_quant.py` calibrates and verifies the PyTorch fake-quant model and writes the frozen `native/quant/{embeddinggemma2,siglip2}.w8a8.json` configs. Internal transformer/tower linear groups are quantized; token embedding tables, EmbeddingGemma 2 embedding/vision projections and patch embedding, SigLIP2 text head and vision attention-pool head stay FP32. The PyTorch fake-quant check on fixed shapes gives minimum cosine `0.9984` (EmbeddingGemma 2) and `0.9975` (SigLIP2), above the `0.995/0.98` mean/min targets. `native/tools/check_int8.py` verifies Rust INT8 final embeddings against FP32 and bitwise repeatability.
 - Blob support: `pack_model.py --quant-config ...` writes mixed INT8/FP32 blobs (`*.int8.bin`). Quantized linear weights have four tensors: `<name>.int8_packed` (`i8`, 64-byte aligned), `.weight_scale` (`f32` per output channel), `.weight_colsum` (`f32` per output channel), and `.smooth_inv` (`f32` per input channel); fallback layers keep their FP32 tensor.
-- INT8 attention (SageAttention-style QK^T only): Q is quantized per query row (symmetric s8, dynamic scale); K is smoothed by subtracting the per-head mean over valid keys (`smooth_k`; the shift adds a per-query constant to all logits and cancels in softmax) and quantized per 16-key panel to unsigned u8 with offset 128. QK^T uses AVX512 `_mm512_dpbusd_epi32` with K as u8 and Q as s8; `128 * sum(Q_i8)` is a per-query row constant subtracted before multiplying by the row/panel scales. K panels are packed once per head (per sequence) and reused across query blocks; saving the original FP32 K is unnecessary in the INT8 path. PV, softmax and LSE accumulate in FP32; SageAttention's FP16 PV has no CPU advantage. On NeoPortable (8 cores), INT8 QK reduces attention-score CPU time about 4-12x on the long-text and image benchmarks; `native/tools/check_int8.py` final-embedding min/mean cosine is `0.9972`/`0.9986`.
+- INT8 attention (SageAttention-style QK^T + CPU INT8 PV): Q is quantized per query row (symmetric s8, dynamic scale); K is smoothed by subtracting the per-head mean over valid keys (`smooth_k`; the shift adds a per-query constant to all logits and cancels in softmax) and quantized per 16-key panel to unsigned u8 with offset 128. QK^T uses AVX512 `_mm512_dpbusd_epi32` with K as u8 and Q as s8; `128 * sum(Q_i8)` is a per-query row constant subtracted before multiplying by the row/panel scales. K panels are packed once per head (per sequence) and reused across query blocks. For PV, online-softmax probabilities are quantized per query row and key block to non-negative u8 (dynamic scale = row block max / 255), and V is quantized per 32-key block and output dim to symmetric s8 with per-dim scale; `u8 P x s8 V` runs with `_mm512_dpbusd_epi32` and FP32 dequant/accumulation. V panel packing (including the `head_dim=72` -> padded 80 tail) is done once per head/sequence. The ablation on NeoPortable compared P-only, V-only, P+V, V smoothing, global V scales, and fixed 1/255 P scale: all variants stayed within about `0.0005` cosine of the current INT8 QK-only baseline; the implemented P+V per-block variant gives `text_long` `0.998294`, `image_budget_280` `0.999765`, `image_seq_1024` `0.997482`, `image_seq_256` `0.999006` (mean `0.998637`). V smoothing and global scales gave no accuracy benefit here and are omitted. Softmax/LSE remain FP32; SageAttention's GPU FP16/FP8 PV does not map directly to CPU.
 - Weight-only formats (W4A16 etc) are out of scope: prefill is compute-bound.
 
 ## Kernels
@@ -198,7 +198,7 @@ Attention:
 - Text: flash-style online softmax in FP32; size K/V tiles for L2.
 - Vision: one head’s K/V at 2,520 patches is about 645 KB in FP32, so it stays in L2. Materialize full score rows per query block and run an exact softmax.
 - INT8 QK^T uses per-row Q scales, per-16-key-panel K scales, u8 K with `_mm512_dpbusd_epi32` and a per-query-row `128 * sum(Q_i8)` correction.
-- PV remains FP32 (with FP32 softmax/probabilities). Inside the AVX512 VNNI tier, PV uses 8-query x 32-dim zmm tiles (plus a masked 16-wide tail) so V loads and probability broadcasts are shared across twice as many dims/rows as the AVX2 4x16 kernel; non-VNNI CPUs keep the AVX2 kernel. An INT8 PV experiment would quantize non-negative probabilities to u8 and V per key block / output dim to s8 with `vpdpbusd`, requiring prepacked V scales and a separate accuracy study; SageAttention itself uses FP16/FP8 PV rather than INT8 PV, so it stays a later experiment.
+- On the INT8 path, PV uses u8 probabilities (per query row x key block) x s8 V (per 32-key block x output dim) with a `micro_6x16_vnni_pv` kernel and FP32 dequant/accumulate; 72-dim SigLIP2 heads pad to 80 output dims with masked output stores. V is prepacked per head/sequence once, parallelized for text. FP32 PV remains for FP32 models and the attention pool, using 8-query x 32-dim AVX512F tiles on VNNI CPUs and the AVX2 4x16 fallback otherwise.
 
 ## Image preprocessing
 
