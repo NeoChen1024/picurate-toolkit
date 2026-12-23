@@ -19,6 +19,16 @@ struct QuantWorkspace {
     scale_a: Vec<f32>,
 }
 
+impl QuantWorkspace {
+    fn resize(&mut self, rows: usize, in_dim: usize) {
+        let padded_rows = rows.div_ceil(6) * 6;
+        self.q_x.clear();
+        self.q_x.resize(padded_rows * in_dim, 0);
+        self.scale_a.clear();
+        self.scale_a.resize(padded_rows, 0.0);
+    }
+}
+
 /// Per-worker scratch for packed attention and online softmax.
 #[derive(Default)]
 pub struct AttentionWorkspace {
@@ -61,6 +71,12 @@ struct Int8Part {
     colsum_ptr: usize,
     bias_ptr: usize,
     out_ptr: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Int8PanelRef {
+    spec_index: usize,
+    panel: usize,
 }
 
 /// Whether the current CPU and build support the AVX512 VNNI INT8 path.
@@ -445,47 +461,9 @@ pub fn linear_fused<'a>(x: &[f32], rows: usize, in_dim: usize, parts: &mut [Line
                     }
                 })
                 .collect();
-            let total_out: usize = specs.iter().map(|spec| spec.out_dim).sum();
-            let work = rows.saturating_mul(in_dim).saturating_mul(total_out);
             let threads = crate::runtime::threads();
             let _profile = crate::profile::scope(crate::profile::Phase::Linear);
-            let xp = x.as_ptr() as usize;
-            if threads > 1 && rows >= 12 && work >= 8_000_000 {
-                const MR: usize = 6;
-                let groups = rows.div_ceil(MR);
-                let chunk_groups = groups.div_ceil(threads);
-                let chunk_count = groups.div_ceil(chunk_groups);
-                let smooth_ptr = smooth_inv.as_ptr() as usize;
-                let smooth_len = smooth_inv.len();
-                crate::runtime::install(move || {
-                    (0..chunk_count).into_par_iter().for_each(|chunk| {
-                        let start_group = chunk * chunk_groups;
-                        let end_group = ((chunk + 1) * chunk_groups).min(groups);
-                        if start_group >= end_group {
-                            return;
-                        }
-                        let start_row = start_group * MR;
-                        let end_row = (end_group * MR).min(rows);
-                        let chunk_rows = end_row - start_row;
-                        if chunk_rows == 0 {
-                            return;
-                        }
-                        // SAFETY: disjoint row chunks, validated shapes, and AVX512 VNNI was detected.
-                        unsafe {
-                            let smooth =
-                                std::slice::from_raw_parts(smooth_ptr as *const f32, smooth_len);
-                            linear_int8_vnni_chunk(
-                                xp, in_dim, start_row, chunk_rows, smooth, &specs,
-                            );
-                        }
-                    });
-                });
-            } else {
-                // SAFETY: shapes were validated and AVX512 VNNI was detected.
-                unsafe {
-                    linear_int8_vnni_chunk(xp, in_dim, 0, rows, smooth_inv, &specs);
-                }
-            }
+            linear_int8_vnni_parts(x, rows, in_dim, smooth_inv, &specs, threads);
             return;
         }
     }
@@ -2525,42 +2503,80 @@ unsafe fn finish_6x16_row(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn quantize_activation_chunk(
-    x: &[f32],
-    rows: usize,
+unsafe fn quantize_activation_rows(
+    x: *const f32,
+    start_row: usize,
+    end_row: usize,
     in_dim: usize,
-    smooth_inv: &[f32],
-    workspace: &mut QuantWorkspace,
+    smooth_inv: *const f32,
+    q_x: *mut u8,
+    scale_a: *mut f32,
 ) {
-    assert_eq!(x.len(), rows * in_dim, "INT8 activation shape");
-    assert_eq!(smooth_inv.len(), in_dim, "INT8 smooth shape");
-    assert!(
-        in_dim % 4 == 0,
-        "INT8 input dimension must be divisible by 4"
-    );
-    let padded_rows = rows.div_ceil(6) * 6;
-    workspace.q_x.clear();
-    workspace.q_x.resize(padded_rows * in_dim, 0);
-    workspace.scale_a.clear();
-    workspace.scale_a.resize(padded_rows, 0.0);
-    for row in 0..rows {
-        let x_row = &x[row * in_dim..(row + 1) * in_dim];
-        let mut max_abs = 0.0f32;
-        for j in 0..in_dim {
-            let value = x_row[j] * smooth_inv[j];
-            let abs = value.abs();
-            if abs > max_abs {
-                max_abs = abs;
+    unsafe {
+        let smooth = std::slice::from_raw_parts(smooth_inv, in_dim);
+        for row in start_row..end_row {
+            let x_row = std::slice::from_raw_parts(x.add(row * in_dim), in_dim);
+            let mut max_abs = 0.0f32;
+            for j in 0..in_dim {
+                let abs = (x_row[j] * smooth[j]).abs();
+                if abs > max_abs {
+                    max_abs = abs;
+                }
+            }
+            let scale = (max_abs / 127.0).max(1e-12);
+            let inv = 1.0 / scale;
+            *scale_a.add(row) = scale;
+            let dst = std::slice::from_raw_parts_mut(q_x.add(row * in_dim), in_dim);
+            for j in 0..in_dim {
+                let value = (x_row[j] * smooth[j] * inv).round_ties_even();
+                let quantized = value.clamp(-127.0, 127.0) as i32;
+                dst[j] = (quantized + 128) as u8;
             }
         }
-        let scale = (max_abs / 127.0).max(1e-12);
-        let inv = 1.0 / scale;
-        workspace.scale_a[row] = scale;
-        let dst = &mut workspace.q_x[row * in_dim..(row + 1) * in_dim];
-        for j in 0..in_dim {
-            let value = (x_row[j] * smooth_inv[j] * inv).round_ties_even();
-            let quantized = value.clamp(-127.0, 127.0) as i32;
-            dst[j] = (quantized + 128) as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn linear_int8_vnni_panel(
+    q_x: *const u8,
+    scale_a: *const f32,
+    in_dim: usize,
+    start_row: usize,
+    end_row: usize,
+    spec: &Int8Part,
+    panel: usize,
+) {
+    unsafe {
+        let n = panel * 16;
+        let packed = spec.packed_ptr as *const i8;
+        let scales = spec.scale_ptr as *const f32;
+        let colsums = spec.colsum_ptr as *const f32;
+        let bias_ptr = if spec.bias_ptr == 0 {
+            std::ptr::null()
+        } else {
+            (spec.bias_ptr as *const f32).add(n)
+        };
+        let out = (spec.out_ptr as *mut f32).add(start_row * spec.out_dim + n);
+        let panel_ptr = packed.add(panel * in_dim * 16);
+        let mut row = start_row;
+        while row < end_row {
+            let valid_rows = (end_row - row).min(6);
+            micro_6x16_vnni(
+                q_x.add(row * in_dim),
+                in_dim,
+                panel_ptr,
+                in_dim,
+                out.add((row - start_row) * spec.out_dim),
+                spec.out_dim,
+                valid_rows,
+                scales.add(n),
+                colsums.add(n),
+                scale_a.add(row),
+                bias_ptr,
+                spec.bias_ptr != 0,
+            );
+            row += 6;
         }
     }
 }
@@ -2657,72 +2673,135 @@ unsafe fn micro_6x16_vnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn linear_int8_vnni_chunk(
-    xp: usize,
+fn linear_int8_vnni_parts(
+    x: &[f32],
+    rows: usize,
     in_dim: usize,
-    start_row: usize,
-    chunk_rows: usize,
     smooth_inv: &[f32],
     specs: &[Int8Part],
+    threads: usize,
 ) {
-    let x_chunk = unsafe {
-        std::slice::from_raw_parts(
-            (xp as *const f32).add(start_row * in_dim),
-            chunk_rows * in_dim,
-        )
+    const MR: usize = 6;
+    let mut panels = Vec::new();
+    for (spec_index, spec) in specs.iter().enumerate() {
+        assert_eq!(spec.out_dim % 16, 0, "INT8 output must be a multiple of 16");
+        for panel in 0..spec.out_dim / 16 {
+            panels.push(Int8PanelRef { spec_index, panel });
+        }
+    }
+    let total_out: usize = specs.iter().map(|spec| spec.out_dim).sum();
+    let work = rows.saturating_mul(in_dim).saturating_mul(total_out);
+    let groups = rows.div_ceil(MR);
+    let panel_count = panels.len().max(1);
+    let ideal_bands = if threads > 1 {
+        ((((threads as f64) * (rows as f64)) / (total_out.max(1) as f64))
+            .sqrt()
+            .round() as usize)
+            .clamp(1, groups.max(1))
+    } else {
+        1
     };
+    let max_rows_band = (768 * 1024 / in_dim.max(1)).max(MR * 2);
+    let cache_bands = rows.div_ceil(max_rows_band).clamp(1, groups.max(1));
+    let row_bands = ideal_bands.max(cache_bands).clamp(1, groups.max(1));
+    let band_groups = groups.div_ceil(row_bands);
+    let band_count = groups.div_ceil(band_groups);
+    let n_chunks = threads.div_ceil(band_count).max(1).min(panel_count);
+    let panel_chunk = panel_count.div_ceil(n_chunks);
+    let n_chunks = panel_count.div_ceil(panel_chunk);
     QUANT_WORKSPACE.with(|cell| {
         let mut workspace = cell.borrow_mut();
-        unsafe {
-            quantize_activation_chunk(x_chunk, chunk_rows, in_dim, smooth_inv, &mut workspace);
-        }
-        let qx = workspace.q_x.as_ptr();
-        let scale_a = workspace.scale_a.as_ptr();
-        for spec in specs {
-            let packed = unsafe {
-                std::slice::from_raw_parts(spec.packed_ptr as *const i8, spec.out_dim * in_dim)
-            };
-            let scales =
-                unsafe { std::slice::from_raw_parts(spec.scale_ptr as *const f32, spec.out_dim) };
-            let colsums =
-                unsafe { std::slice::from_raw_parts(spec.colsum_ptr as *const f32, spec.out_dim) };
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (spec.out_ptr as *mut f32).add(start_row * spec.out_dim),
-                    chunk_rows * spec.out_dim,
-                )
-            };
-            let mut n = 0usize;
-            while n < spec.out_dim {
-                let panel = unsafe { packed.as_ptr().add((n / 16) * in_dim * 16) };
-                let mut row = 0usize;
-                while row < chunk_rows {
-                    let valid_rows = (chunk_rows - row).min(6);
-                    let bias_ptr = if spec.bias_ptr == 0 {
-                        std::ptr::null()
-                    } else {
-                        unsafe { (spec.bias_ptr as *const f32).add(n) }
-                    };
+        workspace.resize(rows, in_dim);
+        let qx_ptr = workspace.q_x.as_ptr() as usize;
+        let scale_ptr = workspace.scale_a.as_ptr() as usize;
+        let x_ptr = x.as_ptr() as usize;
+        let smooth_ptr = smooth_inv.as_ptr() as usize;
+        if threads > 1 && rows >= 12 && work >= 8_000_000 {
+            crate::runtime::install(move || {
+                let q_groups = rows.div_ceil(MR);
+                let q_band_groups = q_groups.div_ceil(threads).max(1);
+                let q_task_count = q_groups.div_ceil(q_band_groups);
+                (0..q_task_count).into_par_iter().for_each(|task| {
+                    let start_group = task * q_band_groups;
+                    let end_group = ((task + 1) * q_band_groups).min(q_groups);
+                    if start_group >= end_group {
+                        return;
+                    }
+                    let start_row = start_group * MR;
+                    let end_row = (end_group * MR).min(rows);
+                    // SAFETY: activation rows and output quantization buffers are disjoint.
                     unsafe {
-                        micro_6x16_vnni(
-                            qx.add(row * in_dim),
+                        quantize_activation_rows(
+                            x_ptr as *const f32,
+                            start_row,
+                            end_row,
                             in_dim,
-                            panel,
-                            in_dim,
-                            out.as_mut_ptr().add(row * spec.out_dim + n),
-                            spec.out_dim,
-                            valid_rows,
-                            scales.as_ptr().add(n),
-                            colsums.as_ptr().add(n),
-                            scale_a.add(row),
-                            bias_ptr,
-                            spec.bias_ptr != 0,
+                            smooth_ptr as *const f32,
+                            qx_ptr as *mut u8,
+                            scale_ptr as *mut f32,
                         );
                     }
-                    row += 6;
+                });
+                let task_count = band_count * n_chunks;
+                (0..task_count).into_par_iter().for_each(|task| {
+                    let band = task / n_chunks;
+                    let n_chunk = task % n_chunks;
+                    let start_group = band * band_groups;
+                    let end_group = ((band + 1) * band_groups).min(groups);
+                    if start_group >= end_group {
+                        return;
+                    }
+                    let start_row = start_group * MR;
+                    let end_row = (end_group * MR).min(rows);
+                    let start_panel = n_chunk * panel_chunk;
+                    let end_panel = ((n_chunk + 1) * panel_chunk).min(panels.len());
+                    for panel in &panels[start_panel..end_panel] {
+                        let spec = specs[panel.spec_index];
+                        // SAFETY: activation buffer is padded to whole MR blocks and remains
+                        // borrowed for the duration of install; output panels and row bands are
+                        // disjoint.
+                        unsafe {
+                            linear_int8_vnni_panel(
+                                qx_ptr as *const u8,
+                                scale_ptr as *const f32,
+                                in_dim,
+                                start_row,
+                                end_row,
+                                &spec,
+                                panel.panel,
+                            );
+                        }
+                    }
+                });
+            });
+        } else {
+            // SAFETY: validated dimensions and buffers are owned by this call.
+            unsafe {
+                quantize_activation_rows(
+                    x_ptr as *const f32,
+                    0,
+                    rows,
+                    in_dim,
+                    smooth_ptr as *const f32,
+                    qx_ptr as *mut u8,
+                    scale_ptr as *mut f32,
+                );
+            }
+            for panel in panels {
+                let spec = specs[panel.spec_index];
+                // SAFETY: activation buffer is padded to whole MR blocks and output panels are
+                // disjoint.
+                unsafe {
+                    linear_int8_vnni_panel(
+                        qx_ptr as *const u8,
+                        scale_ptr as *const f32,
+                        in_dim,
+                        0,
+                        rows,
+                        &spec,
+                        panel.panel,
+                    );
                 }
-                n += 16;
             }
         }
     });
@@ -2755,49 +2834,10 @@ fn linear_int8_vnni(
             bias_ptr: bias.map_or(0, |values| values.as_ptr() as usize),
             out_ptr: out.as_ptr() as *mut f32 as usize,
         };
-        let work = rows.saturating_mul(in_dim).saturating_mul(out_dim);
         let threads = crate::runtime::threads();
         let _profile = crate::profile::scope(crate::profile::Phase::Linear);
-        let xp = x.as_ptr() as usize;
-        if threads > 1 && rows >= 12 && work >= 8_000_000 {
-            const MR: usize = 6;
-            let groups = rows.div_ceil(MR);
-            let chunk_groups = groups.div_ceil(threads);
-            let chunk_count = groups.div_ceil(chunk_groups);
-            let specs = [spec];
-            crate::runtime::install(move || {
-                (0..chunk_count).into_par_iter().for_each(|chunk| {
-                    let start_group = chunk * chunk_groups;
-                    let end_group = ((chunk + 1) * chunk_groups).min(groups);
-                    if start_group >= end_group {
-                        return;
-                    }
-                    let start_row = start_group * MR;
-                    let end_row = (end_group * MR).min(rows);
-                    let chunk_rows = end_row - start_row;
-                    if chunk_rows == 0 {
-                        return;
-                    }
-                    // SAFETY: disjoint chunks, validated dimensions, and AVX512 VNNI was detected.
-                    unsafe {
-                        linear_int8_vnni_chunk(
-                            xp,
-                            in_dim,
-                            start_row,
-                            chunk_rows,
-                            int8.smooth_inv,
-                            &specs,
-                        );
-                    }
-                });
-            });
-        } else {
-            let specs = [spec];
-            // SAFETY: validated dimensions and AVX512 VNNI was detected.
-            unsafe {
-                linear_int8_vnni_chunk(xp, in_dim, 0, rows, int8.smooth_inv, &specs);
-            }
-        }
+        let specs = [spec];
+        linear_int8_vnni_parts(x, rows, in_dim, int8.smooth_inv, &specs, threads);
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

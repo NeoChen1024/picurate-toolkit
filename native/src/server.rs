@@ -44,7 +44,7 @@ pub struct ServerConfig {
     pub port: u16,
     pub siglip_seq_len: usize,
     pub threads: usize,
-    /// Maximum samples coalesced into one CPU text micro-batch (1..=15).
+    /// Maximum samples coalesced into one CPU text micro-batch (1..=16).
     pub max_batch_size: usize,
     /// Time to wait for peer text requests before dispatching a micro-batch.
     pub batch_window_ms: u64,
@@ -1193,9 +1193,9 @@ async fn heavy_worker(mut receiver: mpsc::Receiver<PendingRequest>, models: Arc<
 }
 
 pub fn serve(config: ServerConfig) -> Result<()> {
-    if config.max_batch_size == 0 || config.max_batch_size >= 16 {
+    if config.max_batch_size == 0 || config.max_batch_size > 16 {
         return Err(Error::new(
-            "--max-batch-size must be between 1 and 15 on CPU",
+            "--max-batch-size must be between 1 and 16 on CPU",
         ));
     }
     crate::runtime::init(config.threads)?;

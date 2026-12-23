@@ -88,7 +88,7 @@ enum Command {
         /// Worker threads for the process pool; 0 selects one per physical core
         #[arg(long, default_value_t = 0)]
         threads: usize,
-        /// Maximum text samples coalesced into one CPU micro-batch (1-15)
+        /// Maximum text samples coalesced into one CPU micro-batch (1-16)
         #[arg(long, default_value_t = 8, value_parser = parse_max_batch_size)]
         max_batch_size: usize,
         /// Milliseconds to wait for peer text requests before dispatching a batch
@@ -101,10 +101,10 @@ fn parse_max_batch_size(raw: &str) -> std::result::Result<usize, String> {
     let value: usize = raw
         .parse()
         .map_err(|_| "max batch size must be an integer".to_owned())?;
-    if (1..16).contains(&value) {
+    if (1..=16).contains(&value) {
         Ok(value)
     } else {
-        Err("max batch size must be between 1 and 15 on CPU".to_owned())
+        Err("max batch size must be between 1 and 16 on CPU".to_owned())
     }
 }
 
