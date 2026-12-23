@@ -693,6 +693,39 @@ class Project:
                 raise
         return (op if count else None), count
 
+    def set_exclusions(
+        self,
+        items: Sequence[bytes],
+        decision: str | None,
+        *,
+        reason: str = "",
+        kind: str = "culling",
+        description: str | None = None,
+    ) -> tuple[int | None, int]:
+        """Set or clear the human ``exclusion`` decision for ``items`` in one atomic undoable operation.
+
+        ``decision`` is ``"exclude"``, ``"keep"``, or ``None`` (clear back to automatic). Unlike :meth:`exclude`,
+        explicit interactive triage updates items that already had a manual decision. Returns ``(op_id, changed)``.
+        """
+        if decision not in ("exclude", "keep", None):
+            raise ValueError(f"Invalid exclusion decision: {decision!r}")
+        encoded = None if decision is None else json.dumps({"decision": decision, "reason": reason}, ensure_ascii=False)
+        with self._lock:
+            self.db.execute("BEGIN")
+            try:
+                op = self.begin_op(kind, description)
+                count = 0
+                for item in items:
+                    if item in self.items:
+                        count += self._write(item, "exclusion", encoded, op)
+                if not count:
+                    self.db.execute("DELETE FROM ops WHERE id = ?", (op,))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+        return (op if count else None), count
+
     def _stored(self, item: bytes, field: str) -> str | None:
         row = self.db.execute("SELECT value FROM state WHERE item = ? AND field = ?", (item, field)).fetchone()
         return None if row is None else row[0]

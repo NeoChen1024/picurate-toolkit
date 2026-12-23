@@ -93,7 +93,7 @@ class MaskView(QGraphicsView):
 class MaskEditor(QDialog):
     def __init__(self, image, rect, settings, engine, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("LaMa — Mask Editor")
+        self.setWindowTitle("LaMa - Mask Editor")
         self.resize(1050, 700)
         self.full_image = image.copy()
         self.rect = list(rect)
@@ -155,6 +155,7 @@ class MaskEditor(QDialog):
         controls.addWidget(undo)
         self.edit_buttons = [clear, undo]
         self.run = QPushButton("Run LaMa")
+        self.run.setObjectName("Primary")
         self.run.clicked.connect(self.run_lama)
         controls.addWidget(self.run)
         self.preview = QCheckBox("Show repaired preview")
@@ -170,6 +171,7 @@ class MaskEditor(QDialog):
         buttons = QHBoxLayout()
         outer.addLayout(buttons)
         self.accept_button = QPushButton("Accept Repair")
+        self.accept_button.setObjectName("Primary")
         self.accept_button.setEnabled(False)
         self.accept_button.clicked.connect(self.accept)
         self.cancel_button = QPushButton("Discard")

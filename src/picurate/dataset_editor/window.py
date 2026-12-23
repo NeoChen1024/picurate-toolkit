@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -48,7 +50,7 @@ from .tags import TagIndex
 
 # Automatic: excluded when a decided duplicate group does not keep the image.
 EXCLUSION_CHOICES = ("automatic", "force keep", "force exclude")
-STALE_TAGS = "Caption rendered from tag scores of an earlier version of this image — run picurate-tag update"
+STALE_TAGS = "Caption rendered from tag scores of an earlier version of this image: run 'picurate tag update'"
 
 
 class Window(QMainWindow):
@@ -131,50 +133,120 @@ class Window(QMainWindow):
         self.caption.textChanged.connect(self.caption_changed)
         panel = QWidget()
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+
         self.filename = QLabel("Create or open a project to start")
+        self.filename.setObjectName("SectionTitle")
         self.filename.setWordWrap(True)
         layout.addWidget(self.filename)
-        layout.addWidget(QLabel("Caption / tags"))
+
+        # Compact inline Review + Exclusion strip
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        self.review = QComboBox()
+        self.review.addItems(["unreviewed", "approved", "skip"])
+        self.review.setToolTip("Review status (C to cycle)")
+        self.review.currentTextChanged.connect(self.review_changed)
+        self.exclusion = QComboBox()
+        self.exclusion.addItems(EXCLUSION_CHOICES)
+        self.exclusion.setToolTip(
+            "Exclusion (E to cycle): automatic follows decided duplicate groups; force keep / force exclude override that."
+        )
+        self.exclusion.currentTextChanged.connect(self.exclusion_changed)
+        self.exclusion_reason = QLineEdit()
+        self.exclusion_reason.setPlaceholderText("Exclusion reason...")
+        self.exclusion_reason.editingFinished.connect(self.exclusion_reason_edited)
+        status_row.addWidget(self.review)
+        status_row.addWidget(self.exclusion)
+        status_row.addWidget(self.exclusion_reason, 1)
+        layout.addLayout(status_row)
+
+        self.exclusion_label = QLabel()
+        self.exclusion_label.setObjectName("Muted")
+        self.exclusion_label.setWordWrap(True)
+        layout.addWidget(self.exclusion_label)
+
+        # Dominant Caption workspace (takes most vertical height!)
+        cap_hdr = QHBoxLayout()
+        cap_lbl = QLabel("Caption / tags (F)")
+        cap_lbl.setObjectName("SectionTitle")
+        self.index_label = QLabel("Loading tag index...")
+        self.index_label.setObjectName("Muted")
+        cap_hdr.addWidget(cap_lbl)
+        cap_hdr.addStretch(1)
+        cap_hdr.addWidget(self.index_label)
+        layout.addLayout(cap_hdr)
         layout.addWidget(self.caption, 1)
-        self.spaces = QCheckBox("Completion: underscores to spaces")
-        self.escape = QCheckBox("Completion: escape parentheses")
+
+        comp_row = QHBoxLayout()
+        comp_row.setSpacing(12)
+        self.spaces = QCheckBox("Underscores -> spaces")
+        self.escape = QCheckBox("Escape parentheses")
         self.spaces.setChecked(True)
         for widget in (self.spaces, self.escape):
             widget.toggled.connect(self.settings)
-            layout.addWidget(widget)
-        self.index_label = QLabel("Loading tag index…")
-        layout.addWidget(self.index_label)
-        form = QFormLayout()
+            comp_row.addWidget(widget)
+        comp_row.addStretch(1)
+        layout.addLayout(comp_row)
+
+        # Collapsible Crop & Watermark Tools drawer so Caption Editor keeps generous breathing room
+        self.tools_toggle = QPushButton("Crop & Watermark Tools ▸")
+        self.tools_toggle.setObjectName("Ghost")
+        self.tools_toggle.setCheckable(True)
+        self.tools_toggle.setChecked(False)
+        self.tools_toggle.setStyleSheet("text-align: left; font-weight: 600;")
+        layout.addWidget(self.tools_toggle)
+
+        self.tools_drawer = QFrame()
+        self.tools_drawer.setObjectName("Card")
+        drawer_box = QVBoxLayout(self.tools_drawer)
+        drawer_box.setContentsMargins(10, 8, 10, 8)
+        drawer_box.setSpacing(6)
+
+        mode_row = QHBoxLayout()
         self.ratio = QComboBox()
         self.ratio.addItems(["Free", "Original", "1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9"])
         self.ratio.currentTextChanged.connect(self.set_ratio)
-        form.addRow("Crop ratio", self.ratio)
         self.fill_method = QComboBox()
         self.fill_method.addItems(["Mean Color", "LaMa"])
         self.fill_method.currentTextChanged.connect(self.fill_method_changed)
-        form.addRow("Fill method", self.fill_method)
+        mode_row.addWidget(QLabel("Ratio"))
+        mode_row.addWidget(self.ratio, 1)
+        mode_row.addWidget(QLabel("Fill"))
+        mode_row.addWidget(self.fill_method, 1)
+        drawer_box.addLayout(mode_row)
+
+        coord_grid = QGridLayout()
+        coord_grid.setSpacing(6)
         self.coords = []
-        for name in ("X", "Y", "W", "H"):
+        for idx, name in enumerate(("X", "Y", "W", "H")):
             spin = QSpinBox()
             spin.setRange(0, 100000)
             spin.editingFinished.connect(self.numeric_crop)
             self.coords.append(spin)
-            form.addRow(name, spin)
+            r, c = divmod(idx, 2)
+            coord_grid.addWidget(QLabel(name), r, c * 2)
+            coord_grid.addWidget(spin, r, c * 2 + 1)
         self.ring = QSpinBox()
         self.ring.setRange(1, 100)
         self.ring.setValue(4)
-        form.addRow("New fill ring (px)", self.ring)
-        layout.addLayout(form)
+        coord_grid.addWidget(QLabel("Ring px"), 2, 0)
+        coord_grid.addWidget(self.ring, 2, 1)
+        drawer_box.addLayout(coord_grid)
+
         self.fills = QListWidget()
         self.fills.currentRowChanged.connect(self.select_fill)
-        self.fills.setMaximumHeight(95)
-        layout.addWidget(self.fills)
+        self.fills.setMaximumHeight(80)
+        drawer_box.addWidget(self.fills)
+
         buttons = QHBoxLayout()
+        buttons.setSpacing(6)
         self.edit_controls = list(self.coords)  # usable only with the image on screen: crops and fills need its size
         for label, fn in [
             ("Delete Fill", self.delete_fill),
             ("Reset Crop", self.clear_crop),
-            ("Undo Image", self.undo),
+            ("Undo", self.undo),
             ("Redo", self.redo),
         ]:
             button = QPushButton(label)
@@ -182,30 +254,16 @@ class Window(QMainWindow):
             buttons.addWidget(button)
             self.edit_controls.append(button)
         self.set_editable(False)
-        layout.addLayout(buttons)
-        self.review = QComboBox()
-        self.review.addItems(["unreviewed", "approved", "skip"])
-        self.review.currentTextChanged.connect(self.review_changed)
-        layout.addWidget(QLabel("Review status (C to cycle)"))
-        layout.addWidget(self.review)
-        self.exclusion = QComboBox()
-        self.exclusion.addItems(EXCLUSION_CHOICES)
-        self.exclusion.setToolTip(
-            "Automatic: excluded when a decided duplicate group does not keep it (picurate-curate). "
-            "Force keep / force exclude override that; excluded images are not exported."
+        drawer_box.addLayout(buttons)
+
+        self.tools_drawer.setVisible(False)
+        self.tools_toggle.toggled.connect(
+            lambda checked: (
+                self.tools_drawer.setVisible(checked),
+                self.tools_toggle.setText("Crop & Watermark Tools ▾" if checked else "Crop & Watermark Tools ▸"),
+            )
         )
-        self.exclusion.currentTextChanged.connect(self.exclusion_changed)
-        self.exclusion_reason = QLineEdit()
-        self.exclusion_reason.setPlaceholderText("Reason (optional)")
-        self.exclusion_reason.editingFinished.connect(self.exclusion_reason_edited)
-        self.exclusion_label = QLabel()
-        self.exclusion_label.setWordWrap(True)
-        layout.addWidget(QLabel("Exclusion (E to cycle)"))
-        row = QHBoxLayout()
-        row.addWidget(self.exclusion)
-        row.addWidget(self.exclusion_reason, 1)
-        layout.addLayout(row)
-        layout.addWidget(self.exclusion_label)
+        layout.addWidget(self.tools_drawer)
         QApplication.instance().installEventFilter(self)
         split = QSplitter()
         split.addWidget(self.thumbs)

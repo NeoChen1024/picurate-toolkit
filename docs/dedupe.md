@@ -4,7 +4,7 @@ Finds duplicates among the images of a [project](project.md) by CLIP image-embed
 by pixel. A library is cleaned as a project over the library folders. Embeddings live in the project's
 `embeddings.sqlite` and are updated incrementally, so a re-run only encodes what changed; duplicate groups go to its
 `review.sqlite`. Nothing is moved: the images a decided group does not keep count as excluded, the editor does not
-export them, and `picurate-project gc --trash-excluded` moves them out of the library when you are sure. Everything is held in memory during matching: about 2.3 KiB per image in FP16 for the default
+export them, and `picurate project gc --trash-excluded` moves them out of the library when you are sure. Everything is held in memory during matching: about 2.3 KiB per image in FP16 for the default
 1152-dimensional model, so a million images need about 2.3 GiB of RAM and VRAM.
 
 `picurate dedupe <subcommand> --help` lists every option. Groups the pixel check does not settle are decided by a
@@ -48,7 +48,7 @@ Every image of the project that is present (not marked missing by the last sync,
 [trash](project.md#trash)) and not excluded by a person (force exclude in the editor). The losers of decided groups do take part, so their groups stay the same from run to run.
 Rows of missing and excluded images stay in `embeddings.sqlite`, so they are not encoded again if they come back;
 rows of images no longer in the project are dropped. `dedupe` writes `review.sqlite`, so it refuses to start while
-picurate-curate has the project open; encoding does not hold that lock, but matching needs it.
+picurate gui has the project's review database open (running Dedupe from inside the GUI coordinates the lock automatically); encoding does not hold that lock, but matching needs it.
 
 **Starting status.** `dedupe` stores every group found at `--review-threshold` (default: `--threshold`):
 
@@ -84,11 +84,11 @@ keeps, and is never re-derived: a human decision is only replaced by another one
   The suggestion is the largest variant distance rounded up, provided it is below the nearest different image.
 * `--pixel-check/--no-pixel-check` (default on): compare the pixels of every pair within the threshold. A group is
   only decided automatically when every pair differs by compression alone, so an edited or revised copy goes to a
-  human, and `dedupe-import` never counts one as already present.
+  human, and `picurate dedupe import` never counts one as already present.
 * `--pixel-buffer` (default 2048 MiB): decoded pixels the pixel check keeps across all its processes, so an image
   shared by several pairs is decoded once.
 * `-k, --keeping-logic` (default `largest`) and `--keeping-config`: see [keeping policies](#keeping-policies).
-* `dedupe-import`: `--trash-dir` (omit it to only report) and `-n, --dry-run`. Images of the project that are
+* `picurate dedupe import`: `--trash-dir` (omit it to only report) and `-n, --dry-run`. Images of the project that are
   excluded do not count as already present. `--import-db` keeps the import side's embeddings for the next run or for
   `update-db --reuse-from`; without it they go to a temporary file. Duplicates within the import directory are not
   looked for.
@@ -120,7 +120,7 @@ keeps, and is never re-derived: a human decision is only replaced by another one
 FP16 inference is not batch-invariant: the same image encoded in a different batch comes out up to ~0.04 away. That
 is far below the default threshold, but it is why near-identical files are not exactly zero apart.
 
-Which files a project has is decided by its [import](project.md#importing); `dedupe-import` skips hidden (dot) files
+Which files a project has is decided by its [import](project.md#importing); `picurate dedupe import` skips hidden (dot) files
 and directories of the import directory unless `--include-hidden` is given. Files whose extension Pillow does not
 recognize are ignored. Files that fail to decode are skipped with a warning and
 retried on the next run. Very large images, truncated files and PNGs with bad checksums on metadata chunks (e.g. the
@@ -172,9 +172,9 @@ and `schema_version`; a database of another model or schema version is refused u
 every value it emits is already an FP16 number. On update, stored mtimes are compared with the files on disk; changed
 or new images are (re)encoded. Writes are committed per batch, so an interrupted run keeps its progress. `update-db --reuse-from OTHER.sqlite` first hashes the images that need encoding and copies
 the embedding of every one whose contents another database of the same model already holds; this is how images
-deduplicated with `dedupe-import --import-db` and then moved into the library avoid a second encode.
+deduplicated with `picurate dedupe import --import-db` and then moved into the library avoid a second encode.
 
-The review database is described under [picurate-curate](curate.md#review-database).
+The review database is described under [curation](curate.md#review-database).
 
 **Matching.** Embeddings are loaded as one `(N, D)` array. Self-dedupe searches the upper triangle of the distance
 matrix in blocks of rows (each distance block under 256 MiB), collects every pair under the threshold, and merges them

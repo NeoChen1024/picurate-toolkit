@@ -1,18 +1,19 @@
-# Dataset editor (`picurate-dataset-editor`)
+# Dataset editor (`picurate gui --workspace editor`)
 
 The last stage of a [project](project.md): going through a training dataset by hand. Captions with Danbooru/e621
 tag completion, one crop per image, watermark fills (mean colour or LaMa repair) and a review status per image.
 Original images stay where they are and are never written to; **Export** renders the dataset into the project's
-`output/`. It needs the `gui` extra.
+`output/`. It lives as the **Editor** workspace inside `picurate gui` and needs the `gui` extra.
 
 ```shell
-picurate-dataset-editor my-project   # a project directory, not the image directory
+picurate gui my-project --workspace editor   # a project directory, not the image directory
 ```
 
-1. Create and fill the project with `picurate-project`, or from the editor: **New Project** (Ctrl+N, an empty
-   directory) and **Import Images** (a folder or individual files), which follow the same
-   [import rules](project.md#importing).
-2. Edit and review. Changes are saved 500 ms after they are made, before moving to another image and on close.
+1. Create and fill the project with `picurate project`, or from `picurate gui`: **File -> New Project** (`Ctrl+N`)
+   and **Import Images**, which follow the same [import rules](project.md#importing).
+2. Edit and review. The right panel keeps the caption editor primary and places crop/fill coordinates inside a
+   collapsible **Crop & Watermark Tools** drawer. Changes are saved 500 ms after they are made, before moving to
+   another image, on workspace switch, and on close.
 3. **Export** writes PNG or lossless WebP plus a same-stem `.txt` per image, for every image except skipped ones,
    approved ones only, or the current one.
 

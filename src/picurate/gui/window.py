@@ -485,6 +485,7 @@ class PicurateWindow(QMainWindow):
             self.duplicates_layout.addWidget(lbl)
             return
         self.duplicates = DuplicatesTab(self.project, self.review, policies=self.policies, prefetch=self.prefetch)
+        self.duplicates.run_dedupe_requested.connect(self.overview.open_dedupe_dialog)
         self.duplicates_layout.addWidget(self.duplicates)
 
     def _unmount_culling(self) -> None:
@@ -513,6 +514,7 @@ class PicurateWindow(QMainWindow):
             native_isa=n_isa,
             native_endpoint=n_ep,
         )
+        self.culling.edit_image_requested.connect(self.jump_to_editor)
         self.culling_layout.addWidget(self.culling)
 
     # -- navigation & settings ---------------------------------------------------------------------------------------

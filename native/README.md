@@ -149,7 +149,7 @@ curl -s http://127.0.0.1:8000/v1/tag \
   -d "{\"model\":\"pixai-tagger-v1.0\",\"input\":[\"data:image/png;base64,${IMG_B64}\"],\"score_floor\":0.15}" \
   | jq '.data[0].tags[:10]'
 
-# Server-rendered caption (supports all picurate-tag style/threshold/filter options):
+# Server-rendered caption (supports all picurate tag style/threshold/filter options):
 curl -s http://127.0.0.1:8000/v1/tag \
   -H 'Content-Type: application/json' \
   -d "{

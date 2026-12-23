@@ -5,12 +5,13 @@ dissatisfaction with off-the-shelf solutions (most of them are either slow or no
 directories). It started as a small CLIP-based deduplicator (`clip-image-deduper`) and grew into the rest of my
 dataset pipeline.
 
-Batch processing on the command line first; a GUI only where a human actually has to look. The parts stay separate
-commands so I can swap or script them without fighting a monolith.
+Batch processing on the command line first; a GUI where a human actually has to look. Everything sits under one
+`picurate` CLI (`picurate <group> <command>`) and one dark-themed desktop workspace (`picurate gui`), with the
+standalone Rust engine (`picurate-cpu`) alongside it.
+
+![picurate GUI (Culling workspace)](docs/images/gui-culling.png)
 
 ## What's in here
-
-Everything sits under one `picurate` CLI (`picurate <group> <command>`) plus the standalone Rust binary:
 
 * `picurate project` ([docs](docs/project.md)): create a dataset project, import image/caption pairs, sync changes,
   inspect status, roll back, or trash excluded files.
@@ -18,11 +19,13 @@ Everything sits under one `picurate` CLI (`picurate <group> <command>`) plus the
   exclude the extra copies.
 * `picurate tag` ([docs](docs/tagger.md)): Danbooru-tag captions with PixAI Tagger v1.0, in Anima or sd-scripts (SDXL)
   layout.
-* `picurate gui` ([curation](docs/curate.md), [dataset editor](docs/dataset-editor.md)): PySide6 GUI for the calls a
-  script shouldn't make on its own: duplicate review, culling, caption editing with Danbooru/e621 completion, crops,
-  and watermark removal.
+* `picurate gui` ([curation](docs/curate.md), [dataset editor](docs/dataset-editor.md)): unified PySide6 desktop
+  workspace with five views in one window: **Overview** (project status, sources, and background runners for Sync,
+  Dedupe, Calibrate, Tag Update, Trash/GC and Rollback), **Duplicates**, **Culling** (browser-first contact sheet
+  with metadata filters, `NOT` criteria, live score histogram, and instant `R`/`K`/`U`/`Ctrl+Z` triage), **Tagging**
+  (live caption preview), and **Editor** (captions with Danbooru/e621 completion, crops, and watermark removal).
 * `picurate config`: shared two-layer inference backend defaults (`~/.config/picurate/config.toml` plus per-project
-  overrides in `project.json`).
+  overrides in `project.json`), used automatically by both CLI and GUI.
 * `picurate-cpu` ([docs](native/README.md)): standalone Rust x86-64 CPU inference engine and HTTP/UDS server (`AVX2` /
   `AVX-VNNI` / `AVX512`, FP32 and W8A8 INT8) for EmbeddingGemma 2, SigLIP2 NaFlex and PixAI Tagger, plus the optional
   `picurate_native` Python extension.
@@ -105,16 +108,21 @@ Uses [pixai-tagger-v1.0](https://huggingface.co/pixai-labs/pixai-tagger-v1.0), r
 `trust_remote_code`. `update` commits per batch and skips images whose mtime already matches, so you can Ctrl-C at
 any time and pick up where it stopped, which is the thing I missed most in kohya's tagging script.
 
-### Dataset editing
+### Desktop workspace (`picurate gui`)
+
+If you prefer clicking over remembering subcommands, open the project in the unified GUI (or run `picurate gui`
+without arguments to pick from recent projects):
 
 ```shell
-picurate project init my-dataset
-picurate project import my-dataset -r ~/pictures/set-a           # brings same-stem .txt captions along
-picurate gui my-dataset
+picurate gui library                          # opens Overview; switch workspaces on the left rail
+picurate gui library --workspace culling      # jump straight to browser-first Culling
+picurate gui my-dataset --workspace editor    # jump straight to Dataset Editor
 ```
 
-Source images are only referenced, never edited in place; captions, crops and watermark masks live in the project and
-render out cleanly on export.
+From **Overview**, you can trigger Import, Sync, Dedupe, Dedupe-Import, Calibrate, Tag Update, Trash/GC (with dry-run
+preview) and Rollback as non-blocking background jobs with a live log drawer and safe `SIGINT` cancel. Source images
+are only referenced, never edited in place; captions, crops and watermark masks live in the project and render out
+cleanly on export.
 
 ### Native CPU engine (`picurate-cpu`)
 

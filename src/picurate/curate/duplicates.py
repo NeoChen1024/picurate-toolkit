@@ -8,8 +8,8 @@ import logging
 from collections.abc import Callable
 
 import humanize
-from PySide6.QtCore import QEvent, QSize, Qt, QThreadPool
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QImage, QKeySequence, QPixmap
+from PySide6.QtCore import QEvent, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QIcon, QImage, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
     QSplitter,
     QTextBrowser,
     QTextEdit,
@@ -62,6 +63,8 @@ KEEP_FILTERS = {"keeps nothing": {"keeps_nothing": True}, "discarded": {"discard
 
 class DuplicatesTab(QWidget):
     """The duplicate groups of one project. The caller holds the project's review lock."""
+
+    run_dedupe_requested = Signal()
 
     def __init__(self, project: Project, review: ReviewDB, *, policies: dict[str, Policy] | None = None, prefetch: int = 3):
         super().__init__()
@@ -159,11 +162,10 @@ class DuplicatesTab(QWidget):
             self.zoom_group.addAction(action)
         self.zoom_actions["fit"].setChecked(True)
         bar.addSeparator()
-        self._action(bar, "Previous (Z)", lambda: self.navigate(-1), "Alt+Left")
+        self._action(bar, "Prev (Z)", lambda: self.navigate(-1), "Alt+Left")
         self._action(bar, "Next (X)", lambda: self.navigate(1), "Alt+Right")
         self._action(bar, "Policy pick (P)", self.reset_pending_to_policy)
-        self._action(bar, "Trash group (R)", self.discard_and_next)
-        self._action(bar, "Undo (U)", self.undo)
+        self._action(bar, "Re-run Dedupe...", self.run_dedupe_requested.emit)
         bar.addSeparator()
         self._action(bar, "Help", self.show_help, "F1")
 
@@ -185,12 +187,18 @@ class DuplicatesTab(QWidget):
 
         panel = QWidget()
         layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 10, 8)
+        layout.setSpacing(6)
         self.group_label = QLabel("No group")
+        self.group_label.setObjectName("SectionTitle")
         self.group_label.setWordWrap(True)
         layout.addWidget(self.group_label)
-        layout.addWidget(QLabel("Members · number key shows as A, Shift+number as B · checkbox = keep"))
+        sub_lbl = QLabel("Members · 1-9 = A · Shift+1-9 = B · checkbox = keep")
+        sub_lbl.setObjectName("Muted")
+        layout.addWidget(sub_lbl)
         self.member_list = QListWidget()
         self.member_list.setIconSize(QSize(*THUMB))
+        self.member_list.setSpacing(4)
         self.member_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.member_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         # Long paths keep both ends: the end is what tells same-named files from different sources apart.
@@ -200,16 +208,47 @@ class DuplicatesTab(QWidget):
         self.member_list.itemClicked.connect(self._member_clicked)
         layout.addWidget(self.member_list, 1)
         self.edges_label = QLabel()
+        self.edges_label.setObjectName("Muted")
         self.edges_label.setWordWrap(True)
         self.edges_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(QLabel("Pair distances"))
         layout.addWidget(self.edges_label)
-        layout.addWidget(QLabel("Note (F)"))
+
+        note_row = QHBoxLayout()
+        note_row.addWidget(QLabel("Note (F)"))
         self.note = QLineEdit()
+        self.note.setPlaceholderText("Optional reviewer note...")
         self.note.editingFinished.connect(self._note_edited)
-        layout.addWidget(self.note)
+        note_row.addWidget(self.note, 1)
+        layout.addLayout(note_row)
+
         self.status_label = QLabel()
         layout.addWidget(self.status_label)
+
+        # Clear decision action bar
+        act_row1 = QHBoxLayout()
+        act_row1.setSpacing(6)
+        btn_only_a = QPushButton("Keep Only A (Shift+K)")
+        btn_only_a.clicked.connect(self.keep_only_a)
+        btn_keep_all = QPushButton("Keep All (Ctrl+A)")
+        btn_keep_all.clicked.connect(self.keep_all)
+        act_row1.addWidget(btn_only_a, 1)
+        act_row1.addWidget(btn_keep_all, 1)
+        layout.addLayout(act_row1)
+
+        act_row2 = QHBoxLayout()
+        act_row2.setSpacing(6)
+        btn_decide = QPushButton("Decide & Next (Enter)")
+        btn_decide.setObjectName("Primary")
+        btn_decide.clicked.connect(self.decide_and_next)
+        btn_discard = QPushButton("Discard (R)")
+        btn_discard.setObjectName("Danger")
+        btn_discard.clicked.connect(self.discard_and_next)
+        btn_undo = QPushButton("Undo (U)")
+        btn_undo.clicked.connect(self.undo)
+        act_row2.addWidget(btn_decide, 2)
+        act_row2.addWidget(btn_discard, 1)
+        act_row2.addWidget(btn_undo)
+        layout.addLayout(act_row2)
 
         split = QSplitter()
         split.addWidget(self.group_list)
@@ -445,6 +484,15 @@ class DuplicatesTab(QWidget):
                 marks[m.item] = f"\n✕ excluded by group {by['group']}"
         return marks
 
+    def _style_member_item(self, item: QListWidgetItem, i: int) -> None:
+        m = self.members[i]
+        if m.keep:
+            item.setBackground(QBrush(QColor("#1f2e28")))
+        elif i == self.a or i == self.b:
+            item.setBackground(QBrush(QColor("#232934")))
+        else:
+            item.setBackground(QBrush(QColor("#1c1e22")))
+
     def _refresh_members(self) -> None:
         """Update labels and check boxes in place (never rebuild the list from inside one of its own signals)."""
         self.member_list.blockSignals(True)
@@ -452,6 +500,7 @@ class DuplicatesTab(QWidget):
             item = self.member_list.item(i)
             item.setText(self._member_text(i))
             item.setCheckState(Qt.CheckState.Checked if self.members[i].keep else Qt.CheckState.Unchecked)
+            self._style_member_item(item, i)
         self.member_list.blockSignals(False)
 
     def _show_members(self) -> None:
@@ -464,6 +513,7 @@ class DuplicatesTab(QWidget):
             item.setCheckState(Qt.CheckState.Checked if m.keep else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, i)
             item.setToolTip(self._file(m))
+            self._style_member_item(item, i)
             pix = self.thumbs.get(self._file(m))
             if pix is not None:
                 item.setIcon(QIcon(pix))
@@ -857,7 +907,7 @@ class DuplicatesTab(QWidget):
     def show_help(self) -> None:
         if not hasattr(self, "help_dialog"):
             self.help_dialog = QDialog(self)
-            self.help_dialog.setWindowTitle("Help — Keyboard Shortcuts")
+            self.help_dialog.setWindowTitle("Help - Keyboard Shortcuts")
             self.help_dialog.resize(640, 640)
             layout = QVBoxLayout(self.help_dialog)
             browser = QTextBrowser()

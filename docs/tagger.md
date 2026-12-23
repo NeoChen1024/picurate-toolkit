@@ -47,7 +47,7 @@ combined with an image's imported caption:
 
 The options given replace the recorded ones (left out: the defaults); without any, `configure` only shows them.
 Thresholds below the database's score floor are refused. A caption a person edited in the editor always wins; an
-image without scores keeps its imported caption. When an image changed after it was tagged (as `picurate-project
+image without scores keeps its imported caption. When an image changed after it was tagged (as `picurate project
 sync` records), its old scores are still used, and the editor and `export` warn until `update` re-tags it. Captions
 match `run`'s up to the order of near-tied tags (fp16 results depend slightly on which images share a batch).
 
