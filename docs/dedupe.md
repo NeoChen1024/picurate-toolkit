@@ -98,6 +98,12 @@ keeps, and is never re-derived: a human decision is only replaced by another one
   database requires `-f, --force-update`, which re-encodes everything.
 * `--seq-len` (default `1024`): the patch budget per image (at most this many 16x16 patches, aspect ratio kept).
   1024 costs the same as a 512px fixed model; lower it on small GPUs. Part of the database binding.
+* `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`): encode images through a running
+  [`picurate-cpu serve`](cpu-engine.md) daemon over HTTP (`http://127.0.0.1:8000`) or a Unix domain socket
+  (`unix:///path/to.sock`). The client requests raw unnormalized vectors (`normalize=false`) and binds
+  `embeddings.sqlite` to the daemon's precision (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
+  `...:native-w8a8@<seq_len>`), so PyTorch FP16, native FP32, and native W8A8 vectors never mix without
+  `--force-update`.
 * `-b, --batch-size`: images per forward pass. The default model is compute bound already at 4.
 * `-j, --workers`: decoder processes (default: one per CPU). On network or spinning storage reads are the
   bottleneck, so more workers than CPUs helps there.

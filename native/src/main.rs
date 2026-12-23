@@ -58,7 +58,7 @@ enum Command {
         /// Worker threads for the process pool; 0 selects one per physical core
         #[arg(long, default_value_t = 0)]
         threads: usize,
-        /// SIMD instruction set selection: auto, avx2, or avx512
+        /// SIMD instruction set selection: auto, avx2, avx-vnni, or avx512
         #[arg(long, default_value_t = IsaChoice::Auto)]
         isa: IsaChoice,
     },
@@ -93,7 +93,16 @@ enum Command {
         /// Worker threads for the process pool; 0 selects one per physical core
         #[arg(long, default_value_t = 0)]
         threads: usize,
-        /// SIMD instruction set selection: auto, avx2, or avx512
+        /// Worker groups (isolated Rayon pools); 0 auto-partitions by NUMA node / L3 CCD
+        #[arg(long, default_value_t = 0)]
+        worker_groups: usize,
+        /// Dedicated image decode/downscale worker threads; 0 selects min(4, max(2, ceil(threads/2)))
+        #[arg(long, default_value_t = 0)]
+        decode_threads: usize,
+        /// Optional Unix domain socket path to listen on (alongside or instead of TCP when --port 0)
+        #[arg(long)]
+        unix_socket: Option<PathBuf>,
+        /// SIMD instruction set selection: auto, avx2, avx-vnni, or avx512
         #[arg(long, default_value_t = IsaChoice::Auto)]
         isa: IsaChoice,
         /// Maximum text samples coalesced into one CPU micro-batch (1-16)
@@ -102,6 +111,33 @@ enum Command {
         /// Milliseconds to wait for peer text requests before dispatching a batch
         #[arg(long, default_value_t = 2)]
         batch_window_ms: u64,
+        /// Maximum HTTP request body size in bytes (default 256 MiB)
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_BODY_BYTES)]
+        max_body_bytes: usize,
+        /// Global transient image decode buffer cap in bytes (default 1 GiB)
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_DECODE_BUFFER_BYTES)]
+        max_decode_buffer_bytes: usize,
+        /// Maximum pixels allowed for a single decoded image on the server (default 179 Mpx)
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_SERVER_MAX_IMAGE_PIXELS)]
+        max_image_pixels: usize,
+        /// Maximum queued inference requests before returning HTTP 429
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_QUEUE_DEPTH)]
+        max_queue_depth: usize,
+        /// Maximum total post-downscale bytes buffered in the inference queue (default 256 MiB)
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_QUEUED_BYTES)]
+        max_queued_bytes: usize,
+        /// Maximum input items allowed in a single /v1/embeddings request
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_SAMPLES_PER_REQUEST)]
+        max_samples_per_request: usize,
+        /// Milliseconds to wait for queue capacity before returning HTTP 429 (0 = fail-fast)
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_QUEUE_WAIT_MS)]
+        queue_wait_ms: u64,
+        /// End-to-end per-request timeout in milliseconds (default 30000; 0 disables)
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_REQUEST_TIMEOUT_MS)]
+        request_timeout_ms: u64,
+        /// Milliseconds to wait for in-flight requests to drain on SIGINT/SIGTERM
+        #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_DRAIN_TIMEOUT_MS)]
+        drain_timeout_ms: u64,
     },
 }
 
@@ -719,22 +755,46 @@ fn run() -> Result<()> {
             siglip2_dir,
             host,
             port,
+            unix_socket,
             siglip_seq_len,
             threads,
+            worker_groups,
+            decode_threads,
             isa,
             max_batch_size,
             batch_window_ms,
+            max_body_bytes,
+            max_decode_buffer_bytes,
+            max_image_pixels,
+            max_queue_depth,
+            max_queued_bytes,
+            max_samples_per_request,
+            queue_wait_ms,
+            request_timeout_ms,
+            drain_timeout_ms,
         } => {
             serve(ServerConfig {
                 embeddinggemma_dir,
                 siglip2_dir,
                 host,
                 port,
+                unix_socket,
                 siglip_seq_len,
                 threads,
+                worker_groups,
+                decode_threads,
                 isa,
                 max_batch_size,
                 batch_window_ms,
+                max_body_bytes,
+                max_decode_buffer_bytes,
+                max_image_pixels,
+                max_queue_depth,
+                max_queued_bytes,
+                max_samples_per_request,
+                queue_wait_ms,
+                request_timeout_ms,
+                drain_timeout_ms,
             })?;
         }
     }

@@ -24,8 +24,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--int8-embeddinggemma-dir", type=Path, default=ROOT / "models" / "embeddinggemma2-int8")
     parser.add_argument("--int8-siglip2-dir", type=Path, default=ROOT / "models" / "siglip2-int8")
     parser.add_argument("--threads", type=int, default=0)
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
-    parser.add_argument("--fp32-isa", choices=("auto", "avx2", "avx512"), default=None)
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
+    parser.add_argument("--fp32-isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default=None)
     parser.add_argument("--log-dir", type=Path, default=None)
     return parser.parse_args()
 

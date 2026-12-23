@@ -7,6 +7,8 @@ nothing is squashed or cropped; ``seq_len`` is part of the model identity a data
 
 from __future__ import annotations
 
+import concurrent.futures
+import io
 import logging
 import os
 from collections.abc import Sequence
@@ -16,6 +18,7 @@ import numpy as np
 import PIL.Image
 import torch
 
+from ..common.native_client import NativeDaemonClient
 from ..common.siglip_image import DEFAULT_SEQ_LEN, IMAGE_TOWER, ImageTower, load_image_tower, to_patches
 
 logger = logging.getLogger(__name__)
@@ -181,6 +184,92 @@ class CLIPImageEncoder:
         del self.model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+_PASSTHROUGH_FORMATS: dict[str, str] = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+    "BMP": "image/bmp",
+}
+_PASSTHROUGH_MAX_BYTES = 16 * 1024 * 1024
+NativePreprocessed = tuple[bytes, str]
+
+
+class _NativeImagePreprocess:
+    """Worker preprocessor for ``picurate-cpu serve``: validates readability in the worker, reuses original compressed
+    bytes for standard RGB/L files up to 16 MiB, and otherwise serializes RGB pixels as uncompressed BMP so the daemon
+    can downscale them directly in Stage 1 without zlib re-compression overhead."""
+
+    def __call__(self, img: PIL.Image.Image) -> NativePreprocessed:
+        fp = getattr(img, "fp", None)
+        fmt = (img.format or "").upper()
+        raw = fp.getvalue() if isinstance(fp, io.BytesIO) else None
+        if raw is not None and fmt in _PASSTHROUGH_FORMATS and img.mode in ("RGB", "L") and len(raw) <= _PASSTHROUGH_MAX_BYTES:
+            img.load()
+            return raw, _PASSTHROUGH_FORMATS[fmt]
+        rgb = img.convert("RGB")
+        buf = io.BytesIO()
+        rgb.save(buf, format="BMP")
+        return buf.getvalue(), "image/bmp"
+
+
+class NativeImageEncoder:
+    """Encodes batches of images through a running ``picurate-cpu serve`` daemon over HTTP or a Unix domain socket.
+
+    Queries ``/v1/models`` on startup to check that full SigLIP2 image weights are loaded with ``patch_budget == seq_len``
+    and binds ``self.model_id`` to the daemon's precision-qualified ``bound_database_model_id``
+    (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or ``...:native-w8a8@<seq_len>``), preventing
+    silent mixing of PyTorch FP16, native FP32 and native W8A8 embeddings in ``embeddings.sqlite``.
+    """
+
+    def __init__(self, endpoint: str, *, seq_len: int = default_seq_len):
+        if seq_len < 1:
+            raise ValueError("seq_len must be positive")
+        self._client = NativeDaemonClient(endpoint)
+        info = self._client.siglip_info(expected_seq_len=seq_len, require_image=True)
+        self.endpoint = info.endpoint
+        self.precision = info.precision
+        self.seq_len = info.patch_budget
+        self.model_id = info.bound_database_model_id
+        self.preprocess = _NativeImagePreprocess()
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="picurate-native-rpc")
+        logger.info(
+            "Connected to picurate-cpu daemon %s (%s, patch_budget=%d, model_id=%s)",
+            self.endpoint,
+            self.precision,
+            self.seq_len,
+            self.model_id,
+        )
+
+    def get_preprocessor(self) -> _NativeImagePreprocess:
+        return self.preprocess
+
+    def submit(self, preprocessed: Sequence[NativePreprocessed]) -> concurrent.futures.Future[np.ndarray]:
+        if not preprocessed:
+            raise ValueError("Empty batch")
+        batch = list(preprocessed)
+        return self._pool.submit(self._client.encode_image_bytes, batch, normalize=False)
+
+    def collect(self, pending: concurrent.futures.Future[np.ndarray]) -> np.ndarray:
+        return pending.result()
+
+    def encode_images(self, preprocessed: Sequence[NativePreprocessed]) -> np.ndarray:
+        if not preprocessed:
+            return np.empty((0, 0), dtype=np.float32)
+        return self._client.encode_image_bytes(preprocessed, normalize=False)
+
+    def encode_pil_images(self, images: Sequence[PIL.Image.Image]) -> np.ndarray:
+        if not images:
+            return np.empty((0, 0), dtype=np.float32)
+        return self.encode_images([self.preprocess(img) for img in images])
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+        self._client.close()
+
+
+ImageEncoder = CLIPImageEncoder | NativeImageEncoder
 
 
 def _load_export(path: str, attention: str | None) -> tuple[str, int, ImageTower]:

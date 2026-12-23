@@ -14,7 +14,14 @@ from .duplicates import DuplicatesTab
 class CurateWindow(QMainWindow):
     """Holds the project's review lock while open, so a dedupe run cannot rewrite the groups being decided."""
 
-    def __init__(self, project_dir, *, policies: dict[str, Policy] | None = None, prefetch: int = 3):
+    def __init__(
+        self,
+        project_dir,
+        *,
+        policies: dict[str, Policy] | None = None,
+        prefetch: int = 3,
+        native_endpoint: str | None = None,
+    ):
         super().__init__()
         self.project = Project(project_dir)
         try:
@@ -37,7 +44,7 @@ class CurateWindow(QMainWindow):
             label = QLabel(f"No duplicate groups yet: run  picurate-dedupe dedupe {self.project.directory}")
             label.setMargin(24)
             self.tabs.addTab(label, "Duplicates")
-        self.culling = CullingTab(self.project)
+        self.culling = CullingTab(self.project, native_endpoint=native_endpoint)
         self.tabs.addTab(self.culling, "Culling")
         self.tabs.currentChanged.connect(lambda _: self.tabs.currentWidget() is self.culling and self.culling.activate())
 

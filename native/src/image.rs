@@ -37,12 +37,63 @@ impl RgbImage {
     }
 }
 
-/// Decode an encoded JPEG/PNG image into RGB8, enforcing `max_pixels` before pixel allocation.
+/// Inspect encoded image dimensions without allocating a pixel buffer (including bad-CRC PNGs).
+pub fn peek_image_dimensions(bytes: &[u8]) -> Result<(usize, usize)> {
+    if bytes.is_empty() {
+        return Err(Error::new("image data is empty"));
+    }
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let std_dims = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| Error::new(format!("detect image format: {error}")))
+        .and_then(|reader| {
+            reader
+                .into_dimensions()
+                .map_err(|error| Error::new(format!("read image dimensions: {error}")))
+        });
+    let (raw_w, raw_h) = match std_dims {
+        Ok(dims) => dims,
+        Err(err) if is_png => {
+            let mut decoder = png::Decoder::new(Cursor::new(bytes));
+            decoder.ignore_checksums(true);
+            let reader = decoder.read_info().map_err(|fb| {
+                Error::new(format!("{err} (lenient PNG header also failed: {fb})"))
+            })?;
+            reader.info().size()
+        }
+        Err(err) => return Err(err),
+    };
+    let width = raw_w as usize;
+    let height = raw_h as usize;
+    if width == 0 || height == 0 {
+        return Err(Error::new("decoded image has zero dimension"));
+    }
+    Ok((width, height))
+}
+
+/// Decode an encoded image (JPEG, PNG, WebP, GIF, BMP, TIFF, ICO) into RGB8, enforcing
+/// `max_pixels` before pixel allocation and falling back to checksum-ignoring PNG decoding
+/// for files with broken ancillary/CRC chunks (such as Pixiv `iCCP` metadata).
 pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
     let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if bytes.is_empty() {
         return Err(Error::new("image data is empty"));
     }
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    match decode_image_standard(bytes, max_pixels) {
+        Ok(img) => Ok(img),
+        Err(primary_err) if is_png => {
+            decode_png_lenient(bytes, max_pixels).map_err(|fallback_err| {
+                Error::new(format!(
+                    "{primary_err} (lenient PNG fallback also failed: {fallback_err})"
+                ))
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn decode_image_standard(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
     let header_reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| Error::new(format!("detect image format: {error}")))?;
@@ -66,7 +117,7 @@ pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(raw_w);
     limits.max_image_height = Some(raw_h);
-    limits.max_alloc = Some(((pixels as u64).saturating_mul(4)).max(64 * 1024 * 1024));
+    limits.max_alloc = Some(((pixels as u64).saturating_mul(24)).max(256 * 1024 * 1024));
 
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -76,6 +127,66 @@ pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
         .decode()
         .map_err(|error| Error::new(format!("decode image: {error}")))?;
     let rgb = decoded.to_rgb8().into_raw();
+    RgbImage::new(width, height, rgb)
+}
+
+fn decode_png_lenient(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.ignore_checksums(true);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| Error::new(format!("read PNG header: {error}")))?;
+    let (raw_w, raw_h) = reader.info().size();
+    let width = raw_w as usize;
+    let height = raw_h as usize;
+    if width == 0 || height == 0 {
+        return Err(Error::new("decoded PNG has zero dimension"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| Error::new("decoded PNG dimensions overflow"))?;
+    if pixels > max_pixels {
+        return Err(Error::new(format!(
+            "decoded PNG has {pixels} pixels, exceeding limit {max_pixels}"
+        )));
+    }
+    let buf_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| Error::new("PNG output buffer size overflow"))?;
+    let mut raw = vec![0u8; buf_len];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|error| Error::new(format!("decode PNG frame: {error}")))?;
+    let frame = &raw[..info.buffer_size()];
+    let rgb = match info.color_type {
+        png::ColorType::Rgb => frame.to_vec(),
+        png::ColorType::Rgba => {
+            let mut out = Vec::with_capacity(pixels * 3);
+            for px in frame.chunks_exact(4) {
+                out.extend_from_slice(&px[..3]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity(pixels * 3);
+            for &g in frame.iter().take(pixels) {
+                out.extend_from_slice(&[g, g, g]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity(pixels * 3);
+            for px in frame.chunks_exact(2) {
+                let g = px[0];
+                out.extend_from_slice(&[g, g, g]);
+            }
+            out
+        }
+        png::ColorType::Indexed => {
+            return Err(Error::new("PNG EXPAND left indexed color"));
+        }
+    };
     RgbImage::new(width, height, rgb)
 }
 
@@ -378,10 +489,9 @@ pub struct GemmaPreprocessedImage {
     pub target_width: usize,
 }
 
-pub fn preprocess_gemma_image(
-    image: &RgbImage,
-    max_soft_tokens: usize,
-) -> Result<GemmaPreprocessedImage> {
+/// Downscale a decoded `RgbImage` immediately to EmbeddingGemma 2's target `u8` resolution
+/// (`<= 1.85 MiB` at budget 280, `<= 7.38 MiB` at budget 1120) so full-resolution pixels can drop.
+pub fn downscale_gemma_image(image: &RgbImage, max_soft_tokens: usize) -> Result<RgbImage> {
     let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if !GEMMA_SOFT_TOKEN_BUDGETS.contains(&max_soft_tokens) {
         return Err(Error::new(format!(
@@ -391,13 +501,34 @@ pub fn preprocess_gemma_image(
     let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
     let (target_height, target_width) =
         gemma_aspect_ratio_preserving_size(image.height, image.width, max_patches)?;
-    let resized = resize_u8_rgb(
+    resize_u8_rgb(
         image,
         target_width,
         target_height,
         FilterType::CatmullRom,
         false,
-    )?;
+    )
+}
+
+/// Convert an already-downscaled EmbeddingGemma 2 `RgbImage` into `f32` patches and `i64` positions.
+pub fn patchify_gemma_downscaled(
+    resized: &RgbImage,
+    max_soft_tokens: usize,
+) -> Result<GemmaPreprocessedImage> {
+    let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
+    if !GEMMA_SOFT_TOKEN_BUDGETS.contains(&max_soft_tokens) {
+        return Err(Error::new(format!(
+            "max_soft_tokens must be one of {GEMMA_SOFT_TOKEN_BUDGETS:?}, got {max_soft_tokens}"
+        )));
+    }
+    let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
+    let target_height = resized.height;
+    let target_width = resized.width;
+    if target_height % GEMMA_PATCH != 0 || target_width % GEMMA_PATCH != 0 {
+        return Err(Error::new(
+            "downscaled EmbeddingGemma 2 image dimensions are not multiples of patch size",
+        ));
+    }
     let patch_rows = target_height / GEMMA_PATCH;
     let patch_cols = target_width / GEMMA_PATCH;
     if patch_rows == 0 || patch_cols == 0 || patch_rows * patch_cols > max_patches {
@@ -460,6 +591,14 @@ pub fn preprocess_gemma_image(
     })
 }
 
+pub fn preprocess_gemma_image(
+    image: &RgbImage,
+    max_soft_tokens: usize,
+) -> Result<GemmaPreprocessedImage> {
+    let resized = downscale_gemma_image(image, max_soft_tokens)?;
+    patchify_gemma_downscaled(&resized, max_soft_tokens)
+}
+
 pub struct SiglipPreprocessedImage {
     pub patches: Vec<f32>,
     pub raw_patches: Vec<u8>,
@@ -472,23 +611,40 @@ pub struct SiglipPreprocessedImage {
     pub seq_len: usize,
 }
 
-pub fn preprocess_siglip_image(
-    image: &RgbImage,
-    seq_len: usize,
-) -> Result<SiglipPreprocessedImage> {
+/// Downscale a decoded `RgbImage` immediately to SigLIP2 NaFlex's target `u8` resolution
+/// (`<= 768 KiB` at `seq_len = 1024`) so full-resolution pixels can be dropped before queuing.
+pub fn downscale_siglip_image(image: &RgbImage, seq_len: usize) -> Result<RgbImage> {
     let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if seq_len == 0 {
         return Err(Error::new("SigLIP2 seq_len must be positive"));
     }
     let (target_height, target_width) =
         siglip_image_size_for_seq(image.height, image.width, seq_len)?;
-    let resized = resize_u8_rgb(
+    resize_u8_rgb(
         image,
         target_width,
         target_height,
         FilterType::Bilinear,
         true,
-    )?;
+    )
+}
+
+/// Convert an already-downscaled SigLIP2 `RgbImage` into normalized `f32` patches and coordinates.
+pub fn patchify_siglip_downscaled(
+    resized: &RgbImage,
+    seq_len: usize,
+) -> Result<SiglipPreprocessedImage> {
+    let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
+    if seq_len == 0 {
+        return Err(Error::new("SigLIP2 seq_len must be positive"));
+    }
+    let target_height = resized.height;
+    let target_width = resized.width;
+    if target_height % SIGLIP_PATCH != 0 || target_width % SIGLIP_PATCH != 0 {
+        return Err(Error::new(
+            "downscaled SigLIP2 image dimensions are not multiples of patch size",
+        ));
+    }
     let rows = target_height / SIGLIP_PATCH;
     let cols = target_width / SIGLIP_PATCH;
     let valid_patches = rows * cols;
@@ -562,4 +718,12 @@ pub fn preprocess_siglip_image(
         valid_patches,
         seq_len,
     })
+}
+
+pub fn preprocess_siglip_image(
+    image: &RgbImage,
+    seq_len: usize,
+) -> Result<SiglipPreprocessedImage> {
+    let resized = downscale_siglip_image(image, seq_len)?;
+    patchify_siglip_downscaled(&resized, seq_len)
 }

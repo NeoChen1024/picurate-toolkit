@@ -28,8 +28,10 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use image::{
-    GemmaPreprocessedImage, RgbImage, SiglipPreprocessedImage, decode_image,
-    preprocess_gemma_image, preprocess_siglip_image, resize_f32_bilinear_aa_hwc,
+    GemmaPreprocessedImage, RgbImage, SiglipPreprocessedImage, decode_image, downscale_gemma_image,
+    downscale_siglip_image, patchify_gemma_downscaled, patchify_siglip_downscaled,
+    peek_image_dimensions, preprocess_gemma_image, preprocess_siglip_image,
+    resize_f32_bilinear_aa_hwc,
 };
 pub use model_dir::{Int8LinearWeight, LinearWeight, ModelDir, ModelMetadata};
 pub use server::{ServerConfig, serve};

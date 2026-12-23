@@ -39,6 +39,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..common.native_client import (
+    ENV_NATIVE_ENDPOINT,
+    SIGLIP_API_MODEL,
+    NativeDaemonClient,
+    base_tower_name,
+    is_native_model_id,
+)
 from ..common.siglip_text import IMAGE_TOWER
 from ..dedupe.db_store import ModelMismatchError
 from ..project.captions import TAGS
@@ -90,12 +97,15 @@ class Criterion:
 
 class QueryEncoders:
     """The models that turn query texts and external example images into embeddings, loaded on first use (on the GPU
-    when there is one). Used from one worker thread."""
+    when there is one, or routed to ``picurate-cpu serve`` when ``native_endpoint`` is given). Used from one worker
+    thread."""
 
-    def __init__(self, model_id: str):
+    def __init__(self, model_id: str, *, native_endpoint: str | None = None):
         self.model_id = model_id
+        self.native_endpoint = native_endpoint
         self.text = None
         self.image = None
+        self._native: NativeDaemonClient | None = None
 
     @property
     def device(self) -> str:
@@ -103,7 +113,15 @@ class QueryEncoders:
 
         return "cuda" if torch.cuda.is_available() else "cpu"
 
+    def _client(self) -> NativeDaemonClient:
+        assert self.native_endpoint is not None
+        if self._native is None:
+            self._native = NativeDaemonClient(self.native_endpoint)
+        return self._native
+
     def encode_text(self, text: str) -> np.ndarray:
+        if self.native_endpoint:
+            return self._client().encode_texts([text], model=SIGLIP_API_MODEL, normalize=False)[0]
         if self.text is None:
             import torch
 
@@ -114,6 +132,30 @@ class QueryEncoders:
         return self.text.encode([text])[0].numpy()
 
     def encode_image(self, path: str) -> np.ndarray:
+        if self.native_endpoint:
+            if self.image is None:
+                from ..dedupe.encoder import NativeImageEncoder
+
+                _, _, seq_str = self.model_id.partition("@")
+                kwargs = {"seq_len": int(seq_str)} if seq_str else {}
+                encoder = NativeImageEncoder(self.native_endpoint, **kwargs)
+                if is_native_model_id(self.model_id):
+                    if encoder.model_id != self.model_id:
+                        encoder.close()
+                        raise ModelMismatchError(
+                            f"The native daemon identifies as {encoder.model_id}, the database as {self.model_id}"
+                        )
+                elif base_tower_name(self.model_id) != IMAGE_TOWER:
+                    encoder.close()
+                    raise ModelMismatchError(f"The native daemon serves {IMAGE_TOWER}, the database uses {self.model_id}")
+                self.image = encoder
+            return self.image.encode_pil_images([load_image(path)])[0]
+
+        if is_native_model_id(self.model_id):
+            raise ModelMismatchError(
+                f"Database {self.model_id} was encoded with picurate-cpu; pass --native-endpoint "
+                f"(or set {ENV_NATIVE_ENDPOINT}) to encode external example images with the matching daemon"
+            )
         if self.image is None:
             from ..dedupe.encoder import CLIPImageEncoder
 
@@ -124,6 +166,14 @@ class QueryEncoders:
                 raise ModelMismatchError(f"The encoder identifies as {encoder.model_id}, the database as {self.model_id}")
             self.image = encoder
         return self.image.encode_pil_images([load_image(path)])[0]
+
+    def close(self) -> None:
+        if self.image is not None:
+            self.image.close()
+            self.image = None
+        if self._native is not None:
+            self._native.close()
+            self._native = None
 
 
 class GridModel(QAbstractListModel):
@@ -206,9 +256,10 @@ class GridDelegate(QStyledItemDelegate):
 class CullingTab(QWidget):
     """Culling for one project. Writes human exclusion decisions, holding the project lock only while it does."""
 
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, *, native_endpoint: str | None = None):
         super().__init__()
         self.project = project
+        self.native_endpoint = native_endpoint
         self.loaded = False
         self.loading = False
         self.items: list[bytes] = []
@@ -451,7 +502,7 @@ class CullingTab(QWidget):
         self._set_states(result["states"])
         self.index = result["index"]
         if self.index is not None:
-            self.encoders = QueryEncoders(self.index.model_id)
+            self.encoders = QueryEncoders(self.index.model_id, native_endpoint=self.native_endpoint)
         if result["tags"] is not None:
             names, self.tag_thresholds, self.tag_floor, tagged = result["tags"]
             self.tag_ids = {name: t for t, name in enumerate(names)}
@@ -480,7 +531,7 @@ class CullingTab(QWidget):
         self.message(f"{len(self.items)} images" + "".join(f" · {note}" for note in notes))
 
     def text_available(self) -> bool:
-        return self.index is not None and self.index.model_id.partition("@")[0] == IMAGE_TOWER
+        return self.index is not None and base_tower_name(self.index.model_id) == IMAGE_TOWER
 
     def _set_states(self, states: list[dict]) -> None:
         for state in states:
@@ -976,6 +1027,8 @@ class CullingTab(QWidget):
             self.preview_job.cancel()
         self.pool.waitForDone()
         self.compute_pool.waitForDone()
+        if self.encoders is not None:
+            self.encoders.close()
         self.encoders = None
         self.index = None
 

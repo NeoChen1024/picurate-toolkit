@@ -7,8 +7,8 @@ pub mod linear;
 pub use attention::{
     AttentionMask, AttentionWorkspace, BatchAttentionScratch, Int8PackedKeys, Int8PackedValues,
     PrepackedKeys, VarlenAttentionScratch, attention_online, attention_online_packed,
-    attention_scratch_len, bidirectional_batch_attention, varlen_gqa_attention,
-    with_attention_workspace,
+    attention_online_stripe, attention_scratch_len, bidirectional_batch_attention,
+    reduce_split_kv_stripes, varlen_gqa_attention, with_attention_workspace,
 };
 pub use elementwise::{
     add_in_place, apply_rope_row, axpy_scaled, dot, exp_rows_in_place, gelu_mul_in_place,

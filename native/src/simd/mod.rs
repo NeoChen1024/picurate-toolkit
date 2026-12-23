@@ -1,4 +1,4 @@
-//! Runtime ISA discovery, selection (`--isa {auto,avx2,avx512}`), and zero-cost SIMD traits.
+//! Runtime ISA discovery, selection (`--isa {auto,avx2,avx-vnni,avx512}`), and zero-cost SIMD traits.
 
 pub mod float;
 pub mod int8;
@@ -14,6 +14,7 @@ pub enum IsaChoice {
     #[default]
     Auto,
     Avx2,
+    AvxVnni,
     Avx512,
 }
 
@@ -22,6 +23,7 @@ impl IsaChoice {
         match self {
             Self::Auto => "auto",
             Self::Avx2 => "avx2",
+            Self::AvxVnni => "avx-vnni",
             Self::Avx512 => "avx512",
         }
     }
@@ -40,9 +42,10 @@ impl FromStr for IsaChoice {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "avx2" => Ok(Self::Avx2),
+            "avx-vnni" | "avx_vnni" | "avxvnni" => Ok(Self::AvxVnni),
             "avx512" => Ok(Self::Avx512),
             other => Err(format!(
-                "unsupported --isa {other:?}; expected auto, avx2, or avx512"
+                "unsupported --isa {other:?}; expected auto, avx2, avx-vnni, or avx512"
             )),
         }
     }
@@ -56,10 +59,12 @@ pub enum ActiveIsa {
     Unset = 0,
     /// 256-bit AVX2 + FMA for both FP32 and INT8 (`vpabsb` + `vpsignb` + `vpmaddubsw`).
     Avx2 = 1,
-    /// 512-bit AVX512F for FP32; AVX2 fallback for INT8 (CPUs with AVX512F without VNNI).
+    /// 512-bit AVX512F for FP32; AVX2/AVX-VNNI fallback for INT8 (CPUs with AVX512F without AVX512-VNNI).
     Avx512F = 2,
     /// 512-bit AVX512F for FP32 and AVX512-VNNI (`vpdpbusd`) for INT8.
     Avx512Vnni = 3,
+    /// 256-bit AVX2 + FMA for FP32 and 256-bit VEX AVX-VNNI (`{vex} vpdpbusd`) for INT8.
+    AvxVnni = 4,
 }
 
 impl ActiveIsa {
@@ -67,6 +72,7 @@ impl ActiveIsa {
         match self {
             Self::Unset => "auto",
             Self::Avx2 => "avx2",
+            Self::AvxVnni => "avx_vnni",
             Self::Avx512F => "avx512f",
             Self::Avx512Vnni => "avx512_vnni",
         }
@@ -81,6 +87,18 @@ pub fn cpu_has_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn cpu_has_avx_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        cpu_has_avx2_fma() && is_x86_feature_detected!("avxvnni")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -119,6 +137,8 @@ fn detect_auto() -> Result<ActiveIsa> {
         Ok(ActiveIsa::Avx512Vnni)
     } else if cpu_has_avx512f() {
         Ok(ActiveIsa::Avx512F)
+    } else if cpu_has_avx_vnni() {
+        Ok(ActiveIsa::AvxVnni)
     } else if cpu_has_avx2_fma() {
         Ok(ActiveIsa::Avx2)
     } else {
@@ -130,7 +150,7 @@ fn detect_auto() -> Result<ActiveIsa> {
 
 /// Configure the process-wide ISA tier according to `choice`.
 ///
-/// Can be called repeatedly (for example to compare `--isa avx2` and `--isa avx512` in tests).
+/// Can be called repeatedly (for example to compare `--isa avx2`, `--isa avx-vnni`, and `--isa avx512` in tests).
 pub fn init_isa(choice: IsaChoice) -> Result<ActiveIsa> {
     let resolved = match choice {
         IsaChoice::Auto => {
@@ -143,6 +163,15 @@ pub fn init_isa(choice: IsaChoice) -> Result<ActiveIsa> {
             }
             EXPLICIT_AVX512_REQUESTED.store(0, Ordering::Relaxed);
             ActiveIsa::Avx2
+        }
+        IsaChoice::AvxVnni => {
+            if !cpu_has_avx_vnni() {
+                return Err(Error::new(
+                    "requested --isa avx-vnni, but this CPU does not support AVX-VNNI",
+                ));
+            }
+            EXPLICIT_AVX512_REQUESTED.store(0, Ordering::Relaxed);
+            ActiveIsa::AvxVnni
         }
         IsaChoice::Avx512 => {
             if !cpu_has_avx512f() {
@@ -182,6 +211,7 @@ pub fn active_isa() -> ActiveIsa {
         1 => ActiveIsa::Avx2,
         2 => ActiveIsa::Avx512F,
         3 => ActiveIsa::Avx512Vnni,
+        4 => ActiveIsa::AvxVnni,
         _ => {
             let resolved = detect_auto().expect("AVX2 + FMA baseline CPU required");
             ACTIVE_ISA.store(resolved as u8, Ordering::Relaxed);
@@ -198,4 +228,9 @@ pub fn use_avx512_fp32() -> bool {
 #[inline]
 pub fn use_avx512_int8() -> bool {
     active_isa() == ActiveIsa::Avx512Vnni
+}
+
+#[inline]
+pub fn use_avx_vnni_int8() -> bool {
+    active_isa() == ActiveIsa::AvxVnni
 }

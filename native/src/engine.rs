@@ -3,19 +3,21 @@
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::error::{Error, Result};
 use crate::image::{
-    GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, decode_image, preprocess_gemma_image,
-    preprocess_siglip_image,
+    GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, decode_image, patchify_gemma_downscaled,
+    patchify_siglip_downscaled, preprocess_gemma_image, preprocess_siglip_image,
 };
 use crate::siglip2_image::Siglip2Model;
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use rayon::prelude::*;
 
-pub const MAX_IMAGE_PIXELS: usize = 64_000_000;
+pub const MAX_IMAGE_PIXELS: usize = 512_000_000;
 
 #[derive(Debug, Clone)]
 pub enum InputPart {
     Text(String),
     Image(Vec<u8>),
+    /// Already decoded and downscaled to exact model `u8` target resolution (`<= 0.75-7.4 MiB`).
+    DownscaledImage(RgbImage),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -33,7 +35,7 @@ impl InputSample {
     pub fn has_image(&self) -> bool {
         self.parts
             .iter()
-            .any(|part| matches!(part, InputPart::Image(_)))
+            .any(|part| matches!(part, InputPart::Image(_) | InputPart::DownscaledImage(_)))
     }
 }
 
@@ -59,22 +61,42 @@ fn call_trace(
     Ok(())
 }
 
-fn decode_and_preprocess_parallel<T, F>(images: &[Vec<u8>], f: F) -> Result<Vec<T>>
+#[derive(Clone, Copy)]
+enum ImageInputRef<'a> {
+    Encoded(&'a [u8]),
+    Downscaled(&'a RgbImage),
+}
+
+fn preprocess_image_refs_parallel<T, FRaw, FDown>(
+    images: &[ImageInputRef<'_>],
+    f_raw: FRaw,
+    f_down: FDown,
+) -> Result<Vec<T>>
 where
     T: Send,
-    F: Fn(&RgbImage) -> Result<T> + Sync,
+    FRaw: Fn(&RgbImage) -> Result<T> + Sync,
+    FDown: Fn(&RgbImage) -> Result<T> + Sync,
 {
-    let one = |index: usize, bytes: &[u8]| -> Result<T> {
-        let img = decode_image(bytes, MAX_IMAGE_PIXELS)
-            .map_err(|error| Error::new(format!("image {index} decode failed: {error}")))?;
-        f(&img).map_err(|error| Error::new(format!("image {index} preprocessing failed: {error}")))
+    let one = |index: usize, item: ImageInputRef<'_>| -> Result<T> {
+        match item {
+            ImageInputRef::Encoded(bytes) => {
+                let img = decode_image(bytes, MAX_IMAGE_PIXELS)
+                    .map_err(|error| Error::new(format!("image {index} decode failed: {error}")))?;
+                f_raw(&img).map_err(|error| {
+                    Error::new(format!("image {index} preprocessing failed: {error}"))
+                })
+            }
+            ImageInputRef::Downscaled(resized) => f_down(resized).map_err(|error| {
+                Error::new(format!("image {index} preprocessing failed: {error}"))
+            }),
+        }
     };
     if images.len() > 1 && crate::runtime::threads() > 1 {
         let results = crate::runtime::install(|| {
             images
                 .par_iter()
                 .enumerate()
-                .map(|(idx, bytes)| one(idx, bytes))
+                .map(|(idx, &item)| one(idx, item))
                 .collect::<Vec<_>>()
         });
         results.into_iter().collect()
@@ -82,7 +104,7 @@ where
         images
             .iter()
             .enumerate()
-            .map(|(idx, bytes)| one(idx, bytes))
+            .map(|(idx, &item)| one(idx, item))
             .collect()
     }
 }
@@ -115,7 +137,7 @@ pub fn encode_gemma_samples(
         image_indices: Vec<usize>,
     }
     let mut plans = Vec::with_capacity(samples.len());
-    let mut images = Vec::new();
+    let mut images: Vec<ImageInputRef<'_>> = Vec::new();
     for (sample_index, sample) in samples.iter().enumerate() {
         if sample.parts.is_empty() {
             return Err(Error::new(format!(
@@ -125,7 +147,7 @@ pub fn encode_gemma_samples(
         let only_images = sample
             .parts
             .iter()
-            .all(|part| matches!(part, InputPart::Image(_)));
+            .all(|part| matches!(part, InputPart::Image(_) | InputPart::DownscaledImage(_)));
         let mut text = String::new();
         let mut image_indices = Vec::new();
         for (part_index, part) in sample.parts.iter().enumerate() {
@@ -136,7 +158,15 @@ pub fn encode_gemma_samples(
                         text.push(' ');
                     }
                     image_indices.push(images.len());
-                    images.push(bytes.clone());
+                    images.push(ImageInputRef::Encoded(bytes));
+                    text.push_str("<|image|>");
+                }
+                InputPart::DownscaledImage(resized) => {
+                    if only_images && part_index > 0 {
+                        text.push(' ');
+                    }
+                    image_indices.push(images.len());
+                    images.push(ImageInputRef::Downscaled(resized));
                     text.push_str("<|image|>");
                 }
             }
@@ -161,9 +191,11 @@ pub fn encode_gemma_samples(
         });
     }
 
-    let preprocessed = decode_and_preprocess_parallel(&images, |img| {
-        preprocess_gemma_image(img, max_soft_tokens)
-    })?;
+    let preprocessed = preprocess_image_refs_parallel(
+        &images,
+        |img| preprocess_gemma_image(img, max_soft_tokens),
+        |resized| patchify_gemma_downscaled(resized, max_soft_tokens),
+    )?;
     let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
     let mut pixel_values = Vec::new();
     let mut position_ids = Vec::new();
@@ -281,7 +313,7 @@ pub fn encode_siglip_samples(
     }
     let mut kinds = Vec::with_capacity(samples.len());
     let mut texts = Vec::new();
-    let mut images = Vec::new();
+    let mut images: Vec<ImageInputRef<'_>> = Vec::new();
     for (sample_index, sample) in samples.iter().enumerate() {
         if sample.parts.is_empty() {
             return Err(Error::new(format!(
@@ -295,7 +327,7 @@ pub fn encode_siglip_samples(
         let has_image = sample
             .parts
             .iter()
-            .any(|part| matches!(part, InputPart::Image(_)));
+            .any(|part| matches!(part, InputPart::Image(_) | InputPart::DownscaledImage(_)));
         if has_text && has_image {
             return Err(Error::new(format!(
                 "SigLIP2 sample {sample_index} mixes text and image; an entry cannot be interleaved"
@@ -307,11 +339,13 @@ pub fn encode_siglip_samples(
                     "SigLIP2 sample {sample_index} must contain exactly one image part"
                 )));
             }
-            let InputPart::Image(bytes) = &sample.parts[0] else {
-                unreachable!();
+            let item = match &sample.parts[0] {
+                InputPart::Image(bytes) => ImageInputRef::Encoded(bytes),
+                InputPart::DownscaledImage(resized) => ImageInputRef::Downscaled(resized),
+                InputPart::Text(_) => unreachable!(),
             };
             let idx = images.len();
-            images.push(bytes.clone());
+            images.push(item);
             kinds.push(Kind::Image(idx));
         } else {
             let mut text = String::new();
@@ -338,8 +372,11 @@ pub fn encode_siglip_samples(
     let mut image_vectors = Vec::new();
     let mut image_token_count = 0usize;
     if !images.is_empty() {
-        let preprocessed =
-            decode_and_preprocess_parallel(&images, |img| preprocess_siglip_image(img, seq_len))?;
+        let preprocessed = preprocess_image_refs_parallel(
+            &images,
+            |img| preprocess_siglip_image(img, seq_len),
+            |resized| patchify_siglip_downscaled(resized, seq_len),
+        )?;
         let mut patches = Vec::with_capacity(images.len() * seq_len * 768);
         let mut coords = Vec::with_capacity(images.len() * seq_len * 2);
         let mut valid = Vec::with_capacity(images.len() * seq_len);

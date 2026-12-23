@@ -40,7 +40,7 @@ def main() -> None:
     parser.add_argument("--golden-root", type=Path, default=root / "golden" / "siglip2")
     parser.add_argument("--tokenizer", type=Path, default=None)
     parser.add_argument("--tokenizer-strings", type=int, default=10000)
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 

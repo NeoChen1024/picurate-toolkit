@@ -160,6 +160,7 @@ class NativeServer:
         isa: str = "auto",
         max_batch_size: int | None = None,
         batch_window_ms: int | None = None,
+        worker_groups: int | None = None,
     ) -> None:
         self.port = _free_port()
         self.log_path = log_dir / f"server-{siglip_seq_len}-{self.port}.log"
@@ -186,6 +187,8 @@ class NativeServer:
             command.extend(["--max-batch-size", str(max_batch_size)])
         if batch_window_ms is not None:
             command.extend(["--batch-window-ms", str(batch_window_ms)])
+        if worker_groups is not None:
+            command.extend(["--worker-groups", str(worker_groups)])
         self.process = subprocess.Popen(
             command,
             stdout=self._log,
@@ -200,6 +203,7 @@ class NativeServer:
         self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1800)
         self.siglip_seq_len = siglip_seq_len
         self.threads = int(health.get("threads", 0) or 0)
+        self.worker_groups = int(health.get("worker_groups", 1) or 1)
         self.isa = str(health.get("isa", isa))
         self.max_batch_size = int(health.get("max_batch_size", 0) or 0)
         self.batch_window_ms = int(health.get("batch_window_ms", 0) or 0)
@@ -344,7 +348,7 @@ def main() -> None:
         default=DEFAULT_MODELS / "embeddinggemma2",
     )
     parser.add_argument("--siglip2-dir", type=Path, default=DEFAULT_MODELS / "siglip2")
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
     parser.add_argument(
         "--threads",
         type=int,

@@ -16,11 +16,12 @@ import tqdm
 
 from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
 from ..common.log import setup_logging
+from ..common.native_client import ENV_NATIVE_ENDPOINT, NativeDaemonError
 from ..project.project import EMBEDDINGS, REVIEW, Project
 from .calibrate import VARIANTS, calibrate, default_variants, report
 from .db_store import EmbeddingDB, ModelMismatchError, load_database
 from .dedupe import find_cross_pairs, find_duplicate_edges, group_edges, move_to_trash
-from .encoder import CLIPImageEncoder, default_model_id, default_seq_len, precision_choices
+from .encoder import CLIPImageEncoder, ImageEncoder, NativeImageEncoder, default_model_id, default_seq_len, precision_choices
 from .encoding_pipeline import update_database
 from .keeping import PolicyError, load_policies
 from .pixel_check import PixelVerdict, check_pairs, default_buffer_mib
@@ -65,6 +66,13 @@ model_options = _options(
         default=default_seq_len,
         show_default=True,
         help="Patch budget per image (16x16 patches, aspect ratio kept). 1024 matches a 512px fixed model in speed and VRAM; part of the model identity a DB is bound to.",
+    ),
+    click.option(
+        "--native-endpoint",
+        default=None,
+        envvar=ENV_NATIVE_ENDPOINT,
+        help="Encode images through a running 'picurate-cpu serve' daemon (http://host:port or unix:///path/to.sock; "
+        f"also ${ENV_NATIVE_ENDPOINT}). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8).",
     ),
 )
 
@@ -140,9 +148,27 @@ def _progress(total: int, desc: str, unit: str = "image") -> Generator[Callable[
 
 @contextlib.contextmanager
 def _encoder(
-    model_id: str, device: str, dtype: str | None = None, *, compile_: bool = False, seq_len: int = default_seq_len
-) -> Generator[CLIPImageEncoder, None, None]:
-    encoder = CLIPImageEncoder(model_id=model_id, device=device, dtype=dtype, compile=compile_, seq_len=seq_len)
+    model_id: str,
+    device: str,
+    dtype: str | None = None,
+    *,
+    compile_: bool = False,
+    seq_len: int = default_seq_len,
+    native_endpoint: str | None = None,
+) -> Generator[ImageEncoder, None, None]:
+    if native_endpoint:
+        if model_id != default_model_id:
+            raise click.ClickException(
+                "--native-endpoint uses the daemon's loaded SigLIP2 model and cannot be combined with a custom --model-id."
+            )
+        if dtype is not None:
+            raise click.ClickException("--dtype does not apply with --native-endpoint (precision is fixed by the daemon).")
+        try:
+            encoder: ImageEncoder = NativeImageEncoder(native_endpoint, seq_len=seq_len)
+        except (ValueError, NativeDaemonError) as e:
+            raise click.ClickException(str(e)) from e
+    else:
+        encoder = CLIPImageEncoder(model_id=model_id, device=device, dtype=dtype, compile=compile_, seq_len=seq_len)
     try:
         yield encoder
     finally:
@@ -182,7 +208,7 @@ def _embeddings(project: Project) -> str:
 
 
 def _update_project(
-    encoder: CLIPImageEncoder,
+    encoder: ImageEncoder,
     project: Project,
     *,
     force_update: bool,
@@ -212,7 +238,7 @@ def _update_project(
 
 
 def _update_dir(
-    encoder: CLIPImageEncoder, image_dir: str, db: str, *, include_hidden: bool, batch_size: int, workers: int | None
+    encoder: ImageEncoder, image_dir: str, db: str, *, include_hidden: bool, batch_size: int, workers: int | None
 ) -> None:
     logger.info("Updating %s from %s", db, image_dir)
     try:
@@ -324,6 +350,7 @@ def dedupe(
     device: str,
     compile_: bool,
     seq_len: int,
+    native_endpoint: str | None,
     batch_size: int,
     workers: int | None,
     force_update: bool,
@@ -355,7 +382,7 @@ def dedupe(
     if review_path.exists():
         _review(review_path).close()  # refuse another schema version before encoding
     if not skip_update:
-        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len) as encoder:
+        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
             _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
     _lock_review(project)
     roots, items = _scope(project)
@@ -468,6 +495,7 @@ def dedupe_import(
     device: str,
     compile_: bool,
     seq_len: int,
+    native_endpoint: str | None,
     batch_size: int,
     workers: int | None,
     force_update: bool,
@@ -485,7 +513,7 @@ def dedupe_import(
     with contextlib.ExitStack() as stack:
         if import_db is None:
             import_db = str(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="picurate-import-"))) / "import.sqlite")
-        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len) as encoder:
+        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
             if not skip_update:
                 _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
             _update_dir(encoder, import_image_dir, import_db, include_hidden=include_hidden, batch_size=batch_size, workers=workers)
@@ -553,6 +581,7 @@ def update_db(
     device: str,
     compile_: bool,
     seq_len: int,
+    native_endpoint: str | None,
     batch_size: int,
     workers: int | None,
     force_update: bool,
@@ -562,7 +591,7 @@ def update_db(
     """Only (re)encode the project's images into its embedding database, without matching."""
     project = _project(project_dir)
     if not skip_update:
-        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len) as encoder:
+        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
             _update_project(
                 encoder, project, force_update=force_update, batch_size=batch_size, workers=workers, reuse_from=reuse_from
             )
@@ -579,11 +608,19 @@ def update_db(
     help="Model precision (default: fp16 on CUDA, fp32 otherwise).",
 )
 @click.argument("image_paths", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
-def encode_test(model_id: str, device: str, compile_: bool, seq_len: int, dtype: str | None, image_paths: tuple[str, ...]) -> None:
+def encode_test(
+    model_id: str,
+    device: str,
+    compile_: bool,
+    seq_len: int,
+    native_endpoint: str | None,
+    dtype: str | None,
+    image_paths: tuple[str, ...],
+) -> None:
     """Encode a few images and print their pairwise distance matrix (for picking a threshold)."""
     import PIL.Image
 
-    with _encoder(model_id, device, dtype, compile_=compile_, seq_len=seq_len) as encoder:
+    with _encoder(model_id, device, dtype, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
         images = []
         for p in image_paths:
             try:
@@ -663,6 +700,7 @@ def calibrate_cmd(
     device: str,
     compile_: bool,
     seq_len: int,
+    native_endpoint: str | None,
     batch_size: int,
     workers: int | None,
     force_update: bool,
@@ -683,7 +721,7 @@ def calibrate_cmd(
         raise click.ClickException(f"Unknown variants {', '.join(unknown)}; available: {', '.join(VARIANTS)}")
     project = _project(project_dir)
     db = _embeddings(project)
-    with _encoder(model_id, device, compile_=compile_, seq_len=seq_len) as encoder:
+    with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
         if not skip_update:
             _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
         with EmbeddingDB(db) as store:

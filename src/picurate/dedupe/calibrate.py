@@ -27,7 +27,7 @@ import PIL.Image
 
 from ..common.images import ImageRecord, Roots
 from ..common.pipeline import run_pipeline
-from .encoder import CLIPImageEncoder, PendingBatch, Preprocessed
+from .encoder import ImageEncoder
 from .similarity import DistanceIndex
 
 Progress = Callable[[int], object] | None
@@ -60,11 +60,11 @@ class _VariantPreprocess:
     """Worker side of the calibration: one decoded image in, every requested variant of it synthesized and run
     through the model's preprocessor. Picklable (the variants travel by name, their lambdas do not pickle)."""
 
-    def __init__(self, preprocess: Callable[[PIL.Image.Image], Preprocessed], variants: Sequence[str]):
+    def __init__(self, preprocess: Callable[[PIL.Image.Image], object], variants: Sequence[str]):
         self.preprocess = preprocess
         self.variants = tuple(variants)
 
-    def __call__(self, img: PIL.Image.Image) -> list[Preprocessed]:
+    def __call__(self, img: PIL.Image.Image) -> list[object]:
         base = img.convert("RGB")
         return [self.preprocess(VARIANTS[v](base)) for v in self.variants]
 
@@ -102,7 +102,7 @@ class Calibration:
 
 
 def calibrate(
-    encoder: CLIPImageEncoder,
+    encoder: ImageEncoder,
     roots: Roots,
     records: Sequence[ImageRecord],
     embeddings: np.ndarray,
@@ -132,10 +132,10 @@ def calibrate(
     row_of = {records[row].id: row for row in rows}
     finished: set[int] = set()
 
-    def submit(per_image: list[list[Preprocessed]]) -> PendingBatch:
+    def submit(per_image: list[list[object]]):
         return encoder.submit([p for arrays in per_image for p in arrays])
 
-    def finish(batch: list[ImageRecord], pending: PendingBatch) -> None:
+    def finish(batch: list[ImageRecord], pending) -> None:
         out = iter(encoder.collect(pending))
         for record in batch:
             row = row_of[record.id]

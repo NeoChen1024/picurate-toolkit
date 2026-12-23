@@ -57,13 +57,15 @@ Criteria, any number, each with its own threshold:
 
 * **Text query**: cosine similarity between SigLIP2's text embedding of the query (lowercased) and each image's
   stored embedding. Matching images score about 0.10-0.18 and the rest 0.02-0.06; the threshold starts at 0.12.
-  Needs embeddings of the default model, `naflexvit_so400m_patch16_siglip.v2_webli`; the text tower
-  (`google/siglip2-so400m-patch16-naflex`, the same checkpoint) is downloaded on first use.
+  Needs embeddings of the default model, `naflexvit_so400m_patch16_siglip.v2_webli` (including `:native-fp32` and
+  `:native-w8a8` databases built through [`picurate-cpu serve`](cpu-engine.md)). Without `--native-endpoint`, the
+  PyTorch text tower (`google/siglip2-so400m-patch16-naflex`, the same checkpoint) loads on first use.
 * **Tag condition**: `tag` or `tag >= probability`, the tag's score in `tags.sqlite`; without a probability, the
   tagger's threshold for the tag's category. Images not tagged yet never match.
 * **Example image**: cosine similarity to the current image's stored embedding (E), or to image files from anywhere,
   encoded with the image model. Two unrelated images already score about 0.7 (99.9th percentile 0.91), so the
-  threshold starts at 0.90.
+  threshold starts at 0.90. When `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`) is given, external example
+  images and text queries run on `picurate-cpu serve`, checking that native databases match the daemon's precision.
 
 The selection is the images matching any (or all) of the ticked criteria, plus those put in by hand and minus those
 left out (Space on the selected cells). The grid shows the selection or every image, sorted by the score of the

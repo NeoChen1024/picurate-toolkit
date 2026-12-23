@@ -302,6 +302,9 @@ pub fn attention_online(
         head_dim,
         queries,
         keys,
+        0,
+        keys,
+        true,
         scale,
         mask,
         out,
@@ -310,6 +313,113 @@ pub fn attention_online(
         scratch,
         int8_scratch,
     );
+}
+
+/// Unnormalized online-softmax stripe `[key_begin..key_end)` (`key_begin % 32 == 0`) for Split-KV.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_online_stripe(
+    q: &[f32],
+    q_stride: usize,
+    q_head_offset: usize,
+    k: &[f32],
+    k_stride: usize,
+    k_head_offset: usize,
+    prepacked_keys: Option<PrepackedKeys<'_>>,
+    prepacked_values: Option<Int8PackedValues<'_>>,
+    v: &[f32],
+    v_stride: usize,
+    v_head_offset: usize,
+    head_dim: usize,
+    queries: usize,
+    keys: usize,
+    key_begin: usize,
+    key_end: usize,
+    scale: f32,
+    mask: AttentionMask<'_>,
+    out: &mut [f32],
+    out_stride: usize,
+    out_head_offset: usize,
+    scratch: &mut [f32],
+    int8_scratch: &mut Int8AttentionScratch,
+) -> ([f32; QUERY_BLOCK], [f32; QUERY_BLOCK]) {
+    attention_online_internal(
+        q,
+        q_stride,
+        q_head_offset,
+        k,
+        k_stride,
+        k_head_offset,
+        prepacked_keys,
+        prepacked_values,
+        v,
+        v_stride,
+        v_head_offset,
+        head_dim,
+        queries,
+        keys,
+        key_begin,
+        key_end,
+        false,
+        scale,
+        mask,
+        out,
+        out_stride,
+        out_head_offset,
+        scratch,
+        int8_scratch,
+    )
+}
+
+/// Deterministically combine `splits` partial online-softmax stripes in fixed `0..splits` order.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_split_kv_stripes(
+    partial_outs: &[f32],
+    stripe_stride: usize,
+    partial_maxes: &[[f32; QUERY_BLOCK]],
+    partial_sums: &[[f32; QUERY_BLOCK]],
+    queries: usize,
+    head_dim: usize,
+    dst: &mut [f32],
+    dst_stride: usize,
+) {
+    let splits = partial_maxes.len();
+    debug_assert_eq!(splits, partial_sums.len());
+    for qi in 0..queries {
+        let dst_row = &mut dst[qi * dst_stride..qi * dst_stride + head_dim];
+        let mut m_global = f32::NEG_INFINITY;
+        for s in 0..splits {
+            if partial_sums[s][qi] > 0.0 && partial_maxes[s][qi] > m_global {
+                m_global = partial_maxes[s][qi];
+            }
+        }
+        if !m_global.is_finite() {
+            dst_row.fill(0.0);
+            continue;
+        }
+        dst_row.fill(0.0);
+        let mut l_global = 0.0f32;
+        for s in 0..splits {
+            let l_s = partial_sums[s][qi];
+            if l_s <= 0.0 || !partial_maxes[s][qi].is_finite() {
+                continue;
+            }
+            let w = (partial_maxes[s][qi] - m_global).exp();
+            l_global += l_s * w;
+            let base = s * stripe_stride + qi * head_dim;
+            let src = &partial_outs[base..base + head_dim];
+            for d in 0..head_dim {
+                dst_row[d] += w * src[d];
+            }
+        }
+        if l_global > 0.0 && l_global.is_finite() {
+            let inv = 1.0 / l_global;
+            for val in dst_row.iter_mut() {
+                *val *= inv;
+            }
+        } else {
+            dst_row.fill(0.0);
+        }
+    }
 }
 
 /// Online-softmax attention reading from prepacked FP32 or INT8 K/V buffers.
@@ -352,6 +462,9 @@ pub fn attention_online_packed(
         head_dim,
         queries,
         keys,
+        0,
+        keys,
+        true,
         scale,
         mask,
         out,
@@ -378,6 +491,9 @@ fn attention_online_internal(
     head_dim: usize,
     queries: usize,
     keys: usize,
+    key_begin: usize,
+    key_end: usize,
+    finalize_norm: bool,
     scale: f32,
     mask: AttentionMask<'_>,
     out: &mut [f32],
@@ -385,10 +501,16 @@ fn attention_online_internal(
     out_head_offset: usize,
     scratch: &mut [f32],
     int8_scratch: &mut Int8AttentionScratch,
-) {
+) -> ([f32; QUERY_BLOCK], [f32; QUERY_BLOCK]) {
     assert!(head_dim > 0 && queries <= QUERY_BLOCK);
-    if queries == 0 || keys == 0 {
-        return;
+    debug_assert_eq!(key_begin % KEY_BLOCK, 0);
+    let stripe_end = key_end.min(keys);
+    if queries == 0 || keys == 0 || key_begin >= stripe_end {
+        for qi in 0..queries {
+            out[qi * out_stride + out_head_offset..qi * out_stride + out_head_offset + head_dim]
+                .fill(0.0);
+        }
+        return ([f32::NEG_INFINITY; QUERY_BLOCK], [0.0f32; QUERY_BLOCK]);
     }
     let score_scratch_len = queries * KEY_BLOCK;
     assert!(scratch.len() >= score_scratch_len + head_dim * (KEY_BLOCK + 16));
@@ -407,7 +529,16 @@ fn attention_online_internal(
 
     if use_int8 {
         let _p = crate::profile::scope(crate::profile::Phase::AttentionQuant);
-        let padded_q = queries.next_multiple_of(8);
+        #[inline]
+        fn qk_mr_of<I: crate::simd::int8::Int8Isa>(_: I) -> usize {
+            I::QK_MR
+        }
+        #[inline]
+        fn pv_mr_of<I: crate::simd::int8::Int8Isa>(_: I) -> usize {
+            I::PV_MR
+        }
+        let qk_mr = dispatch_int8_isa!(isa => { qk_mr_of(isa) });
+        let padded_q = queries.next_multiple_of(qk_mr);
         int8_scratch.q_i8.resize(padded_q * head_dim, 0);
         int8_scratch.q_abs.resize(padded_q * head_dim, 0);
         int8_scratch.q_scales.resize(padded_q, 0.0);
@@ -440,7 +571,8 @@ fn attention_online_internal(
         int8_scratch.q_sums[queries..padded_q].fill(0);
 
         if use_int8_pv {
-            let padded_pv_q = queries.next_multiple_of(6).max(queries.next_multiple_of(4));
+            let pv_mr = dispatch_int8_isa!(isa => { pv_mr_of(isa) });
+            let padded_pv_q = queries.next_multiple_of(pv_mr);
             int8_scratch.p_buf.resize(padded_pv_q * 32, 0);
             int8_scratch.p_abs.resize(padded_pv_q * 32, 0);
             int8_scratch.p_scales.resize(padded_pv_q, 0.0);
@@ -489,9 +621,9 @@ fn attention_online_internal(
         (0, 0)
     };
 
-    let mut key_start = 0usize;
-    while key_start < keys {
-        let key_count = (keys - key_start).min(KEY_BLOCK);
+    let mut key_start = key_begin;
+    while key_start < stripe_end {
+        let key_count = (stripe_end - key_start).min(KEY_BLOCK);
         let valid_keys = mask.valid.map(|v| &v[key_start..key_start + key_count]);
         if !valid_keys.is_none_or(|v| v.iter().any(|&b| b != 0)) {
             key_start += key_count;
@@ -790,19 +922,22 @@ fn attention_online_internal(
         key_start += key_count;
     }
 
-    for qi in 0..queries {
-        let row = &mut out
-            [qi * out_stride + out_head_offset..qi * out_stride + out_head_offset + head_dim];
-        let sum = row_sum[qi];
-        if sum > 0.0 && sum.is_finite() {
-            let inv = 1.0 / sum;
-            for val in row.iter_mut() {
-                *val *= inv;
+    if finalize_norm {
+        for qi in 0..queries {
+            let row = &mut out
+                [qi * out_stride + out_head_offset..qi * out_stride + out_head_offset + head_dim];
+            let sum = row_sum[qi];
+            if sum > 0.0 && sum.is_finite() {
+                let inv = 1.0 / sum;
+                for val in row.iter_mut() {
+                    *val *= inv;
+                }
+            } else {
+                row.fill(0.0);
             }
-        } else {
-            row.fill(0.0);
         }
     }
+    (row_max, row_sum)
 }
 
 // ============================================================================
@@ -822,6 +957,10 @@ struct BatchAttnJob {
 #[derive(Default)]
 pub struct BatchAttentionScratch {
     head_out: Vec<f32>,
+    stripe_out: Vec<f32>,
+    stripe_max: Vec<[f32; QUERY_BLOCK]>,
+    stripe_sum: Vec<[f32; QUERY_BLOCK]>,
+    stripes: Vec<KvStripeJob>,
     fp32_k: Vec<f32>,
     fp32_v: Vec<f32>,
     int8_k: Vec<u8>,
@@ -1025,7 +1164,12 @@ pub fn bidirectional_batch_attention(
     let int8_vs = &scratch.int8_v_scales;
     let int8_vcs = &scratch.int8_v_colsums128;
 
-    let run_job = |job: &BatchAttnJob| {
+    let run_job_range = |job: &BatchAttnJob,
+                         key_begin: usize,
+                         key_end: usize,
+                         finalize: bool,
+                         out_slice: &mut [f32]|
+     -> ([f32; QUERY_BLOCK], [f32; QUERY_BLOCK]) {
         let inst = job.batch_index * heads + job.head;
         let b = job.batch_index;
         let head = job.head;
@@ -1034,15 +1178,6 @@ pub fn bidirectional_batch_attention(
         let k_batch = &k[token_base * hidden..(token_base + seq_len) * hidden];
         let v_batch = &v[token_base * hidden..(token_base + seq_len) * hidden];
         let valid = valid_mask.map(|m| &m[token_base..token_base + seq_len]);
-        let out_start = (head * total_tokens + token_base + job.qb) * head_dim;
-        // SAFETY: every `(head, batch_index, qb..qb+qcount)` job covers a mutually disjoint slice
-        // of `head_out` (`[heads, batch * seq_len, head_dim]`).
-        let out_slice = unsafe {
-            std::slice::from_raw_parts_mut(
-                (head_out_ptr as *mut f32).add(out_start),
-                job.qcount * head_dim,
-            )
-        };
         with_attention_workspace(|ws| {
             let need = attention_scratch_len(QUERY_BLOCK, head_dim);
             if ws.scratch.len() < need {
@@ -1056,18 +1191,18 @@ pub fn bidirectional_batch_attention(
                 int8_qk: use_int8,
             };
             if use_int8 {
-                attention_online_packed(
+                attention_online_internal(
                     &q_batch[job.qb * hidden..],
                     hidden,
                     head * head_dim,
                     k_batch,
                     hidden,
                     head * head_dim,
-                    PrepackedKeys::Int8(Int8PackedKeys {
+                    Some(PrepackedKeys::Int8(Int8PackedKeys {
                         data: &int8_k[inst * k_bytes_per_head..(inst + 1) * k_bytes_per_head],
                         scales: &int8_ks[inst * k_panels..(inst + 1) * k_panels],
                         panels: k_panels,
-                    }),
+                    })),
                     Some(Int8PackedValues {
                         data: &int8_v[inst * v_bytes_per_head..(inst + 1) * v_bytes_per_head],
                         scales: &int8_vs[inst * v_meta_per_head..(inst + 1) * v_meta_per_head],
@@ -1082,6 +1217,9 @@ pub fn bidirectional_batch_attention(
                     head_dim,
                     job.qcount,
                     seq_len,
+                    key_begin,
+                    key_end,
+                    finalize,
                     scale,
                     mask,
                     out_slice,
@@ -1089,19 +1227,19 @@ pub fn bidirectional_batch_attention(
                     0,
                     &mut ws.scratch[..need],
                     &mut ws.int8,
-                );
+                )
             } else {
-                attention_online_packed(
+                attention_online_internal(
                     &q_batch[job.qb * hidden..],
                     hidden,
                     head * head_dim,
                     k_batch,
                     hidden,
                     head * head_dim,
-                    PrepackedKeys::Fp32 {
+                    Some(PrepackedKeys::Fp32 {
                         data: &fp32_k[inst * fp32_k_per_head..(inst + 1) * fp32_k_per_head],
                         stride: fp32_key_cols,
-                    },
+                    }),
                     None,
                     &fp32_v[inst * fp32_v_per_head..(inst + 1) * fp32_v_per_head],
                     head_dim,
@@ -1109,6 +1247,9 @@ pub fn bidirectional_batch_attention(
                     head_dim,
                     job.qcount,
                     seq_len,
+                    key_begin,
+                    key_end,
+                    finalize,
                     scale,
                     mask,
                     out_slice,
@@ -1116,18 +1257,101 @@ pub fn bidirectional_batch_attention(
                     0,
                     &mut ws.scratch[..need],
                     &mut ws.int8,
-                );
+                )
             }
-        });
+        })
     };
 
-    if crate::runtime::threads() > 1 && scratch.jobs.len() > 1 && total_tokens >= 16 {
+    let threads = crate::runtime::threads();
+    let k_blocks = seq_len.div_ceil(KEY_BLOCK);
+    if threads > 1
+        && total_tokens >= 16
+        && !scratch.jobs.is_empty()
+        && scratch.jobs.len() < threads * 2
+        && k_blocks >= 4
+    {
+        let splits = (threads * 2)
+            .div_ceil(scratch.jobs.len())
+            .clamp(2, k_blocks / 2);
+        let block_elems = QUERY_BLOCK * head_dim;
+        scratch.stripes.clear();
+        for job_idx in 0..scratch.jobs.len() {
+            for s in 0..splits {
+                let b0 = s * k_blocks / splits;
+                let b1 = (s + 1) * k_blocks / splits;
+                scratch.stripes.push(KvStripeJob {
+                    job_idx,
+                    key_begin: b0 * KEY_BLOCK,
+                    key_end: (b1 * KEY_BLOCK).min(seq_len),
+                });
+            }
+        }
+        let n_stripes = scratch.stripes.len();
+        scratch.stripe_out.resize(n_stripes * block_elems, 0.0);
+        scratch
+            .stripe_max
+            .resize(n_stripes, [f32::NEG_INFINITY; QUERY_BLOCK]);
+        scratch.stripe_sum.resize(n_stripes, [0.0f32; QUERY_BLOCK]);
+
+        let jobs_ref = &scratch.jobs;
+        let stripes_ref = &scratch.stripes;
+        let stripe_out_slice = &mut scratch.stripe_out;
+        let stripe_max_slice = &mut scratch.stripe_max;
+        let stripe_sum_slice = &mut scratch.stripe_sum;
         crate::runtime::install(|| {
-            scratch.jobs.par_iter().for_each(run_job);
+            stripes_ref
+                .par_iter()
+                .zip(stripe_out_slice.par_chunks_mut(block_elems))
+                .zip(stripe_max_slice.par_iter_mut())
+                .zip(stripe_sum_slice.par_iter_mut())
+                .for_each(|(((stripe, dst), smax), ssum)| {
+                    let job = &jobs_ref[stripe.job_idx];
+                    let (m, l) = run_job_range(job, stripe.key_begin, stripe.key_end, false, dst);
+                    *smax = m;
+                    *ssum = l;
+                });
+        });
+
+        for (job_idx, job) in scratch.jobs.iter().enumerate() {
+            let s0 = job_idx * splits;
+            let s1 = s0 + splits;
+            let out_start =
+                (job.head * total_tokens + job.batch_index * seq_len + job.qb) * head_dim;
+            let dst = &mut scratch.head_out[out_start..out_start + job.qcount * head_dim];
+            reduce_split_kv_stripes(
+                &scratch.stripe_out[s0 * block_elems..s1 * block_elems],
+                block_elems,
+                &scratch.stripe_max[s0..s1],
+                &scratch.stripe_sum[s0..s1],
+                job.qcount,
+                head_dim,
+                dst,
+                head_dim,
+            );
+        }
+    } else if threads > 1 && scratch.jobs.len() > 1 && total_tokens >= 16 {
+        let run_full = |job: &BatchAttnJob| {
+            let out_start =
+                (job.head * total_tokens + job.batch_index * seq_len + job.qb) * head_dim;
+            // SAFETY: every `(head, batch_index, qb..qb+qcount)` job covers a mutually disjoint slice
+            // of `head_out` (`[heads, batch * seq_len, head_dim]`).
+            let out_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (head_out_ptr as *mut f32).add(out_start),
+                    job.qcount * head_dim,
+                )
+            };
+            let _ = run_job_range(job, 0, seq_len, true, out_slice);
+        };
+        crate::runtime::install(|| {
+            scratch.jobs.par_iter().for_each(run_full);
         });
     } else {
         for job in &scratch.jobs {
-            run_job(job);
+            let out_start =
+                (job.head * total_tokens + job.batch_index * seq_len + job.qb) * head_dim;
+            let out_slice = &mut scratch.head_out[out_start..out_start + job.qcount * head_dim];
+            let _ = run_job_range(job, 0, seq_len, true, out_slice);
         }
     }
 
@@ -1158,10 +1382,22 @@ struct KvPackTask {
     v_blocks: usize,
 }
 
+#[derive(Clone, Copy)]
+struct KvStripeJob {
+    job_idx: usize,
+    key_begin: usize,
+    key_end: usize,
+}
+
 /// Reusable cross-layer scratch for varlen GQA / sliding-window attention (EmbeddingGemma 2 text).
 #[derive(Default)]
 pub struct VarlenAttentionScratch {
     job_out: Vec<f32>,
+    stripe_out: Vec<f32>,
+    stripe_max: Vec<[f32; QUERY_BLOCK]>,
+    stripe_sum: Vec<[f32; QUERY_BLOCK]>,
+    stripes: Vec<KvStripeJob>,
+    job_stripe_ranges: Vec<(usize, usize)>,
     int8_k: Vec<u8>,
     int8_k_scales: Vec<f32>,
     int8_v: Vec<i8>,
@@ -1366,11 +1602,16 @@ pub fn varlen_gqa_attention(
     let seq_base_panels = &scratch.seq_base_panels;
     let seq_base_v_blocks = &scratch.seq_base_v_blocks;
 
-    let process_job = |job: &VarlenJob, job_dst: &mut [f32]| {
+    let process_job_range = |job: &VarlenJob,
+                             rel_key_begin: usize,
+                             rel_key_end: usize,
+                             finalize: bool,
+                             job_dst: &mut [f32]|
+     -> ([f32; QUERY_BLOCK], [f32; QUERY_BLOCK]) {
         let stacked_queries = job.qcount * group_size;
-        if job.key_hi == job.key_lo {
+        if job.key_hi == job.key_lo || rel_key_begin >= rel_key_end {
             job_dst[..stacked_queries * head_dim].fill(0.0);
-            return;
+            return ([f32::NEG_INFINITY; QUERY_BLOCK], [0.0f32; QUERY_BLOCK]);
         }
         let kv_head = job.kv_head;
         let kv_head_offset = kv_head * head_dim;
@@ -1426,27 +1667,28 @@ pub fn varlen_gqa_attention(
                 window,
                 int8_qk: use_int8,
             };
+            let keys_len = job.key_hi - job.key_lo;
             if use_int8 {
                 let seq_panels = key_panels(job.end - job.start);
                 let p_start =
                     seq_base_panels[job.seq_index] + kv_head * seq_panels + job.key_lo / 16;
-                let p_need = key_panels(job.key_hi - job.key_lo);
+                let p_need = key_panels(keys_len);
                 let seq_vb = value_blocks(job.end - job.start);
                 let vb_start =
                     seq_base_v_blocks[job.seq_index] + kv_head * seq_vb + job.key_lo / 32;
-                let vb_need = value_blocks(job.key_hi - job.key_lo);
-                attention_online_packed(
+                let vb_need = value_blocks(keys_len);
+                attention_online_internal(
                     q_slice,
                     q_row_stride,
                     q_offset,
                     &k[k_start..(job.start + job.key_hi) * kv_dim],
                     kv_dim,
                     kv_head_offset,
-                    PrepackedKeys::Int8(Int8PackedKeys {
+                    Some(PrepackedKeys::Int8(Int8PackedKeys {
                         data: &int8_k[p_start * panel_bytes..(p_start + p_need) * panel_bytes],
                         scales: &int8_ks[p_start..p_start + p_need],
                         panels: p_need,
-                    }),
+                    })),
                     Some(Int8PackedValues {
                         data: &int8_v
                             [vb_start * v_block_bytes..(vb_start + vb_need) * v_block_bytes],
@@ -1461,7 +1703,10 @@ pub fn varlen_gqa_attention(
                     kv_head_offset,
                     head_dim,
                     stacked_queries,
-                    job.key_hi - job.key_lo,
+                    keys_len,
+                    rel_key_begin,
+                    rel_key_end,
+                    finalize,
                     scale,
                     mask,
                     job_dst,
@@ -1469,21 +1714,26 @@ pub fn varlen_gqa_attention(
                     0,
                     &mut ws.scratch[..need],
                     &mut ws.int8,
-                );
+                )
             } else {
-                attention_online(
+                attention_online_internal(
                     q_slice,
                     q_row_stride,
                     q_offset,
                     &k[k_start..(job.start + job.key_hi) * kv_dim],
                     kv_dim,
                     kv_head_offset,
+                    None,
+                    None,
                     &v[v_start..(job.start + job.key_hi) * kv_dim],
                     kv_dim,
                     kv_head_offset,
                     head_dim,
                     stacked_queries,
-                    job.key_hi - job.key_lo,
+                    keys_len,
+                    rel_key_begin,
+                    rel_key_end,
+                    finalize,
                     scale,
                     mask,
                     job_dst,
@@ -1491,18 +1741,99 @@ pub fn varlen_gqa_attention(
                     0,
                     &mut ws.scratch[..need],
                     &mut ws.int8,
-                );
+                )
             }
-        });
+        })
     };
 
-    if crate::runtime::threads() > 1 && total >= 16 && scratch.jobs.len() > 1 {
+    let threads = crate::runtime::threads();
+    // Split-KV: when base `(seq, q_block, kv_head)` jobs under-utilize available cores and key ranges
+    // span >= 4 blocks (>= 128 keys), partition keys on 32-key boundaries and reduce deterministically.
+    let want_split_kv = threads > 1
+        && total >= 16
+        && !scratch.jobs.is_empty()
+        && scratch.jobs.len() < threads * 2
+        && scratch
+            .jobs
+            .iter()
+            .any(|j| (j.key_hi - j.key_lo).div_ceil(KEY_BLOCK) >= 4);
+
+    if want_split_kv {
+        let target_splits = (threads * 2).div_ceil(scratch.jobs.len()).max(2);
+        scratch.stripes.clear();
+        scratch.job_stripe_ranges.clear();
+        for (job_idx, job) in scratch.jobs.iter().enumerate() {
+            let keys_len = job.key_hi - job.key_lo;
+            let k_blocks = keys_len.div_ceil(KEY_BLOCK);
+            let splits = if k_blocks >= 4 {
+                target_splits.min(k_blocks / 2).max(1)
+            } else {
+                1
+            };
+            let s0 = scratch.stripes.len();
+            for s in 0..splits {
+                let b0 = s * k_blocks / splits;
+                let b1 = (s + 1) * k_blocks / splits;
+                scratch.stripes.push(KvStripeJob {
+                    job_idx,
+                    key_begin: b0 * KEY_BLOCK,
+                    key_end: (b1 * KEY_BLOCK).min(keys_len),
+                });
+            }
+            scratch.job_stripe_ranges.push((s0, scratch.stripes.len()));
+        }
+        let n_stripes = scratch.stripes.len();
+        scratch.stripe_out.resize(n_stripes * block_elems, 0.0);
+        scratch
+            .stripe_max
+            .resize(n_stripes, [f32::NEG_INFINITY; QUERY_BLOCK]);
+        scratch.stripe_sum.resize(n_stripes, [0.0f32; QUERY_BLOCK]);
+
+        let jobs_ref = &scratch.jobs;
+        let stripes_ref = &scratch.stripes;
+        let stripe_out_slice = &mut scratch.stripe_out;
+        let stripe_max_slice = &mut scratch.stripe_max;
+        let stripe_sum_slice = &mut scratch.stripe_sum;
         crate::runtime::install(|| {
-            scratch
-                .jobs
+            stripes_ref
                 .par_iter()
-                .zip(scratch.job_out.par_chunks_mut(block_elems))
-                .for_each(|(job, dst)| process_job(job, dst));
+                .zip(stripe_out_slice.par_chunks_mut(block_elems))
+                .zip(stripe_max_slice.par_iter_mut())
+                .zip(stripe_sum_slice.par_iter_mut())
+                .for_each(|(((stripe, dst), smax), ssum)| {
+                    let job = &jobs_ref[stripe.job_idx];
+                    let (m, l) =
+                        process_job_range(job, stripe.key_begin, stripe.key_end, false, dst);
+                    *smax = m;
+                    *ssum = l;
+                });
+        });
+
+        for (job_idx, job) in scratch.jobs.iter().enumerate() {
+            let (s0, s1) = scratch.job_stripe_ranges[job_idx];
+            let stacked_queries = job.qcount * group_size;
+            let dst = &mut scratch.job_out[job_idx * block_elems..(job_idx + 1) * block_elems];
+            reduce_split_kv_stripes(
+                &scratch.stripe_out[s0 * block_elems..s1 * block_elems],
+                block_elems,
+                &scratch.stripe_max[s0..s1],
+                &scratch.stripe_sum[s0..s1],
+                stacked_queries,
+                head_dim,
+                dst,
+                head_dim,
+            );
+        }
+    } else if threads > 1 && total >= 16 && scratch.jobs.len() > 1 {
+        let jobs_ref = &scratch.jobs;
+        let job_out_slice = &mut scratch.job_out;
+        crate::runtime::install(|| {
+            jobs_ref
+                .par_iter()
+                .zip(job_out_slice.par_chunks_mut(block_elems))
+                .for_each(|(job, dst)| {
+                    let _ = process_job_range(job, 0, job.key_hi - job.key_lo, true, dst);
+                });
         });
     } else {
         for (job, dst) in scratch
@@ -1510,7 +1841,7 @@ pub fn varlen_gqa_attention(
             .iter()
             .zip(scratch.job_out.chunks_exact_mut(block_elems))
         {
-            process_job(job, dst);
+            let _ = process_job_range(job, 0, job.key_hi - job.key_lo, true, dst);
         }
     }
 

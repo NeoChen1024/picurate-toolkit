@@ -13,7 +13,7 @@ import numpy as np
 from ..common.images import ImageRecord, Item, Roots, file_digest
 from ..common.pipeline import run_pipeline
 from .db_store import EmbeddingDB, ModelMismatchError
-from .encoder import CLIPImageEncoder, PendingBatch
+from .encoder import ImageEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ def find_candidates(roots: Roots, items: Sequence[Item], index: dict[bytes, floa
 
 
 def encode_images(
-    encoder: CLIPImageEncoder,
+    encoder: ImageEncoder,
     db: EmbeddingDB,
     roots: Roots,
     candidates: Sequence[Item],
@@ -47,7 +47,7 @@ def encode_images(
 ) -> int:
     """Encode ``candidates`` with ``run_pipeline`` and store their embeddings. Returns #stored."""
 
-    def store(records: list[ImageRecord], pending: PendingBatch) -> None:
+    def store(records: list[ImageRecord], pending) -> None:
         db.upsert(zip(records, encoder.collect(pending)))
 
     return run_pipeline(
@@ -93,7 +93,7 @@ def reuse_embeddings(db: EmbeddingDB, roots: Roots, candidates: Sequence[Item], 
 
 
 def update_database(
-    encoder: CLIPImageEncoder,
+    encoder: ImageEncoder,
     roots: Roots,
     items: Sequence[Item],
     db_path: str,

@@ -3,7 +3,10 @@ use crate::embeddinggemma2::EmbeddingGemma2TextModel;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
 use crate::error::{Error, Result};
-use crate::image::GEMMA_SOFT_TOKEN_BUDGETS;
+use crate::image::{
+    GEMMA_PATCH, GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, SIGLIP_PATCH, decode_image,
+    downscale_gemma_image, downscale_siglip_image, peek_image_dimensions,
+};
 use crate::model_dir::ModelDir;
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
 use crate::siglip2::Siglip2TextModel;
@@ -11,18 +14,35 @@ use crate::siglip2_image::Siglip2Model;
 use crate::simd::{IsaChoice, active_isa, init_isa};
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_DECODE_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+pub const DEFAULT_SERVER_MAX_IMAGE_PIXELS: usize = 179_000_000;
+pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 64;
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_SAMPLES_PER_REQUEST: usize = 64;
+pub const DEFAULT_QUEUE_WAIT_MS: u64 = 0;
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 10_000;
+
+/// 4 KiB unit for byte-budget semaphores so `u32` permit counts scale up to 16 TiB without overflow.
+const BYTE_PERMIT_UNIT: usize = 4096;
 
 const GEMMA_DIMENSIONS: [usize; 4] = [128, 256, 512, 768];
 const SIGLIP_DIMENSIONS: [usize; 1] = [1152];
@@ -38,16 +58,29 @@ const TASK_NAMES: [&str; 8] = [
     "sentence similarity",
 ];
 
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub embeddinggemma_dir: PathBuf,
     pub siglip2_dir: PathBuf,
     pub host: String,
     pub port: u16,
+    pub unix_socket: Option<PathBuf>,
     pub siglip_seq_len: usize,
     pub threads: usize,
+    pub worker_groups: usize,
+    pub decode_threads: usize,
     pub isa: IsaChoice,
     pub max_batch_size: usize,
     pub batch_window_ms: u64,
+    pub max_body_bytes: usize,
+    pub max_decode_buffer_bytes: usize,
+    pub max_image_pixels: usize,
+    pub max_queue_depth: usize,
+    pub max_queued_bytes: usize,
+    pub max_samples_per_request: usize,
+    pub queue_wait_ms: u64,
+    pub request_timeout_ms: u64,
+    pub drain_timeout_ms: u64,
 }
 
 struct ModelSet {
@@ -158,8 +191,34 @@ struct ParsedRequest {
     samples: Vec<InputSample>,
     dimensions: usize,
     encoding_format: EncodingFormat,
+    normalize: bool,
     prompt: Option<String>,
     max_soft_tokens: usize,
+}
+
+impl ParsedRequest {
+    fn has_images(&self) -> bool {
+        self.samples.iter().any(InputSample::has_image)
+    }
+
+    fn image_count(&self) -> usize {
+        self.samples
+            .iter()
+            .flat_map(|s| &s.parts)
+            .filter(|p| matches!(p, InputPart::Image(_) | InputPart::DownscaledImage(_)))
+            .count()
+    }
+
+    fn text_bytes(&self) -> usize {
+        self.samples
+            .iter()
+            .flat_map(|s| &s.parts)
+            .map(|p| match p {
+                InputPart::Text(t) => t.len() + 64,
+                _ => 64,
+            })
+            .sum()
+    }
 }
 
 struct ComputedEmbeddings {
@@ -171,19 +230,337 @@ struct ComputedEmbeddings {
     encoding_format: EncodingFormat,
 }
 
+#[derive(Default)]
+struct ServerMetrics {
+    queued_requests: AtomicUsize,
+    queued_bytes: AtomicUsize,
+    decode_bytes: AtomicUsize,
+    in_flight_requests: AtomicUsize,
+    requests_ok: AtomicU64,
+    requests_bad_request: AtomicU64,
+    requests_overloaded: AtomicU64,
+    requests_draining: AtomicU64,
+    requests_timed_out: AtomicU64,
+    requests_cancelled: AtomicU64,
+    requests_internal_error: AtomicU64,
+    images_downscaled: AtomicU64,
+    latency_micros_sum: AtomicU64,
+    latency_count: AtomicU64,
+}
+
+struct InFlightGuard {
+    state: Arc<AppState>,
+}
+
+impl InFlightGuard {
+    fn enter(state: Arc<AppState>) -> Self {
+        state
+            .metrics
+            .in_flight_requests
+            .fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .state
+            .metrics
+            .in_flight_requests
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.state.drain_notify.notify_waiters();
+        }
+    }
+}
+
+struct QueueTicket {
+    _depth_permit: OwnedSemaphorePermit,
+    _byte_permit: OwnedSemaphorePermit,
+    metrics: Arc<ServerMetrics>,
+    tracked_bytes: usize,
+}
+
+impl QueueTicket {
+    fn new(
+        depth_permit: OwnedSemaphorePermit,
+        byte_permit: OwnedSemaphorePermit,
+        metrics: Arc<ServerMetrics>,
+        tracked_bytes: usize,
+    ) -> Self {
+        metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .queued_bytes
+            .fetch_add(tracked_bytes, Ordering::Relaxed);
+        Self {
+            _depth_permit: depth_permit,
+            _byte_permit: byte_permit,
+            metrics,
+            tracked_bytes,
+        }
+    }
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        self.metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
+        self.metrics
+            .queued_bytes
+            .fetch_sub(self.tracked_bytes, Ordering::Relaxed);
+    }
+}
+
+struct DecodeBufferGuard {
+    _permit: OwnedSemaphorePermit,
+    metrics: Arc<ServerMetrics>,
+    tracked_bytes: usize,
+}
+
+impl DecodeBufferGuard {
+    fn new(
+        permit: OwnedSemaphorePermit,
+        metrics: Arc<ServerMetrics>,
+        tracked_bytes: usize,
+    ) -> Self {
+        metrics
+            .decode_bytes
+            .fetch_add(tracked_bytes, Ordering::Relaxed);
+        Self {
+            _permit: permit,
+            metrics,
+            tracked_bytes,
+        }
+    }
+}
+
+impl Drop for DecodeBufferGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .decode_bytes
+            .fetch_sub(self.tracked_bytes, Ordering::Relaxed);
+    }
+}
+
 struct PendingRequest {
     request: ParsedRequest,
+    deadline: Option<Instant>,
+    _ticket: QueueTicket,
     response: oneshot::Sender<std::result::Result<ComputedEmbeddings, ApiError>>,
+}
+
+enum WorkItem {
+    Text(ModelKind, PendingRequest),
+    Heavy(PendingRequest),
+}
+
+#[derive(Default)]
+struct QueueInner {
+    gemma_text: VecDeque<PendingRequest>,
+    siglip_text: VecDeque<PendingRequest>,
+    gemma_heavy: VecDeque<PendingRequest>,
+    siglip_heavy: VecDeque<PendingRequest>,
+    consecutive_text_turns: usize,
+    prefer_siglip_text: bool,
+    prefer_siglip_heavy: bool,
+    closed: bool,
+}
+
+impl QueueInner {
+    fn has_any(&self) -> bool {
+        !self.gemma_text.is_empty()
+            || !self.siglip_text.is_empty()
+            || !self.gemma_heavy.is_empty()
+            || !self.siglip_heavy.is_empty()
+    }
+
+    fn pop_live(
+        q: &mut VecDeque<PendingRequest>,
+        metrics: &ServerMetrics,
+    ) -> Option<PendingRequest> {
+        while let Some(req) = q.pop_front() {
+            if let Some(live) = check_live_request(req, metrics) {
+                return Some(live);
+            }
+        }
+        None
+    }
+
+    fn pop_text(&mut self, metrics: &ServerMetrics) -> Option<WorkItem> {
+        let order = if self.prefer_siglip_text {
+            [ModelKind::Siglip2, ModelKind::EmbeddingGemma2]
+        } else {
+            [ModelKind::EmbeddingGemma2, ModelKind::Siglip2]
+        };
+        for kind in order {
+            let q = match kind {
+                ModelKind::EmbeddingGemma2 => &mut self.gemma_text,
+                ModelKind::Siglip2 => &mut self.siglip_text,
+            };
+            if let Some(live) = Self::pop_live(q, metrics) {
+                self.prefer_siglip_text = kind == ModelKind::EmbeddingGemma2;
+                self.consecutive_text_turns += 1;
+                return Some(WorkItem::Text(kind, live));
+            }
+        }
+        None
+    }
+
+    fn pop_heavy(&mut self, metrics: &ServerMetrics) -> Option<WorkItem> {
+        let order = if self.prefer_siglip_heavy {
+            [ModelKind::Siglip2, ModelKind::EmbeddingGemma2]
+        } else {
+            [ModelKind::EmbeddingGemma2, ModelKind::Siglip2]
+        };
+        for kind in order {
+            let q = match kind {
+                ModelKind::EmbeddingGemma2 => &mut self.gemma_heavy,
+                ModelKind::Siglip2 => &mut self.siglip_heavy,
+            };
+            if let Some(live) = Self::pop_live(q, metrics) {
+                self.prefer_siglip_heavy = kind == ModelKind::EmbeddingGemma2;
+                self.consecutive_text_turns = 0;
+                return Some(WorkItem::Heavy(live));
+            }
+        }
+        None
+    }
+}
+
+struct SharedWorkQueue {
+    inner: StdMutex<QueueInner>,
+    work_notify: Notify,
+    text_coal_notify: Notify,
+}
+
+impl SharedWorkQueue {
+    fn new() -> Self {
+        Self {
+            inner: StdMutex::new(QueueInner::default()),
+            work_notify: Notify::new(),
+            text_coal_notify: Notify::new(),
+        }
+    }
+
+    fn enqueue(&self, model: ModelKind, text_only: bool, pending: PendingRequest) -> bool {
+        {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                return false;
+            }
+            match (model, text_only) {
+                (ModelKind::EmbeddingGemma2, true) => inner.gemma_text.push_back(pending),
+                (ModelKind::EmbeddingGemma2, false) => inner.gemma_heavy.push_back(pending),
+                (ModelKind::Siglip2, true) => inner.siglip_text.push_back(pending),
+                (ModelKind::Siglip2, false) => inner.siglip_heavy.push_back(pending),
+            }
+        }
+        if text_only {
+            self.text_coal_notify.notify_waiters();
+        }
+        self.work_notify.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            inner.closed = true;
+        }
+        self.text_coal_notify.notify_waiters();
+        self.work_notify.notify_waiters();
+    }
+
+    /// Pop the next fair work item synchronously (never holds a lock across `.await`).
+    /// Returns `(Some(item), closed)` or `(None, closed)`.
+    fn try_pop(&self, metrics: &ServerMetrics) -> (Option<WorkItem>, bool) {
+        let (picked, has_more, closed) = {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            let item = if inner.consecutive_text_turns >= 2 {
+                inner.pop_heavy(metrics).or_else(|| inner.pop_text(metrics))
+            } else {
+                inner.pop_text(metrics).or_else(|| inner.pop_heavy(metrics))
+            };
+            (item, inner.has_any(), inner.closed)
+        };
+        if picked.is_some() && has_more {
+            self.work_notify.notify_one();
+        }
+        (picked, closed)
+    }
+
+    /// Drain as many matching text requests as fit into `max_batch_size - *samples`.
+    /// Returns `true` when coalescing should stop (batch is full, queue closed, or front item
+    /// is too big to fit and should be handled immediately by another worker).
+    fn drain_coalesce_text(
+        &self,
+        model_kind: ModelKind,
+        max_batch_size: usize,
+        samples: &mut usize,
+        batch: &mut Vec<PendingRequest>,
+        metrics: &ServerMetrics,
+    ) -> bool {
+        let (stop, wake_peer) = {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                return true;
+            }
+            let q = match model_kind {
+                ModelKind::EmbeddingGemma2 => &mut inner.gemma_text,
+                ModelKind::Siglip2 => &mut inner.siglip_text,
+            };
+            let mut oversized_waiting = false;
+            while *samples < max_batch_size {
+                let Some(front) = q.pop_front() else {
+                    break;
+                };
+                let Some(live) = check_live_request(front, metrics) else {
+                    continue;
+                };
+                let count = live.request.samples.len();
+                if count >= max_batch_size || *samples + count > max_batch_size {
+                    q.push_front(live);
+                    oversized_waiting = true;
+                    break;
+                }
+                *samples += count;
+                batch.push(live);
+            }
+            let stop_now = *samples >= max_batch_size || oversized_waiting;
+            (stop_now, oversized_waiting || inner.has_any())
+        };
+        if wake_peer {
+            self.work_notify.notify_one();
+        }
+        stop
+    }
 }
 
 struct AppState {
     models: Arc<ModelSet>,
-    embeddinggemma_text: mpsc::Sender<PendingRequest>,
-    siglip2_text: mpsc::Sender<PendingRequest>,
-    embeddinggemma_heavy: mpsc::Sender<PendingRequest>,
-    siglip2_heavy: mpsc::Sender<PendingRequest>,
+    decode_pool: Arc<rayon::ThreadPool>,
+    work_queue: Arc<SharedWorkQueue>,
+    queue_depth_sem: Arc<Semaphore>,
+    queue_bytes_sem: Arc<Semaphore>,
+    decode_buffer_sem: Arc<Semaphore>,
+    metrics: Arc<ServerMetrics>,
+    draining: AtomicBool,
+    drain_notify: Notify,
+    total_threads: usize,
+    worker_group_count: usize,
+    decode_threads: usize,
+    numa_replicas: usize,
+    siglip_seq_len: usize,
     max_batch_size: usize,
     batch_window_ms: u64,
+    max_body_bytes: usize,
+    max_decode_buffer_bytes: usize,
+    max_image_pixels: usize,
+    max_queue_depth: usize,
+    max_queued_bytes: usize,
+    max_samples_per_request: usize,
+    queue_wait_ms: u64,
+    request_timeout_ms: u64,
 }
 
 struct ApiError {
@@ -192,6 +569,7 @@ struct ApiError {
     param: Option<String>,
     code: Option<String>,
     error_type: &'static str,
+    retry_after_secs: Option<u32>,
 }
 
 impl ApiError {
@@ -202,6 +580,51 @@ impl ApiError {
             param: param.map(str::to_owned),
             code: None,
             error_type: "invalid_request_error",
+            retry_after_secs: None,
+        }
+    }
+
+    fn payload_too_large(message: impl Into<String>, param: Option<&str>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: message.into(),
+            param: param.map(str::to_owned),
+            code: Some("payload_too_large".to_owned()),
+            error_type: "invalid_request_error",
+            retry_after_secs: None,
+        }
+    }
+
+    fn overloaded(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: message.into(),
+            param: None,
+            code: Some("queue_full".to_owned()),
+            error_type: "rate_limit_error",
+            retry_after_secs: Some(1),
+        }
+    }
+
+    fn draining() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "server is draining for shutdown".to_owned(),
+            param: None,
+            code: Some("server_draining".to_owned()),
+            error_type: "server_error",
+            retry_after_secs: Some(5),
+        }
+    }
+
+    fn gateway_timeout(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: message.into(),
+            param: None,
+            code: Some("request_timeout".to_owned()),
+            error_type: "server_error",
+            retry_after_secs: None,
         }
     }
 
@@ -212,6 +635,7 @@ impl ApiError {
             param: Some("model".to_owned()),
             code: Some("model_not_found".to_owned()),
             error_type: "invalid_request_error",
+            retry_after_secs: None,
         }
     }
 
@@ -222,6 +646,7 @@ impl ApiError {
             param: None,
             code: Some("not_found".to_owned()),
             error_type: "invalid_request_error",
+            retry_after_secs: None,
         }
     }
 
@@ -232,12 +657,14 @@ impl ApiError {
             param: None,
             code: Some("internal_error".to_owned()),
             error_type: "server_error",
+            retry_after_secs: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let retry_after = self.retry_after_secs;
         let body = json!({
             "error": {
                 "message": self.message,
@@ -246,14 +673,26 @@ impl IntoResponse for ApiError {
                 "code": self.code,
             }
         });
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 
-fn parse_data_url(url: &str) -> std::result::Result<Vec<u8>, ApiError> {
-    if url.len() > 96 * 1024 * 1024 {
-        return Err(ApiError::bad_request(
-            "image data URL is too large",
+#[inline]
+fn bytes_to_permits(bytes: usize) -> u32 {
+    let units = bytes.div_ceil(BYTE_PERMIT_UNIT).max(1);
+    u32::try_from(units).unwrap_or(u32::MAX)
+}
+
+fn parse_data_url(url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, ApiError> {
+    if url.len() > max_bytes {
+        return Err(ApiError::payload_too_large(
+            "image data URL exceeds server body limit",
             Some("input"),
         ));
     }
@@ -282,7 +721,7 @@ fn parse_data_url(url: &str) -> std::result::Result<Vec<u8>, ApiError> {
     Ok(bytes)
 }
 
-fn parse_content_part(value: &Value) -> std::result::Result<InputPart, ApiError> {
+fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<InputPart, ApiError> {
     let object = value.as_object().ok_or_else(|| {
         ApiError::bad_request("content parts must be JSON objects", Some("input"))
     })?;
@@ -315,7 +754,7 @@ fn parse_content_part(value: &Value) -> std::result::Result<InputPart, ApiError>
                     ));
                 }
             };
-            Ok(InputPart::Image(parse_data_url(url)?))
+            Ok(InputPart::Image(parse_data_url(url, max_bytes)?))
         }
         other => Err(ApiError::bad_request(
             format!("unsupported content part type {other:?}; use \"text\" or \"image_url\""),
@@ -324,7 +763,10 @@ fn parse_content_part(value: &Value) -> std::result::Result<InputPart, ApiError>
     }
 }
 
-fn parse_parts_sample(items: &[Value]) -> std::result::Result<InputSample, ApiError> {
+fn parse_parts_sample(
+    items: &[Value],
+    max_bytes: usize,
+) -> std::result::Result<InputSample, ApiError> {
     if items.is_empty() {
         return Err(ApiError::bad_request(
             "content-part array must not be empty",
@@ -333,7 +775,7 @@ fn parse_parts_sample(items: &[Value]) -> std::result::Result<InputSample, ApiEr
     }
     let mut parts = Vec::with_capacity(items.len());
     for item in items {
-        parts.push(parse_content_part(item)?);
+        parts.push(parse_content_part(item, max_bytes)?);
     }
     Ok(InputSample { parts })
 }
@@ -341,13 +783,15 @@ fn parse_parts_sample(items: &[Value]) -> std::result::Result<InputSample, ApiEr
 fn parse_input(
     value: Option<&Value>,
     model: ModelKind,
+    max_samples: usize,
+    max_bytes: usize,
 ) -> std::result::Result<Vec<InputSample>, ApiError> {
     let Some(value) = value else {
         return Err(ApiError::bad_request("`input` is required", Some("input")));
     };
-    match value {
-        Value::String(text) => Ok(vec![InputSample::text(text.clone())]),
-        Value::Object(_) => Ok(vec![parse_parts_sample(std::slice::from_ref(value))?]),
+    let samples = match value {
+        Value::String(text) => vec![InputSample::text(text.clone())],
+        Value::Object(_) => vec![parse_parts_sample(std::slice::from_ref(value), max_bytes)?],
         Value::Array(items) => {
             if items.is_empty() {
                 return Err(ApiError::bad_request(
@@ -356,42 +800,55 @@ fn parse_input(
                 ));
             }
             if items.iter().all(Value::is_string) {
-                return Ok(items
+                items
                     .iter()
                     .map(|item| InputSample::text(item.as_str().unwrap_or_default()))
-                    .collect());
-            }
-            if items.iter().all(Value::is_object) {
-                return Ok(vec![parse_parts_sample(items)?]);
-            }
-            if items.iter().all(|item| item.is_string() || item.is_array()) {
+                    .collect()
+            } else if items.iter().all(Value::is_object) {
+                vec![parse_parts_sample(items, max_bytes)?]
+            } else if items.iter().all(|item| item.is_string() || item.is_array()) {
                 let mut samples = Vec::with_capacity(items.len());
                 for item in items {
                     match item {
                         Value::String(text) => samples.push(InputSample::text(text.clone())),
-                        Value::Array(parts) => samples.push(parse_parts_sample(parts)?),
+                        Value::Array(parts) => {
+                            samples.push(parse_parts_sample(parts, max_bytes)?);
+                        }
                         _ => unreachable!(),
                     }
                 }
-                return Ok(samples);
+                samples
+            } else {
+                return Err(ApiError::bad_request(
+                    match model {
+                        ModelKind::EmbeddingGemma2 => {
+                            "`input` must be a string, a content-part object/array, or an array of strings/content-part arrays"
+                        }
+                        ModelKind::Siglip2 => {
+                            "`input` must be a string, an image content-part object/array, or an array of strings/content-part arrays"
+                        }
+                    },
+                    Some("input"),
+                ));
             }
-            Err(ApiError::bad_request(
-                match model {
-                    ModelKind::EmbeddingGemma2 => {
-                        "`input` must be a string, a content-part object/array, or an array of strings/content-part arrays"
-                    }
-                    ModelKind::Siglip2 => {
-                        "`input` must be a string, an image content-part object/array, or an array of strings/content-part arrays"
-                    }
-                },
-                Some("input"),
-            ))
         }
-        _ => Err(ApiError::bad_request(
-            "`input` must be a string or an array of inputs",
+        _ => {
+            return Err(ApiError::bad_request(
+                "`input` must be a string or an array of inputs",
+                Some("input"),
+            ));
+        }
+    };
+    if samples.len() > max_samples {
+        return Err(ApiError::bad_request(
+            format!(
+                "`input` contains {} samples, exceeding server limit {max_samples}",
+                samples.len()
+            ),
             Some("input"),
-        )),
+        ));
     }
+    Ok(samples)
 }
 
 fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), ApiError> {
@@ -407,7 +864,7 @@ fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), A
         for part in &sample.parts {
             match part {
                 InputPart::Text(_) => text_count += 1,
-                InputPart::Image(_) => image_count += 1,
+                InputPart::Image(_) | InputPart::DownscaledImage(_) => image_count += 1,
             }
         }
         if text_count > 0 && image_count > 0 {
@@ -430,7 +887,11 @@ fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), A
     Ok(())
 }
 
-fn parse_embeddings_request(value: Value) -> std::result::Result<ParsedRequest, ApiError> {
+fn parse_embeddings_request(
+    value: Value,
+    max_samples: usize,
+    max_bytes: usize,
+) -> std::result::Result<ParsedRequest, ApiError> {
     let object = value
         .as_object()
         .ok_or_else(|| ApiError::bad_request("request body must be a JSON object", None))?;
@@ -448,7 +909,7 @@ fn parse_embeddings_request(value: Value) -> std::result::Result<ParsedRequest, 
     };
     let model =
         ModelKind::from_id(model_name).ok_or_else(|| ApiError::model_not_found(model_name))?;
-    let samples = parse_input(object.get("input"), model)?;
+    let samples = parse_input(object.get("input"), model, max_samples, max_bytes)?;
     if model == ModelKind::Siglip2 {
         validate_siglip_samples(&samples)?;
     }
@@ -527,6 +988,17 @@ fn parse_embeddings_request(value: Value) -> std::result::Result<ParsedRequest, 
         }
     };
 
+    let normalize = match object.get("normalize") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`normalize` must be a boolean",
+                Some("normalize"),
+            ));
+        }
+    };
+
     let task = match object.get("task") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => Some(Task::parse(raw).ok_or_else(|| {
@@ -576,6 +1048,7 @@ fn parse_embeddings_request(value: Value) -> std::result::Result<ParsedRequest, 
         samples,
         dimensions,
         encoding_format,
+        normalize,
         prompt,
         max_soft_tokens,
     })
@@ -589,7 +1062,7 @@ fn text_only_strings(samples: &[InputSample]) -> Option<Vec<String>> {
         }
         match &sample.parts[0] {
             InputPart::Text(text) => texts.push(text.clone()),
-            InputPart::Image(_) => return None,
+            InputPart::Image(_) | InputPart::DownscaledImage(_) => return None,
         }
     }
     Some(texts)
@@ -610,6 +1083,7 @@ fn map_engine_error(error: Error) -> ApiError {
         "exactly",
         "mixes",
         "batch",
+        "dimension",
     ]
     .iter()
     .any(|needle| message.contains(needle));
@@ -620,16 +1094,35 @@ fn map_engine_error(error: Error) -> ApiError {
     }
 }
 
-fn compute_heavy_request(
-    models: &ModelSet,
-    request: ParsedRequest,
-) -> std::result::Result<ComputedEmbeddings, ApiError> {
-    if text_only_strings(&request.samples).is_some() {
-        let model_kind = request.model;
-        return compute_text_batch(models, model_kind, std::slice::from_ref(&request))
-            .map(|mut batch| batch.pop().expect("single request"));
+fn slice_or_normalize_gemma_rows(
+    rows: &[f32],
+    full_dim: usize,
+    out_dim: usize,
+    normalize: bool,
+) -> Vec<f32> {
+    if normalize {
+        return l2_normalize_prefix_rows(rows, full_dim, out_dim);
     }
-    match request.model {
+    if out_dim == full_dim {
+        return rows.to_vec();
+    }
+    let mut out = Vec::with_capacity((rows.len() / full_dim) * out_dim);
+    for row in rows.chunks_exact(full_dim) {
+        out.extend_from_slice(&row[..out_dim]);
+    }
+    out
+}
+
+fn compute_heavy_subbatch(
+    models: &ModelSet,
+    model: ModelKind,
+    samples: &[InputSample],
+    prompt: Option<&str>,
+    max_soft_tokens: usize,
+    dimensions: usize,
+    normalize: bool,
+) -> std::result::Result<(Vec<f32>, usize), ApiError> {
+    match model {
         ModelKind::EmbeddingGemma2 => {
             let Some(full) = &models.gemma_full else {
                 return Err(ApiError::bad_request(
@@ -640,25 +1133,19 @@ fn compute_heavy_request(
             let encoded = encode_gemma_samples(
                 full,
                 &models.gemma_tokenizer,
-                &request.samples,
-                request.prompt.as_deref(),
-                request.max_soft_tokens,
+                samples,
+                prompt,
+                max_soft_tokens,
                 None,
             )
             .map_err(map_engine_error)?;
-            let vectors = l2_normalize_prefix_rows(
+            let vectors = slice_or_normalize_gemma_rows(
                 &encoded.vectors,
                 full.text.config().embedding_dim,
-                request.dimensions,
+                dimensions,
+                normalize,
             );
-            Ok(ComputedEmbeddings {
-                model_id: request.model.id(),
-                vectors,
-                count: encoded.count,
-                dimensions: request.dimensions,
-                prompt_tokens: encoded.token_count,
-                encoding_format: request.encoding_format,
-            })
+            Ok((vectors, encoded.token_count))
         }
         ModelKind::Siglip2 => {
             let Some(full) = &models.siglip_full else {
@@ -670,20 +1157,15 @@ fn compute_heavy_request(
             let mut encoded = encode_siglip_samples(
                 full,
                 &models.siglip_tokenizer,
-                &request.samples,
+                samples,
                 models.siglip_seq_len,
                 None,
             )
             .map_err(map_engine_error)?;
-            l2_normalize_rows(&mut encoded.vectors, request.dimensions);
-            Ok(ComputedEmbeddings {
-                model_id: request.model.id(),
-                vectors: encoded.vectors,
-                count: encoded.count,
-                dimensions: request.dimensions,
-                prompt_tokens: encoded.token_count,
-                encoding_format: request.encoding_format,
-            })
+            if normalize {
+                l2_normalize_rows(&mut encoded.vectors, dimensions);
+            }
+            Ok((encoded.vectors, encoded.token_count))
         }
     }
 }
@@ -736,7 +1218,12 @@ fn compute_text_batch(
             let mut results = Vec::with_capacity(requests.len());
             for (request, &(start, count)) in requests.iter().zip(&spans) {
                 let rows = &raw[start * full_dim..(start + count) * full_dim];
-                let vectors = l2_normalize_prefix_rows(rows, full_dim, request.dimensions);
+                let vectors = slice_or_normalize_gemma_rows(
+                    rows,
+                    full_dim,
+                    request.dimensions,
+                    request.normalize,
+                );
                 let prompt_tokens = (start..start + count)
                     .map(|idx| batch.cu_seqlens[idx + 1] - batch.cu_seqlens[idx])
                     .sum();
@@ -766,15 +1253,17 @@ fn compute_text_batch(
                 .encode_batch(&texts)
                 .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
             let dimensions = models.siglip_text.config().projection_size;
-            let mut raw = models
+            let raw = models
                 .siglip_text
                 .encode_ids(&token_ids, texts.len())
                 .map_err(|error| ApiError::internal(format!("SigLIP2 inference: {error}")))?;
-            l2_normalize_rows(&mut raw, dimensions);
             let context = models.siglip_tokenizer.context();
             let mut results = Vec::with_capacity(requests.len());
             for (request, &(start, count)) in requests.iter().zip(&spans) {
-                let vectors = raw[start * dimensions..(start + count) * dimensions].to_vec();
+                let mut vectors = raw[start * dimensions..(start + count) * dimensions].to_vec();
+                if request.normalize {
+                    l2_normalize_rows(&mut vectors, dimensions);
+                }
                 let prompt_tokens = token_ids[start * context..(start + count) * context]
                     .iter()
                     .filter(|&&id| id != 0)
@@ -850,58 +1339,527 @@ fn embeddings_response(computed: ComputedEmbeddings) -> Response {
     .into_response()
 }
 
+fn estimate_post_downscale_bytes(req: &ParsedRequest, siglip_seq_len: usize) -> usize {
+    let per_image_max = match req.model {
+        ModelKind::Siglip2 => siglip_seq_len * SIGLIP_PATCH * SIGLIP_PATCH * 3,
+        ModelKind::EmbeddingGemma2 => {
+            req.max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING * GEMMA_PATCH * GEMMA_PATCH * 3
+        }
+    };
+    (req.text_bytes() + req.image_count().saturating_mul(per_image_max)).max(BYTE_PERMIT_UNIT)
+}
+
+async fn acquire_queue_ticket(
+    state: &AppState,
+    est_bytes: usize,
+    deadline: Option<Instant>,
+) -> std::result::Result<QueueTicket, ApiError> {
+    if est_bytes > state.max_queued_bytes {
+        return Err(ApiError::payload_too_large(
+            format!(
+                "post-downscale request footprint ({est_bytes} bytes) exceeds queue byte budget ({})",
+                state.max_queued_bytes
+            ),
+            Some("input"),
+        ));
+    }
+    let byte_units = bytes_to_permits(est_bytes);
+    if state.queue_wait_ms == 0 {
+        let depth_permit = state
+            .queue_depth_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::overloaded("inference queue depth limit reached; retry shortly")
+            })?;
+        let byte_permit = state
+            .queue_bytes_sem
+            .clone()
+            .try_acquire_many_owned(byte_units)
+            .map_err(|_| {
+                ApiError::overloaded("inference queue memory budget reached; retry shortly")
+            })?;
+        return Ok(QueueTicket::new(
+            depth_permit,
+            byte_permit,
+            state.metrics.clone(),
+            est_bytes,
+        ));
+    }
+
+    let mut wait_dur = Duration::from_millis(state.queue_wait_ms);
+    if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ApiError::gateway_timeout(
+                "request timed out waiting for queue slot",
+            ));
+        }
+        wait_dur = wait_dur.min(rem);
+    }
+    let start = Instant::now();
+    let depth_permit =
+        tokio::time::timeout(wait_dur, state.queue_depth_sem.clone().acquire_owned())
+            .await
+            .map_err(|_| {
+                ApiError::overloaded("inference queue depth limit reached; retry shortly")
+            })?
+            .map_err(|_| ApiError::draining())?;
+    let rem_wait = wait_dur.saturating_sub(start.elapsed());
+    let byte_permit = tokio::time::timeout(
+        rem_wait,
+        state.queue_bytes_sem.clone().acquire_many_owned(byte_units),
+    )
+    .await
+    .map_err(|_| ApiError::overloaded("inference queue memory budget reached; retry shortly"))?
+    .map_err(|_| ApiError::draining())?;
+
+    Ok(QueueTicket::new(
+        depth_permit,
+        byte_permit,
+        state.metrics.clone(),
+        est_bytes,
+    ))
+}
+
+/// Stage 1: Decode each image under `decode_buffer_sem` on the isolated `decode_pool`, downscale
+/// immediately to exact model target `u8` resolution, and drop both compressed and full-res buffers.
+async fn decode_and_downscale_request_images(
+    state: &AppState,
+    request: &mut ParsedRequest,
+    deadline: Option<Instant>,
+) -> std::result::Result<(), ApiError> {
+    if !request.has_images() {
+        return Ok(());
+    }
+    match request.model {
+        ModelKind::EmbeddingGemma2 if state.models.gemma_full.is_none() => {
+            return Err(ApiError::bad_request(
+                "image inputs require a server loaded with a full embeddinggemma2 model",
+                Some("input"),
+            ));
+        }
+        ModelKind::Siglip2 if state.models.siglip_full.is_none() => {
+            return Err(ApiError::bad_request(
+                "image inputs require a server loaded with a full siglip2 model",
+                Some("input"),
+            ));
+        }
+        _ => {}
+    }
+
+    let model_kind = request.model;
+    let max_soft_tokens = request.max_soft_tokens;
+    let siglip_seq_len = state.siglip_seq_len;
+    let max_pixels = state.max_image_pixels;
+
+    for (sample_idx, sample) in request.samples.iter_mut().enumerate() {
+        for part in &mut sample.parts {
+            let InputPart::Image(encoded_ref) = part else {
+                continue;
+            };
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(ApiError::gateway_timeout(
+                    "request timed out during image decoding",
+                ));
+            }
+            let (width, height) = peek_image_dimensions(encoded_ref).map_err(|err| {
+                ApiError::bad_request(
+                    format!("sample {sample_idx} image header failed: {err}"),
+                    Some("input"),
+                )
+            })?;
+            let pixels = width.checked_mul(height).ok_or_else(|| {
+                ApiError::payload_too_large("image dimensions overflow", Some("input"))
+            })?;
+            if pixels > max_pixels {
+                return Err(ApiError::payload_too_large(
+                    format!(
+                        "sample {sample_idx} image has {pixels} pixels, exceeding server limit {max_pixels}"
+                    ),
+                    Some("input"),
+                ));
+            }
+            let est_decode_bytes = pixels
+                .saturating_mul(6)
+                .max(encoded_ref.len().saturating_mul(2))
+                .max(BYTE_PERMIT_UNIT);
+            if est_decode_bytes > state.max_decode_buffer_bytes {
+                return Err(ApiError::payload_too_large(
+                    format!(
+                        "sample {sample_idx} transient decode footprint ({est_decode_bytes} bytes) exceeds decode buffer limit ({})",
+                        state.max_decode_buffer_bytes
+                    ),
+                    Some("input"),
+                ));
+            }
+
+            let permit_units = bytes_to_permits(est_decode_bytes);
+            let permit_fut = state
+                .decode_buffer_sem
+                .clone()
+                .acquire_many_owned(permit_units);
+            let decode_permit = if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(ApiError::gateway_timeout(
+                        "request timed out waiting for decode buffer",
+                    ));
+                }
+                tokio::time::timeout(rem, permit_fut)
+                    .await
+                    .map_err(|_| {
+                        ApiError::gateway_timeout("request timed out waiting for decode buffer")
+                    })?
+                    .map_err(|_| ApiError::draining())?
+            } else {
+                permit_fut.await.map_err(|_| ApiError::draining())?
+            };
+
+            let guard =
+                DecodeBufferGuard::new(decode_permit, state.metrics.clone(), est_decode_bytes);
+            let raw_bytes = std::mem::take(encoded_ref);
+            let (tx, rx) = oneshot::channel();
+            state.decode_pool.spawn(move || {
+                // Keep `guard` inside the decode thread closure so physical decode RAM stays
+                // accounted for even if the HTTP client disconnects mid-decode!
+                let _guard = guard;
+                let res = decode_image(&raw_bytes, max_pixels).and_then(|full_rgb| {
+                    drop(raw_bytes);
+                    match model_kind {
+                        ModelKind::EmbeddingGemma2 => {
+                            downscale_gemma_image(&full_rgb, max_soft_tokens)
+                        }
+                        ModelKind::Siglip2 => downscale_siglip_image(&full_rgb, siglip_seq_len),
+                    }
+                });
+                let _ = tx.send(res);
+            });
+
+            let downscaled = rx
+                .await
+                .map_err(|_| ApiError::internal("image decode worker dropped result"))?
+                .map_err(|err| {
+                    ApiError::bad_request(
+                        format!("sample {sample_idx} image decode/downscale failed: {err}"),
+                        Some("input"),
+                    )
+                })?;
+            state
+                .metrics
+                .images_downscaled
+                .fetch_add(1, Ordering::Relaxed);
+            *part = InputPart::DownscaledImage(downscaled);
+        }
+    }
+    Ok(())
+}
+
 async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let started_at = Instant::now();
+    if state.draining.load(Ordering::Acquire) {
+        state
+            .metrics
+            .requests_draining
+            .fetch_add(1, Ordering::Relaxed);
+        return ApiError::draining().into_response();
+    }
+    let _in_flight = InFlightGuard::enter(state.clone());
+    let deadline = (state.request_timeout_ms > 0)
+        .then(|| started_at + Duration::from_millis(state.request_timeout_ms));
+
     let value: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(error) => {
+            state
+                .metrics
+                .requests_bad_request
+                .fetch_add(1, Ordering::Relaxed);
             return ApiError::bad_request(format!("invalid JSON body: {error}"), None)
                 .into_response();
         }
     };
-    let request = match parse_embeddings_request(value) {
+    drop(body);
+
+    let mut request = match parse_embeddings_request(
+        value,
+        state.max_samples_per_request,
+        state.max_body_bytes,
+    ) {
         Ok(r) => r,
-        Err(error) => return error.into_response(),
+        Err(error) => {
+            state
+                .metrics
+                .requests_bad_request
+                .fetch_add(1, Ordering::Relaxed);
+            return error.into_response();
+        }
     };
-    let text_only = text_only_strings(&request.samples).is_some();
-    let sender = match (request.model, text_only) {
-        (ModelKind::EmbeddingGemma2, true) => state.embeddinggemma_text.clone(),
-        (ModelKind::EmbeddingGemma2, false) => state.embeddinggemma_heavy.clone(),
-        (ModelKind::Siglip2, true) => state.siglip2_text.clone(),
-        (ModelKind::Siglip2, false) => state.siglip2_heavy.clone(),
+
+    // Stage 0: Reserve queue depth + post-downscale byte permits before spending decode CPU.
+    let est_queued_bytes = estimate_post_downscale_bytes(&request, state.siglip_seq_len);
+    let ticket = match acquire_queue_ticket(&state, est_queued_bytes, deadline).await {
+        Ok(t) => t,
+        Err(error) => {
+            match error.status {
+                StatusCode::TOO_MANY_REQUESTS => {
+                    state
+                        .metrics
+                        .requests_overloaded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                StatusCode::GATEWAY_TIMEOUT => {
+                    state
+                        .metrics
+                        .requests_timed_out
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    state
+                        .metrics
+                        .requests_draining
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    state
+                        .metrics
+                        .requests_bad_request
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return error.into_response();
+        }
     };
-    let (response_tx, response_rx) = oneshot::channel();
-    if sender
-        .send(PendingRequest {
-            request,
-            response: response_tx,
-        })
-        .await
-        .is_err()
-    {
-        return ApiError::internal("inference queue is closed").into_response();
+
+    // Stage 1: Bounded decode + immediate downscale to target `u8` resolution.
+    if let Err(error) = decode_and_downscale_request_images(&state, &mut request, deadline).await {
+        match error.status {
+            StatusCode::GATEWAY_TIMEOUT => {
+                state
+                    .metrics
+                    .requests_timed_out
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                state
+                    .metrics
+                    .requests_draining
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                state
+                    .metrics
+                    .requests_bad_request
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        return error.into_response();
     }
-    match response_rx.await {
-        Ok(Ok(computed)) => embeddings_response(computed),
-        Ok(Err(error)) => error.into_response(),
-        Err(_) => ApiError::internal("inference worker dropped the response").into_response(),
+
+    // Stage 2: Enqueue compact request into fair lock-free-across-await WorkerGroup scheduler.
+    let text_only = text_only_strings(&request.samples).is_some();
+    let (response_tx, response_rx) = oneshot::channel();
+    if !state.work_queue.enqueue(
+        request.model,
+        text_only,
+        PendingRequest {
+            request,
+            deadline,
+            _ticket: ticket,
+            response: response_tx,
+        },
+    ) {
+        state
+            .metrics
+            .requests_draining
+            .fetch_add(1, Ordering::Relaxed);
+        return ApiError::draining().into_response();
+    }
+
+    let wait_res = if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, response_rx).await {
+            Ok(inner) => inner,
+            Err(_) => {
+                state
+                    .metrics
+                    .requests_timed_out
+                    .fetch_add(1, Ordering::Relaxed);
+                return ApiError::gateway_timeout("request timed out").into_response();
+            }
+        }
+    } else {
+        response_rx.await
+    };
+
+    match wait_res {
+        Ok(Ok(computed)) => {
+            state.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+            let micros = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+            state
+                .metrics
+                .latency_micros_sum
+                .fetch_add(micros, Ordering::Relaxed);
+            state.metrics.latency_count.fetch_add(1, Ordering::Relaxed);
+            embeddings_response(computed)
+        }
+        Ok(Err(error)) => {
+            match error.status {
+                StatusCode::GATEWAY_TIMEOUT => {
+                    state
+                        .metrics
+                        .requests_timed_out
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
+                    state
+                        .metrics
+                        .requests_bad_request
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    state
+                        .metrics
+                        .requests_internal_error
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            error.into_response()
+        }
+        Err(_) => {
+            state
+                .metrics
+                .requests_internal_error
+                .fetch_add(1, Ordering::Relaxed);
+            ApiError::internal("inference worker dropped the response").into_response()
+        }
     }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let draining = state.draining.load(Ordering::Acquire);
     Json(json!({
-        "status": "ok",
+        "status": if draining { "draining" } else { "ok" },
         "models": ["embeddinggemma-2", "siglip2-so400m-patch16-naflex"],
-        "threads": crate::runtime::threads(),
+        "threads": state.total_threads,
+        "worker_groups": state.worker_group_count,
+        "decode_threads": state.decode_threads,
+        "numa_replicas": state.numa_replicas,
         "isa": active_isa().as_str(),
         "max_batch_size": state.max_batch_size,
         "batch_window_ms": state.batch_window_ms,
+        "queue_depth": state.metrics.queued_requests.load(Ordering::Relaxed),
+        "max_queue_depth": state.max_queue_depth,
+        "queued_bytes": state.metrics.queued_bytes.load(Ordering::Relaxed),
+        "max_queued_bytes": state.max_queued_bytes,
+        "decode_bytes": state.metrics.decode_bytes.load(Ordering::Relaxed),
+        "max_decode_buffer_bytes": state.max_decode_buffer_bytes,
+        "in_flight_requests": state.metrics.in_flight_requests.load(Ordering::Relaxed),
     }))
+}
+
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    if state.draining.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "draining" })),
+        )
+            .into_response();
+    }
+    if state.queue_depth_sem.available_permits() == 0 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "overloaded" })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(json!({ "status": "ready" }))).into_response()
+}
+
+async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
+    let m = &state.metrics;
+    let draining = state.draining.load(Ordering::Acquire);
+    let ready = !draining && state.queue_depth_sem.available_permits() > 0;
+    let body = format!(
+        "# TYPE picurate_cpu_up gauge\n\
+         picurate_cpu_up 1\n\
+         # TYPE picurate_cpu_ready gauge\n\
+         picurate_cpu_ready {}\n\
+         # TYPE picurate_cpu_worker_groups gauge\n\
+         picurate_cpu_worker_groups {}\n\
+         # TYPE picurate_cpu_worker_threads gauge\n\
+         picurate_cpu_worker_threads {}\n\
+         # TYPE picurate_cpu_decode_threads gauge\n\
+         picurate_cpu_decode_threads {}\n\
+         # TYPE picurate_cpu_numa_replicas gauge\n\
+         picurate_cpu_numa_replicas {}\n\
+         # TYPE picurate_cpu_queue_depth gauge\n\
+         picurate_cpu_queue_depth {}\n\
+         # TYPE picurate_cpu_queue_capacity gauge\n\
+         picurate_cpu_queue_capacity {}\n\
+         # TYPE picurate_cpu_queued_bytes gauge\n\
+         picurate_cpu_queued_bytes {}\n\
+         # TYPE picurate_cpu_decode_buffer_bytes gauge\n\
+         picurate_cpu_decode_buffer_bytes {}\n\
+         # TYPE picurate_cpu_in_flight_requests gauge\n\
+         picurate_cpu_in_flight_requests {}\n\
+         # TYPE picurate_cpu_images_downscaled_total counter\n\
+         picurate_cpu_images_downscaled_total {}\n\
+         # TYPE picurate_cpu_requests_total counter\n\
+         picurate_cpu_requests_total{{status=\"ok\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"bad_request\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"overloaded\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"draining\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"timeout\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"cancelled\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"error\"}} {}\n\
+         # TYPE picurate_cpu_request_duration_seconds_sum counter\n\
+         picurate_cpu_request_duration_seconds_sum {:.6}\n\
+         # TYPE picurate_cpu_request_duration_seconds_count counter\n\
+         picurate_cpu_request_duration_seconds_count {}\n",
+        usize::from(ready),
+        state.worker_group_count,
+        state.total_threads,
+        state.decode_threads,
+        state.numa_replicas,
+        m.queued_requests.load(Ordering::Relaxed),
+        state.max_queue_depth,
+        m.queued_bytes.load(Ordering::Relaxed),
+        m.decode_bytes.load(Ordering::Relaxed),
+        m.in_flight_requests.load(Ordering::Relaxed),
+        m.images_downscaled.load(Ordering::Relaxed),
+        m.requests_ok.load(Ordering::Relaxed),
+        m.requests_bad_request.load(Ordering::Relaxed),
+        m.requests_overloaded.load(Ordering::Relaxed),
+        m.requests_draining.load(Ordering::Relaxed),
+        m.requests_timed_out.load(Ordering::Relaxed),
+        m.requests_cancelled.load(Ordering::Relaxed),
+        m.requests_internal_error.load(Ordering::Relaxed),
+        m.latency_micros_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+        m.latency_count.load(Ordering::Relaxed),
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     let models = &state.models;
     let gemma_meta = models.gemma_dir.metadata();
     let siglip_meta = models.siglip_dir.metadata();
+    let gemma_bound_id = format!("embeddinggemma-2:native-{}", gemma_meta.precision);
+    let siglip_bound_id = format!(
+        "{SIGLIP_DATABASE_MODEL_ID}:native-{}@{}",
+        siglip_meta.precision, models.siglip_seq_len
+    );
     let data = vec![
         json!({
             "id": "embeddinggemma-2",
@@ -912,6 +1870,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "revision": gemma_meta.revision.as_deref(),
             "precision": gemma_meta.precision,
             "database_model_id": Value::Null,
+            "bound_database_model_id": gemma_bound_id,
             "dimensions": GEMMA_DIMENSIONS,
             "default_dimensions": 768,
             "context_length": models.gemma_text.config().max_length,
@@ -927,6 +1886,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "revision": siglip_meta.revision.as_deref(),
             "precision": siglip_meta.precision,
             "database_model_id": SIGLIP_DATABASE_MODEL_ID,
+            "bound_database_model_id": siglip_bound_id,
             "dimensions": SIGLIP_DIMENSIONS,
             "default_dimensions": 1152,
             "patch_budget": models.siglip_seq_len,
@@ -1004,82 +1964,287 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
     })
 }
 
-async fn text_worker(
-    model_kind: ModelKind,
-    mut receiver: mpsc::Receiver<PendingRequest>,
+fn check_live_request(pending: PendingRequest, metrics: &ServerMetrics) -> Option<PendingRequest> {
+    if pending.response.is_closed() {
+        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let _ = pending
+            .response
+            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
+        return None;
+    }
+    Some(pending)
+}
+
+/// Stage 3: Execute inference requests exclusively on one `WorkerGroup` so concurrent requests
+/// never contend inside the same Rayon pool; drops disconnected/expired requests before compute
+/// and aborts multi-image heavy batches between sub-batches on client disconnect.
+async fn group_worker_loop(
+    group: Arc<crate::runtime::WorkerGroup>,
     models: Arc<ModelSet>,
+    metrics: Arc<ServerMetrics>,
+    work_queue: Arc<SharedWorkQueue>,
     max_batch_size: usize,
     batch_window_ms: u64,
 ) {
     let window = Duration::from_millis(batch_window_ms);
-    let mut pending = None;
+
     loop {
-        let first = match pending.take() {
-            Some(item) => item,
-            None => match receiver.recv().await {
-                Some(item) => item,
-                None => break,
-            },
+        let item = loop {
+            let notified = work_queue.work_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (picked, closed) = work_queue.try_pop(&metrics);
+            if let Some(w) = picked {
+                break w;
+            }
+            if closed {
+                return;
+            }
+            notified.await;
         };
-        let mut batch = vec![first];
-        let mut samples = batch[0].request.samples.len();
-        if samples < max_batch_size && max_batch_size > 1 {
-            let deadline = tokio::time::Instant::now() + window;
-            while samples < max_batch_size {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(remaining, receiver.recv()).await {
-                    Ok(Some(item)) => {
-                        let count = item.request.samples.len();
-                        if count >= max_batch_size || samples + count > max_batch_size {
-                            pending = Some(item);
+
+        match item {
+            WorkItem::Text(model_kind, first) => {
+                let mut batch = vec![first];
+                let mut samples = batch[0].request.samples.len();
+                if samples < max_batch_size && max_batch_size > 1 && !window.is_zero() {
+                    let coal_deadline = tokio::time::Instant::now() + window;
+                    while samples < max_batch_size {
+                        let coal_notified = work_queue.text_coal_notify.notified();
+                        tokio::pin!(coal_notified);
+                        coal_notified.as_mut().enable();
+
+                        if work_queue.drain_coalesce_text(
+                            model_kind,
+                            max_batch_size,
+                            &mut samples,
+                            &mut batch,
+                            &metrics,
+                        ) {
                             break;
                         }
-                        samples += count;
-                        batch.push(item);
+                        let remaining =
+                            coal_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        if tokio::time::timeout(remaining, coal_notified)
+                            .await
+                            .is_err()
+                        {
+                            let _ = work_queue.drain_coalesce_text(
+                                model_kind,
+                                max_batch_size,
+                                &mut samples,
+                                &mut batch,
+                                &metrics,
+                            );
+                            break;
+                        }
                     }
-                    Ok(None) | Err(_) => break,
+                } else if samples < max_batch_size && max_batch_size > 1 {
+                    let _ = work_queue.drain_coalesce_text(
+                        model_kind,
+                        max_batch_size,
+                        &mut samples,
+                        &mut batch,
+                        &metrics,
+                    );
+                }
+
+                let mut requests = Vec::with_capacity(batch.len());
+                let mut tickets = Vec::with_capacity(batch.len());
+                let mut senders = Vec::with_capacity(batch.len());
+                for p in batch {
+                    requests.push(p.request);
+                    tickets.push(p._ticket);
+                    senders.push(p.response);
+                }
+                let wg = group.clone();
+                let worker_models = models.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    wg.install(|| {
+                        compute_text_batch_with_fallback(&worker_models, model_kind, &requests)
+                    })
+                })
+                .await;
+                drop(tickets);
+                match result {
+                    Ok(results) => {
+                        for (sender, res) in senders.into_iter().zip(results) {
+                            let _ = sender.send(res);
+                        }
+                    }
+                    Err(error) => {
+                        let msg = format!("inference worker failed: {error}");
+                        for sender in senders {
+                            let _ = sender.send(Err(ApiError::internal(msg.clone())));
+                        }
+                    }
                 }
             }
-        }
-        let (requests, senders): (Vec<_>, Vec<_>) =
-            batch.into_iter().map(|p| (p.request, p.response)).unzip();
-        let worker_models = models.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            compute_text_batch_with_fallback(&worker_models, model_kind, &requests)
-        })
-        .await;
-        match result {
-            Ok(results) => {
-                for (sender, res) in senders.into_iter().zip(results) {
-                    let _ = sender.send(res);
+            WorkItem::Heavy(pending) => {
+                let PendingRequest {
+                    request,
+                    deadline,
+                    _ticket,
+                    response,
+                } = pending;
+                if text_only_strings(&request.samples).is_some() {
+                    let wg = group.clone();
+                    let worker_models = models.clone();
+                    let model_kind = request.model;
+                    let result = tokio::task::spawn_blocking(move || {
+                        wg.install(|| {
+                            compute_text_batch(
+                                &worker_models,
+                                model_kind,
+                                std::slice::from_ref(&request),
+                            )
+                            .map(|mut b| b.pop().expect("single request"))
+                        })
+                    })
+                    .await;
+                    let res = match result {
+                        Ok(r) => r,
+                        Err(e) => Err(ApiError::internal(format!("inference worker failed: {e}"))),
+                    };
+                    let _ = response.send(res);
+                    continue;
                 }
-            }
-            Err(error) => {
-                let msg = format!("inference worker failed: {error}");
-                for sender in senders {
-                    let _ = sender.send(Err(ApiError::internal(msg.clone())));
+
+                let chunk_cap = max_batch_size.clamp(1, 4);
+                let total_samples = request.samples.len();
+                let dimensions = request.dimensions;
+                let encoding_format = request.encoding_format;
+                let normalize = request.normalize;
+                let model = request.model;
+                let max_soft_tokens = request.max_soft_tokens;
+                let prompt = request.prompt.clone();
+
+                let mut all_vectors = Vec::with_capacity(total_samples * dimensions);
+                let mut total_tokens = 0usize;
+                let mut abort_outcome: Option<Option<ApiError>> = None;
+
+                for chunk in request.samples.chunks(chunk_cap) {
+                    if response.is_closed() {
+                        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                        abort_outcome = Some(None);
+                        break;
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        abort_outcome = Some(Some(ApiError::gateway_timeout(
+                            "request timed out during image batch execution",
+                        )));
+                        break;
+                    }
+                    let chunk_vec = chunk.to_vec();
+                    let prompt_cl = prompt.clone();
+                    let wg = group.clone();
+                    let worker_models = models.clone();
+                    let step = tokio::task::spawn_blocking(move || {
+                        wg.install(|| {
+                            compute_heavy_subbatch(
+                                &worker_models,
+                                model,
+                                &chunk_vec,
+                                prompt_cl.as_deref(),
+                                max_soft_tokens,
+                                dimensions,
+                                normalize,
+                            )
+                        })
+                    })
+                    .await;
+                    match step {
+                        Ok(Ok((vecs, toks))) => {
+                            all_vectors.extend_from_slice(&vecs);
+                            total_tokens += toks;
+                        }
+                        Ok(Err(api_err)) => {
+                            abort_outcome = Some(Some(api_err));
+                            break;
+                        }
+                        Err(join_err) => {
+                            abort_outcome = Some(Some(ApiError::internal(format!(
+                                "inference worker failed: {join_err}"
+                            ))));
+                            break;
+                        }
+                    }
+                }
+                drop(_ticket);
+                match abort_outcome {
+                    None => {
+                        let _ = response.send(Ok(ComputedEmbeddings {
+                            model_id: model.id(),
+                            vectors: all_vectors,
+                            count: total_samples,
+                            dimensions,
+                            prompt_tokens: total_tokens,
+                            encoding_format,
+                        }));
+                    }
+                    Some(Some(err)) => {
+                        let _ = response.send(Err(err));
+                    }
+                    Some(None) => {}
                 }
             }
         }
     }
 }
 
-async fn heavy_worker(mut receiver: mpsc::Receiver<PendingRequest>, models: Arc<ModelSet>) {
-    while let Some(PendingRequest { request, response }) = receiver.recv().await {
-        let worker_models = models.clone();
-        let result =
-            tokio::task::spawn_blocking(move || compute_heavy_request(&worker_models, request))
-                .await;
-        let result = match result {
-            Ok(res) => res,
-            Err(error) => Err(ApiError::internal(format!(
-                "inference worker failed: {error}"
-            ))),
-        };
-        let _ = response.send(result);
+#[cfg(unix)]
+fn sd_notify(payload: &str) {
+    use std::os::unix::net::UnixDatagram;
+    let Some(raw_sock) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let sock_str = raw_sock.to_string_lossy();
+    if sock_str.is_empty() {
+        return;
+    }
+    let Ok(datagram) = UnixDatagram::unbound() else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(abstract_name) = sock_str.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr;
+        if let Ok(addr) = SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
+            let _ = datagram.send_to_addr(payload.as_bytes(), &addr);
+        }
+        return;
+    }
+    let _ = datagram.send_to(payload.as_bytes(), sock_str.as_ref());
+}
+
+#[cfg(not(unix))]
+fn sd_notify(_payload: &str) {}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match &mut sigterm {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -1089,65 +2254,246 @@ pub fn serve(config: ServerConfig) -> Result<()> {
             "--max-batch-size must be between 1 and 16 on CPU",
         ));
     }
+    if config.max_queue_depth == 0 {
+        return Err(Error::new("--max-queue-depth must be positive"));
+    }
+    if config.max_queued_bytes < BYTE_PERMIT_UNIT {
+        return Err(Error::new("--max-queued-bytes must be at least 4096"));
+    }
+    if config.max_decode_buffer_bytes < BYTE_PERMIT_UNIT {
+        return Err(Error::new(
+            "--max-decode-buffer-bytes must be at least 4096",
+        ));
+    }
+    if config.max_body_bytes < BYTE_PERMIT_UNIT {
+        return Err(Error::new("--max-body-bytes must be at least 4096"));
+    }
+    if config.max_samples_per_request == 0 {
+        return Err(Error::new("--max-samples-per-request must be positive"));
+    }
+    let tcp_enabled = !config.host.is_empty() && config.port > 0;
+    let uds_enabled = config.unix_socket.is_some();
+    if !tcp_enabled && !uds_enabled {
+        return Err(Error::new(
+            "serve requires at least a TCP endpoint (--host/--port) or --unix-socket",
+        ));
+    }
+
     init_isa(config.isa)?;
-    crate::runtime::init(config.threads)?;
+    let _ = crate::runtime::init_groups(config.threads, config.worker_groups)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| Error::new(format!("build tokio runtime: {error}")))?;
-    runtime.block_on(serve_async(config))
+    let res = runtime.block_on(serve_async(config));
+    runtime.shutdown_timeout(Duration::from_millis(250));
+    res
 }
 
 async fn serve_async(config: ServerConfig) -> Result<()> {
-    let models = Arc::new(load_models(&config)?);
-    const QUEUE_CAPACITY: usize = 256;
-    let (embeddinggemma_text, gemma_text_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let (siglip2_text, siglip_text_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let (embeddinggemma_heavy, gemma_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let (siglip2_heavy, siglip_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let groups = crate::runtime::groups();
+    if groups.is_empty() {
+        return Err(Error::new("no worker groups initialized"));
+    }
 
-    tokio::spawn(text_worker(
-        ModelKind::EmbeddingGemma2,
-        gemma_text_rx,
-        models.clone(),
-        config.max_batch_size,
-        config.batch_window_ms,
+    // Allocate one 2 MiB THP `ModelSet` replica per distinct NUMA node, faulted directly inside
+    // a thread pinned to that NUMA node so pages bind to local DRAM channels.
+    let mut numa_models: BTreeMap<u32, Arc<ModelSet>> = BTreeMap::new();
+    for group in groups {
+        let node = group.numa_node();
+        if !numa_models.contains_key(&node) {
+            let loaded = group.install(|| load_models(&config))?;
+            numa_models.insert(node, Arc::new(loaded));
+        }
+    }
+    let primary_models = numa_models
+        .values()
+        .next()
+        .expect("at least one NUMA replica")
+        .clone();
+    let total_threads: usize = groups.iter().map(|g| g.num_threads()).sum();
+    let numa_replicas = numa_models.len();
+
+    let decode_threads = if config.decode_threads == 0 {
+        total_threads.div_ceil(2).clamp(2, 4)
+    } else {
+        config.decode_threads.max(1)
+    };
+    let decode_pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(decode_threads)
+            .thread_name(|idx| format!("picurate-decode-{idx}"))
+            .build()
+            .map_err(|error| Error::new(format!("build decode worker pool: {error}")))?,
+    );
+
+    let work_queue = Arc::new(SharedWorkQueue::new());
+    let metrics = Arc::new(ServerMetrics::default());
+
+    for group in groups {
+        let replica = numa_models[&group.numa_node()].clone();
+        tokio::spawn(group_worker_loop(
+            group.clone(),
+            replica,
+            metrics.clone(),
+            work_queue.clone(),
+            config.max_batch_size,
+            config.batch_window_ms,
+        ));
+    }
+
+    let queue_depth_sem = Arc::new(Semaphore::new(config.max_queue_depth));
+    let queue_bytes_sem = Arc::new(Semaphore::new(
+        bytes_to_permits(config.max_queued_bytes) as usize
     ));
-    tokio::spawn(text_worker(
-        ModelKind::Siglip2,
-        siglip_text_rx,
-        models.clone(),
-        config.max_batch_size,
-        config.batch_window_ms,
+    let decode_buffer_sem = Arc::new(Semaphore::new(
+        bytes_to_permits(config.max_decode_buffer_bytes) as usize,
     ));
-    tokio::spawn(heavy_worker(gemma_heavy_rx, models.clone()));
-    tokio::spawn(heavy_worker(siglip_heavy_rx, models.clone()));
 
     let state = Arc::new(AppState {
-        models,
-        embeddinggemma_text,
-        siglip2_text,
-        embeddinggemma_heavy,
-        siglip2_heavy,
+        models: primary_models,
+        decode_pool,
+        work_queue: work_queue.clone(),
+        queue_depth_sem,
+        queue_bytes_sem,
+        decode_buffer_sem,
+        metrics,
+        draining: AtomicBool::new(false),
+        drain_notify: Notify::new(),
+        total_threads,
+        worker_group_count: groups.len(),
+        decode_threads,
+        numa_replicas,
+        siglip_seq_len: config.siglip_seq_len,
         max_batch_size: config.max_batch_size,
         batch_window_ms: config.batch_window_ms,
+        max_body_bytes: config.max_body_bytes,
+        max_decode_buffer_bytes: config.max_decode_buffer_bytes,
+        max_image_pixels: config.max_image_pixels,
+        max_queue_depth: config.max_queue_depth,
+        max_queued_bytes: config.max_queued_bytes,
+        max_samples_per_request: config.max_samples_per_request,
+        queue_wait_ms: config.queue_wait_ms,
+        request_timeout_ms: config.request_timeout_ms,
     });
+
     let app = Router::new()
         .route("/health", get(health))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(model_list))
         .route("/v1/embeddings", post(embeddings))
         .fallback(not_found)
-        .with_state(state);
-    let address = format!("{}:{}", config.host, config.port);
-    let listener = TcpListener::bind(&address).await?;
-    eprintln!(
-        "{ENGINE_NAME} listening on http://{address} (isa={})",
-        active_isa().as_str()
-    );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .with_state(state.clone());
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let drain_state = state.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        drain_state.draining.store(true, Ordering::Release);
+        sd_notify("STOPPING=1\n");
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mut server_tasks = Vec::new();
+
+    if !config.host.is_empty() && config.port > 0 {
+        let address = format!("{}:{}", config.host, config.port);
+        let listener = TcpListener::bind(&address).await?;
+        eprintln!(
+            "{ENGINE_NAME} listening on http://{address} (isa={}, groups={}, threads={}, decode_threads={}, numa_replicas={})",
+            active_isa().as_str(),
+            groups.len(),
+            total_threads,
+            decode_threads,
+            numa_replicas
+        );
+        let tcp_app = app.clone();
+        let mut rx = shutdown_rx.clone();
+        server_tasks.push(tokio::spawn(async move {
+            axum::serve(listener, tcp_app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.wait_for(|&v| v).await;
+                })
+                .await
+        }));
+    }
+
+    #[cfg(unix)]
+    let uds_cleanup_path = if let Some(uds_path) = &config.unix_socket {
+        if uds_path.exists() {
+            let _ = std::fs::remove_file(uds_path);
+        }
+        if let Some(parent) = uds_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let listener = UnixListener::bind(uds_path)?;
+        eprintln!(
+            "{ENGINE_NAME} listening on unix://{} (isa={}, groups={}, threads={}, decode_threads={})",
+            uds_path.display(),
+            active_isa().as_str(),
+            groups.len(),
+            total_threads,
+            decode_threads
+        );
+        let uds_app = app.clone();
+        let mut rx = shutdown_rx.clone();
+        server_tasks.push(tokio::spawn(async move {
+            axum::serve(listener, uds_app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.wait_for(|&v| v).await;
+                })
+                .await
+        }));
+        Some(uds_path.clone())
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
+    if config.unix_socket.is_some() {
+        return Err(Error::new(
+            "--unix-socket is only supported on Unix platforms",
+        ));
+    }
+
+    sd_notify("READY=1\n");
+
+    let drain_deadline_ms = config.drain_timeout_ms;
+    let mut stop_rx = shutdown_rx.clone();
+    let _ = stop_rx.wait_for(|&v| v).await;
+
+    // Wait up to `drain_timeout_ms` for accepted in-flight requests to complete cleanly.
+    if drain_deadline_ms > 0 {
+        let drain_fut = async {
+            loop {
+                let notified = state.drain_notify.notified();
+                if state.metrics.in_flight_requests.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(drain_deadline_ms), drain_fut).await;
+    }
+    work_queue.close();
+
+    for mut handle in server_tasks {
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(uds_path) = uds_cleanup_path {
+        let _ = std::fs::remove_file(uds_path);
+    }
+
     Ok(())
 }

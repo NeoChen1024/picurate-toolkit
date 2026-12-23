@@ -2,15 +2,15 @@
 
 ## Goal and scope
 
-The `picurate-cpu` crate in `native/` computes text and image embeddings on x86-64 CPUs for EmbeddingGemma 2 and SigLIP2 NaFlex. General LLM runtimes optimize autoregressive token decoding. Embedding inference runs prefill only, with bidirectional attention and sequence pooling.
+The `picurate-cpu` crate in `native/` computes text and image embeddings on x86-64 CPUs for EmbeddingGemma 2 and SigLIP2 NaFlex. General language model runtimes optimize autoregressive token decoding. Embedding inference runs prefill only, with bidirectional attention and sequence pooling.
 
-- Minimum ISA: `x86-64-v3` (`AVX2` + `FMA`).
-- Four runtime SIMD paths: `AVX2` FP32, `AVX512F` FP32, `AVX2` INT8, and `AVX512-VNNI` INT8.
+- Minimum ISA: `x86-64-v3` (`AVX2` and `FMA`).
+- Five runtime SIMD paths: `AVX2` FP32, `AVX512F` FP32, `AVX2` INT8, `AVX-VNNI` INT8, and `AVX512-VNNI` INT8.
 - Precision: FP32 end-to-end, or W8A8 INT8 for linear layers and attention `QK^T`/`PV` with FP32 norms, RoPE, softmax state, pooling, and heads.
-- Inputs: text and images.
-- Outputs: L2-normalized 768-element vectors for EmbeddingGemma 2 (with MRL truncation to 512, 256, or 128 elements) and 1152-element vectors for SigLIP2.
+- Inputs: text and images (`JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO`).
+- Outputs: raw or L2-normalized 768-element vectors for EmbeddingGemma 2 (with MRL truncation to 512, 256, or 128 elements) and 1152-element vectors for SigLIP2.
 
-Out of scope: text generation, KV caches, GPUs, ARM, pre-AVX2 x86 CPUs, training, and video.
+Out of scope: text generation, KV caches, GPUs, ARM, pre-AVX2 x86 CPUs, AVIF, training, and video.
 
 ## Ground truth
 
@@ -32,7 +32,7 @@ Text encoder (bidirectional, Gemma 4 architecture):
 | Normalization | RMSNorm `x * rsqrt(mean(x^2) + 1e-6) * w`; learned QK-norm, scale-free V-norm; attention scale 1.0 |
 | Per-layer embeddings (PLE) | Projection-only, width 512 per layer, derived once from scaled input embeddings |
 | Vocabulary and context | 262,144 tokens (FP32 gather table), 8,192-token context; pad 0, eos 1, bos 2 |
-| Output head | Final RMSNorm, linear projection 512 to 768 without bias, masked mean pool, L2 normalize |
+| Output head | Final RMSNorm, linear projection 512 to 768 without bias, masked mean pool, optional L2 normalize |
 
 Vision tower:
 
@@ -69,7 +69,7 @@ SigLIP2 so400m has about 1.14 billion parameters across its vision and text towe
 | Position encoding | Learned 16 x 16 x 1152 grid, bilinearly resized with antialiasing per spatial shape | Learned absolute table, 64 positions |
 | Input | Flattened 16 x 16 x 3 patches (`x / 127.5 - 1`), valid patches masked | Lowercased text, `<eos>`, fixed 64 tokens, no attention mask |
 | Pooling and head | Multihead attention probe over valid patches, LayerNorm, residual MLP | Token at index 63 followed by linear projection 1152 to 1152 |
-| Output | 1152-element L2-normalized vector | 1152-element L2-normalized vector |
+| Output | 1152-element raw or L2-normalized vector | 1152-element raw or L2-normalized vector |
 
 Zero-shot classification scores follow `sigmoid(cosine * exp(logit_scale) + logit_bias)`.
 
@@ -104,77 +104,94 @@ Offline weight layouts in `model.safetensors`:
 - FP32 linear weights store `<name>.fp32_packed` (`F32`) in 16-column panels `[out_dim / 16, in_dim, 16]`.
 - W8A8 INT8 linear weights store `<name>.int8_packed` (`I8`) in 16-column VNNI panels `[out_dim / 16, in_dim / 4, 16, 4]` alongside `.weight_scale`, `.weight_colsum`, and optional `.smooth_inv` (`F32`).
 
-Both `AVX2` and `AVX512` load the exact same packed `model.safetensors` files with zero runtime repacking. CLI commands map `model.safetensors` read-only via `mmap` by default (`--ram` opts into RAM loading). The HTTP server loads `model.safetensors` into a 2 MiB-aligned anonymous mapping backed by Linux Transparent Huge Pages (`MADV_HUGEPAGE` and `MADV_POPULATE_WRITE`) and drops the file page cache via `POSIX_FADV_DONTNEED`.
+All three INT8 backends (`AVX2`, `AVX-VNNI`, and `AVX512-VNNI`) load the exact same packed `model.safetensors` files without runtime repacking. CLI commands map `model.safetensors` read-only via `mmap` by default (`--ram` opts into RAM loading). The server allocates one 2 MiB-aligned `ModelSet` replica per distinct NUMA node, faults pages on a worker pinned to that node (`MADV_HUGEPAGE` and `MADV_POPULATE_WRITE`), and drops the file page cache via `POSIX_FADV_DONTNEED`.
 
 ## SIMD architecture and kernels
 
-The binary compiles for the `x86-64-v3` baseline and dispatches at kernel entry through `#[target_feature]` functions parameterized by two Rust traits: `FloatIsa` (`Avx2F32`, `Avx512F32`) and `Int8Isa` (`Avx2Int8`, `Avx512VnniInt8`). Users can select `--isa auto` (default runtime CPUID detection), `--isa avx2`, or `--isa avx512`. If the host CPU lacks `AVX512F` (or lacks `AVX512-VNNI` for a W8A8 model when `--isa avx512` is requested), startup fails with an explicit error.
+The binary compiles for the `x86-64-v3` baseline and dispatches at kernel entry through `#[target_feature]` functions parameterized by two Rust traits: `FloatIsa` (`Avx2F32`, `Avx512F32`) and `Int8Isa` (`Avx2Int8`, `AvxVnniInt8`, `Avx512VnniInt8`). Users select `--isa auto` (default CPUID detection), `--isa avx2`, `--isa avx-vnni`, or `--isa avx512`. If the host CPU lacks the requested instruction set, startup fails with an explicit error.
 
 | Path | Linear GEMM microkernel | Attention QK microkernel | Attention PV microkernel |
 | --- | --- | --- | --- |
 | `AVX2` FP32 | 6 rows x 16 cols (`2 x ymm`) | 4 queries x 16 keys | 4 queries x 16 dims |
 | `AVX512F` FP32 | 6 rows x 32 cols + 6 x 16 tail (`zmm`) | 8 queries x 16 keys | 8 queries x 32 dims |
-| `AVX2` INT8 | 5 rows x 16 cols (precomputed `|x|` + `vpsignb` + `vpmaddubsw` + `vpmaddwd`) | 4 queries x 16 keys (precomputed `|q|`, `s8 x s8`) | 4 queries x 16 dims (precomputed `|p|`, `(p_u8 ^ 0x80) x s8 + 128 * colsum(V)`) |
-| `AVX512-VNNI` INT8 | 8 rows x 32 cols + 8 x 16 tail (`vpdpbusd`, `u8 x s8 - 128 * colsum(W)`) | 8 queries x 16 keys (`u8 K x s8 Q`) | 6 queries x 32 / 16 dims (`u8 P x s8 V`) |
+| `AVX2` INT8 | 5 rows x 16 cols (precomputed `|x|` + `vpsignb` + `vpmaddubsw` + `vpmaddwd`) | 4 queries x 16 keys (`s8 x s8`) | 4 queries x 16 dims (`(p_u8 ^ 0x80) x s8 + 128 * colsum(V)`) |
+| `AVX-VNNI` INT8 | 6 rows x 16 cols (256-bit VEX `{vex} vpdpbusd`, `u8 x s8 - 128 * colsum(W)`) | 6 queries x 16 keys (`u8 K x s8 Q`) | 6 queries x 16 dims (`u8 P x s8 V`) |
+| `AVX512-VNNI` INT8 | 8 rows x 32 cols + 8 x 16 tail (512-bit EVEX `vpdpbusd`, `u8 x s8 - 128 * colsum(W)`) | 8 queries x 16 keys (`u8 K x s8 Q`) | 6 queries x 32 / 16 dims (`u8 P x s8 V`) |
 
 Why `AVX2` INT8 uses precomputed `|x|` + `vpsignb`:
 
 - Symmetric signed weights and activations lie in `[-127, 127]`.
-- Quantization precomputes `|x|`, `|q|`, and `|(p_u8 ^ 0x80)|` once per row, offloading `vpabsb` from saturated vector ALU ports.
+- Quantization precomputes `|x|`, `|q|`, and `|(p_u8 ^ 0x80)|` once per row, offloading `vpabsb` from vector ALU ports.
 - `vpmaddubsw(|x|, sign(w, x))` sums adjacent byte products up to `2 * 127 * 127 = 32,258 <= 32,767`, so `i16` lanes never saturate.
-- For PV, `p_u8 ^ 0x80` shifts unsigned probabilities `[0, 255]` into `[-128, 127]`; the max pair sum `2 * 128 * 127 = 32,512 <= 32,767` also avoids `i16` saturation, and `128 * colsum(V)` restores the exact dot product.
+- For PV, `p_u8 ^ 0x80` shifts unsigned probabilities `[0, 255]` into `[-128, 127]`, and `128 * colsum(V)` restores the exact dot product.
+
+Why `AVX-VNNI` INT8 uses 6 x 16 VEX microkernels:
+
+- `AVX-VNNI` executes 256-bit `{vex} vpdpbusd` (`_mm256_dpbusd_avx_epi32`) on CPUs that lack `AVX-512` EVEX registers.
+- Six rows by 16 columns hold 12 `ymm` accumulators, two `ymm` weight vectors, and one broadcast `ymm` register within 16 architectural VEX registers without stack spills.
 
 Shared execution mechanisms:
 
-- Linear layers share one 2-D `(row_bands x n_chunks)` Rayon scheduler across FP32 and INT8, so both large batches and short single-query requests parallelize across cores.
-- Linear layers block output panels for L2 cache locality (`NC = 8` panels in FP32) and unroll K-loops with software prefetch.
+- Linear layers share one 2-D `(row_bands x n_chunks)` Rayon scheduler across FP32 and INT8.
 - Fused multi-projection calls (`linear_fused`) pack or quantize input activations once across Q/K/V or gate/up projections.
-- Norms (RMSNorm and LayerNorm), `gelu_tanh`, RoPE, row-max, fast polynomial `exp`, and online-softmax rescaling all run vectorized through `FloatIsa` on both `AVX2` and `AVX512F`.
-- Attention uses blocked online softmax (32-query x 32-key tiles) with structured sliding-window and validity-mask tile skipping, prepacked K/V panels per head, and parallel `(head, batch, query_block)` scheduling.
-- EmbeddingGemma 2 text attention stacks query heads that share a KV head into one query block before scanning packed K/V panels.
+- Norms, `gelu_tanh`, RoPE, row-max, polynomial `exp`, and online-softmax rescaling run vectorized through `FloatIsa`.
+- Attention runs blocked online softmax (32-query x 32-key tiles) with structured window and validity-mask tile skipping.
+- When `(head, query_block)` tasks do not saturate active worker threads on long sequences or high-resolution probe pooling, attention splits key/value blocks across deterministic stripes (`Split-KV`) and merges partial `(max, sum, out)` states in fixed stripe order.
 
 ## Quantization
 
 `native/tools/calibrate.py` runs GPU-accelerated W8A8 calibration in PyTorch with `torch.compile` and feeds `pack_model.py --quantize w8a8` directly without intermediate JSON weight files.
 
-- The calibrator caches pinned Parquet shards from `nlphuji/flickr30k`, `HuggingFaceM4/COCO`, and multilingual `wikimedia/wikipedia` locally. It samples disjoint calibration and holdout sets across those local shards.
+- The calibrator caches pinned Parquet shards from `nlphuji/flickr30k`, `HuggingFaceM4/COCO`, and multilingual `wikimedia/wikipedia` locally and samples disjoint calibration and holdout sets.
 - Each projection group searches SmoothQuant `alpha` over `[0.0, 0.6]` with dead-channel damping, 16-step per-channel weight clipping, and Block-Cholesky GPTQ with a per-row MSE gate.
 - Pre-norm groups (`qkv`, `gate_up`, and `fc1`) fold `smooth_inv` offline into the preceding `RMSNorm` or `LayerNorm` weights, omitting runtime `.smooth_inv` tensors and multiplications.
 - Internal transformer linear groups use symmetric per-output-channel INT8 weights and dynamic per-token INT8 activations.
 - Token embedding tables, EmbeddingGemma 2 patch/vision/output projections, the SigLIP2 text head, and the SigLIP2 MAP pooling head remain FP32.
-- On W8A8 models, attention `QK^T` subtracts the per-head key mean (`smooth_k`), quantizes keys per 16-key panel and queries per row, fuses online-softmax row `exp` with dynamic per-block `u8` probability quantization, and runs INT8 `PV` over 32-key blocks.
+- On W8A8 models, attention `QK^T` subtracts the per-head key mean, quantizes keys per 16-key panel and queries per row, fuses online-softmax row `exp` with dynamic per-block `u8` probability quantization, and runs INT8 `PV` over 32-key blocks.
 
 ## Image decoding and preprocessing
 
-`decode_image` inspects image header dimensions with `image::ImageReader::into_dimensions` and enforces pixel and allocation limits via `image::Limits` before decoding RGB8 pixels.
+The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` inputs in pure Rust.
 
-- Uint8 RGB resizing uses `fast_image_resize` with AVX2 convolution kernels, invoked in two 1-D passes to match reference intermediate `u8` rounding order: horizontal-first `CatmullRom` for EmbeddingGemma 2 (matching Torchvision bicubic antialias) and Pillow pass-ordered `Bilinear` for SigLIP2 NaFlex.
-- SigLIP2's 16 x 16 x 1152 `f32` position-embedding grid resizes per spatial shape with antialiased FP32 bilinear interpolation (`resize_f32_bilinear_aa_hwc`) and caches results within each batch.
+- `peek_image_dimensions` and `decode_image` inspect image headers first and enforce pixel and allocation limits via `image::Limits` before decoding RGB8 pixels.
+- If a PNG file carries a corrupt metadata or chunk CRC checksum, the decoder falls back to `png::Decoder` with `ignore_checksums(true)`.
+- Uint8 RGB resizing uses `fast_image_resize` with AVX2 convolution kernels in two 1-D passes to match reference rounding order: horizontal-first `CatmullRom` for EmbeddingGemma 2 and Pillow pass-ordered `Bilinear` for SigLIP2 NaFlex.
+- SigLIP2's 16 x 16 x 1152 `f32` position-embedding grid resizes per spatial shape with antialiased FP32 bilinear interpolation and caches results within each batch.
 
-## Runtime, CLI, and HTTP API
+## Topology, daemon pipeline, and CLI
 
-A process-wide Rayon worker pool initializes from `--threads` (`0` binds one worker per physical core through `hwloc2`). Workers reuse bounded thread-local activation scratch (`ScratchVec`, 64 MiB cap per thread).
+`hwloc2` discovers physical CPU cores and groups them by `(numa_node, package, l3_domain)`. `--worker-groups 0` creates one isolated pinned Rayon `WorkerGroup` per NUMA or L3 domain, preventing cross-CCD and cross-socket work-stealing contention.
+
+The `picurate-cpu serve` daemon runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
+
+- Stage 0 enforces `--max-body-bytes` (default 256 MiB), `--max-samples-per-request` (default 64), `--max-queue-depth` (default 64), and post-downscale `--max-queued-bytes` (default 256 MiB). When full, it returns `HTTP 429` with `Retry-After: 1`.
+- Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB) and `--max-image-pixels` (default 179 Mpx). Each worker decodes full-resolution RGB, immediately downscales to exact model target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens), drops the compressed and full-resolution buffers, and releases its decode permit before queueing.
+- Stage 2 enqueues compact text or pre-downscaled image requests into a lock-free-across-await fair scheduler.
+- Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, enforces `--request-timeout-ms` (`HTTP 504`), and drops disconnected client requests before compute and between image sub-batches.
+
+On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), rejects new work with `HTTP 503`, drains in-flight requests up to `--drain-timeout-ms`, and unlinks any Unix socket file.
 
 CLI commands (`picurate-cpu`):
 
 - `tokenize --model-dir <dir> --input-file <json> --output <json>`
-- `preprocess --model-dir <dir> [--isa auto|avx2|avx512] --image <path>... --dump-dir <dir>`
-- `encode --model-dir <dir> [--isa auto|avx2|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
-- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx512] [--siglip-seq-len 1024] [--max-batch-size 8] [--batch-window-ms 2] --host 127.0.0.1 --port 8000`
+- `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] --image <path>... --dump-dir <dir>`
+- `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
+- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
 
 HTTP endpoints:
 
-- `GET /health`: returns `{"status": "ok", "isa": "...", "threads": N, "max_batch_size": B, "batch_window_ms": W}`.
-- `GET /v1/models`: reports loaded models (`embeddinggemma-2`, `siglip2-so400m-patch16-naflex`), revisions, supported dimensions, `image_supported`, SigLIP2 `patch_budget`, and SigLIP2 `logit_scale`/`logit_bias`.
-- `POST /v1/embeddings`: OpenAI-compatible JSON API accepting string, string-array, or multimodal `text`/`image_url` (base64 or `data:` URL) content-part inputs. Text-only requests coalesce into micro-batches per model; image and multimodal requests run on dedicated per-model heavy queues.
+- `GET /health`: reports daemon status, active ISA, total threads, worker groups, decode threads, NUMA replicas, and live queue/decode gauges.
+- `GET /readyz`: returns `HTTP 200` when accepting traffic and `HTTP 503` when draining or when queue depth permits are exhausted.
+- `GET /metrics`: exposes Prometheus text counters and gauges for requests, downscaled images, queue depth, byte budgets, and latency.
+- `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-{fp32|w8a8}@{patch_budget}`), dimensions, `image_supported`, and SigLIP2 logit parameters.
+- `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"encoding_format"` (`"float"` or `"base64"`) and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate-dedupe` and `picurate-curate`).
 
 Python tools in `native/tools/` (run with `.venv/bin/python`):
 
 - `golden.py` and `baseline.py`: generate local FP32 reference fixtures and PyTorch CPU latency baselines under `native/golden/`.
-- `pack_model.py`: packs FP32 or `--quantize w8a8` model directories under `native/models/`.
-- `calibrate.py`: calibrates W8A8 SmoothQuant, weight clipping, GPTQ, and Pre-Norm folding on GPU and verifies holdout cosine gates.
-- `check_r1.py`, `check_r2.py`, `check_r3.py`, and `check_int8.py`: verify tokenizers, preprocessing, per-layer traces, final embeddings, determinism, HTTP validation, and INT8 cosine gates (`--isa {auto,avx2,avx512}`).
-- `benchmark.py` and `server_benchmark.py`: measure fixed-shape speedups, startup time, `AnonHugePages` residency, latency percentiles, and concurrent throughput.
+- `pack_model.py` and `calibrate.py`: calibrate W8A8 weights on GPU and pack FP32 or W8A8 model directories.
+- `check_r1.py`, `check_r2.py`, `check_r3.py`, `check_int8.py`, `check_daemon.py`, and `check_python_integration.py`: verify tokenizers, preprocessing, per-layer traces, INT8 cosine gates, daemon backpressure/timeouts/UDS/drain, and `picurate-dedupe`/`picurate-curate` integration.
+- `shadow_compare.py`, `benchmark.py`, and `server_benchmark.py`: compare raw Euclidean distance geometry on image collections and measure latency, memory, and concurrent throughput.
 
 ## Validation targets
 
@@ -189,10 +206,7 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 
 ## Agreed future work
 
-- Multi-CCD and multi-socket NUMA worker groups with per-node weight replicas.
-- Split-KV parallelization for single long-context text requests.
-- Shadow comparison against the Python encoders on real image collections before repository database integration.
-- Optional `AVX-VNNI` (256-bit VNNI), `AMX-INT8`, and EmbeddingGemma 2 audio conformer support if profiling and workflow needs justify them.
+- Optional `AMX-INT8` kernels and EmbeddingGemma 2 audio conformer support if future profiling and workflow needs justify them.
 
 ## References
 

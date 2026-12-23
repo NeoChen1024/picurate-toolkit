@@ -226,7 +226,8 @@ def main() -> None:
     parser.add_argument("--siglip2-dir", type=Path, default=DEFAULT_MODELS / "siglip2")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "golden" / "server_benchmark.json")
     parser.add_argument("--threads", type=int, default=0)
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
+    parser.add_argument("--worker-groups", type=int, default=None)
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
     parser.add_argument("--max-batch-size", type=int, default=None)
     parser.add_argument("--batch-window-ms", type=int, default=None)
     parser.add_argument("--single-repeats", type=int, default=10)
@@ -268,6 +269,7 @@ def main() -> None:
             isa=args.isa,
             max_batch_size=args.max_batch_size,
             batch_window_ms=args.batch_window_ms,
+            worker_groups=args.worker_groups,
         )
         startup_ms = (time.perf_counter() - started) * 1000.0
         try:
@@ -279,6 +281,7 @@ def main() -> None:
                 "memory": memory,
                 "config": {
                     "threads": server.threads,
+                    "worker_groups": server.worker_groups,
                     "isa": server.isa,
                     "max_batch_size": server.max_batch_size,
                     "batch_window_ms": server.batch_window_ms,
