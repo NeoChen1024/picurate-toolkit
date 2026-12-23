@@ -1,0 +1,35 @@
+[Unit]
+Description=picurate-cpu OpenAI-compatible CPU embedding server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=picurate
+Group=picurate
+EnvironmentFile=/etc/picurate-cpu/picurate-cpu.env
+RuntimeDirectory=picurate-cpu
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/picurate-cpu serve $PICURATE_CPU_ARGS
+Restart=on-failure
+RestartSec=3s
+TimeoutStartSec=120s
+TimeoutStopSec=30s
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+ReadOnlyPaths=/var/lib/picurate-cpu/models
+
+[Install]
+WantedBy=multi-user.target

@@ -2,6 +2,10 @@
 //!
 //! Model forwards are hand-written compositions of shared SIMD kernels; there is no graph runtime.
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod arena;
 pub mod audio;
 pub mod batch_io;

@@ -177,7 +177,7 @@ The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images
 
 ## Topology, daemon pipeline, Python bindings, and CLI
 
-`hwloc2` discovers physical CPU cores and groups them by `(numa_node, package, l3_domain)`. `--worker-groups 0` creates one isolated pinned Rayon `WorkerGroup` per NUMA or L3 domain, preventing cross-CCD and cross-socket work-stealing contention.
+The runtime discovers physical cores, NUMA nodes, and L3 cache domains natively without external C libraries (`/sys/devices/system/{cpu,node}` and `sched_setaffinity` on Linux, `GetLogicalProcessorInformationEx` and `SetThreadGroupAffinity` on Windows, and an `available_parallelism` fallback elsewhere). `--worker-groups 0` creates one isolated pinned Rayon `WorkerGroup` per NUMA or L3 domain, preventing cross-CCD and cross-socket work-stealing contention. Static `musl` builds use `mimalloc` as the global allocator.
 
 ### In-process Python extension (`picurate_native`)
 
@@ -193,7 +193,7 @@ The extension exposes:
 
 ### HTTP and Unix-socket daemon (`picurate-cpu serve`)
 
-The `picurate-cpu serve` daemon runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
+The `picurate-cpu serve` daemon loads EmbeddingGemma 2 (`--embeddinggemma-dir`), SigLIP2 (`--siglip2-dir`), or both, and runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
 
 - Stage 0 enforces `--max-body-bytes` (default 256 MiB), `--max-samples-per-request` (default 64), `--max-queue-depth` (default 64), and post-downscale `--max-queued-bytes` (default 256 MiB). When full, it returns `HTTP 429` with `Retry-After: 1`.
 - Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB), `--max-image-pixels` (default 179 Mpx), and `--max-audio-seconds` (default 30.0 s). Image workers decode full-resolution RGB and immediately downscale to exact target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens). Audio workers decode packets, abort early with `HTTP 413` if duration exceeds `--max-audio-seconds`, resample to 16,000 Hz mono, and immediately extract compact `[T_mel, 128]` `f32` Log-Mel spectrograms (`<= 1.47 MiB` at 30.0 s) before dropping PCM buffers and releasing decode permits.
@@ -205,7 +205,7 @@ On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`
 Daemon observability and request logging:
 
 - The server writes structured `tracing` events to `stderr` in `text` (default) or flattened JSONL (`--log-format json`).
-- `--log-level` selects `error`, `warn`, `info` (default), or `debug`, and `RUST_LOG` overrides it. At `info`, the server logs startup, `/v1/embeddings` outcomes, rolling stats, draining, and shutdown; probe routes (`/health`, `/readyz`, `/metrics`, `/v1/models`) log at `debug` only.
+- `--log-level` selects `error`, `warn`, `info` (default), or `debug`, and `RUST_LOG` overrides it. At `info`, the server logs `startup` (including loaded `openai_models`), one `model_ready` event per loaded model, `/v1/embeddings` outcomes, rolling stats, draining, and shutdown; probe routes (`/health`, `/readyz`, `/metrics`, `/v1/models`) log at `debug` only.
 - `--log-timestamps` selects `auto` (default), `on`, or `off`. In `auto` mode, the server omits timestamps in `text` logs when `JOURNAL_STREAM` is set under `systemd`.
 - Each `/v1/embeddings` request preserves a valid printable-ASCII `X-Request-Id` header (up to 128 bytes) or assigns a monotonic ID (`r000001`). The server echoes `X-Request-Id` on every response and attaches `Server-Timing` (`decode`, `queue`, `compute`, `total`) on `HTTP 200`.
 - Request logs record model, request kind (`text`, `image`, `audio`, or `multimodal`), counts, stage timings, pure-inference throughput (`tok_per_s` and `img_per_s`), worker group, and coalesced batch size. Logs never include user prompts or raw media payloads.
@@ -217,7 +217,9 @@ CLI commands (`picurate-cpu`):
 - `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
 - `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
 - `bench --model-dir <dir> [--workloads auto|text|image|audio|image-dir] [--isa auto] [--threads 0] [--worker-groups 0] [--batch-size 1] [--backing ram] [--image-dir <dir>] [--format table|json|csv]`
-- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+- `serve [--embeddinggemma-dir <dir>] [--siglip2-dir <dir>] [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+
+Standalone packaging, static `musl` release tarballs, `systemd` units, and Docker Compose deployment instructions live in [native/README.md](../native/README.md).
 
 Built-in benchmarking (`picurate-cpu bench`):
 

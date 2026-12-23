@@ -290,8 +290,8 @@ const TASK_NAMES: [&str; 8] = [
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    pub embeddinggemma_dir: PathBuf,
-    pub siglip2_dir: PathBuf,
+    pub embeddinggemma_dir: Option<PathBuf>,
+    pub siglip2_dir: Option<PathBuf>,
     pub host: String,
     pub port: u16,
     pub unix_socket: Option<PathBuf>,
@@ -319,16 +319,44 @@ pub struct ServerConfig {
     pub stats_interval_secs: u64,
 }
 
+struct LoadedGemma {
+    dir: ModelDir,
+    tokenizer: EmbeddingGemma2Tokenizer,
+    text: EmbeddingGemma2TextModel,
+    full: Option<EmbeddingGemma2Model>,
+}
+
+struct LoadedSiglip {
+    dir: ModelDir,
+    tokenizer: Siglip2Tokenizer,
+    text: Siglip2TextModel,
+    full: Option<Siglip2Model>,
+}
+
 struct ModelSet {
-    gemma_dir: ModelDir,
-    gemma_tokenizer: EmbeddingGemma2Tokenizer,
-    gemma_text: EmbeddingGemma2TextModel,
-    gemma_full: Option<EmbeddingGemma2Model>,
-    siglip_dir: ModelDir,
-    siglip_tokenizer: Siglip2Tokenizer,
-    siglip_text: Siglip2TextModel,
-    siglip_full: Option<Siglip2Model>,
+    gemma: Option<LoadedGemma>,
+    siglip: Option<LoadedSiglip>,
     siglip_seq_len: usize,
+}
+
+impl ModelSet {
+    fn loaded_model_kinds(&self) -> Vec<ModelKind> {
+        let mut out = Vec::with_capacity(2);
+        if self.gemma.is_some() {
+            out.push(ModelKind::EmbeddingGemma2);
+        }
+        if self.siglip.is_some() {
+            out.push(ModelKind::Siglip2);
+        }
+        out
+    }
+
+    fn loaded_model_ids(&self) -> Vec<&'static str> {
+        self.loaded_model_kinds()
+            .into_iter()
+            .map(ModelKind::id)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,8 +386,6 @@ impl ModelKind {
             Self::Siglip2 => 1,
         }
     }
-
-    const ALL: [Self; 2] = [Self::EmbeddingGemma2, Self::Siglip2];
 
     fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -1068,10 +1094,13 @@ impl ApiError {
         }
     }
 
-    fn model_not_found(model: &str) -> Self {
+    fn model_not_found(model: &str, loaded_models: &[&str]) -> Self {
+        let available = loaded_models.join(", ");
         Self {
             status: StatusCode::NOT_FOUND,
-            message: format!("The model `{model}` does not exist"),
+            message: format!(
+                "The model `{model}` is not available on this server; loaded OpenAI API models: [{available}]"
+            ),
             param: Some("model".to_owned()),
             code: Some("model_not_found".to_owned()),
             error_type: "invalid_request_error",
@@ -1435,6 +1464,7 @@ fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), A
 
 fn parse_embeddings_request(
     value: Value,
+    loaded_models: &[&str],
     max_samples: usize,
     max_bytes: usize,
 ) -> std::result::Result<ParsedRequest, ApiError> {
@@ -1453,8 +1483,9 @@ fn parse_embeddings_request(
             ));
         }
     };
-    let model =
-        ModelKind::from_id(model_name).ok_or_else(|| ApiError::model_not_found(model_name))?;
+    let model = ModelKind::from_id(model_name)
+        .filter(|kind| loaded_models.contains(&kind.id()))
+        .ok_or_else(|| ApiError::model_not_found(model_name, loaded_models))?;
     let samples = parse_input(object.get("input"), model, max_samples, max_bytes)?;
     if model == ModelKind::Siglip2 {
         validate_siglip_samples(&samples)?;
@@ -1674,7 +1705,13 @@ fn compute_heavy_subbatch(
 ) -> std::result::Result<(Vec<f32>, usize), ApiError> {
     match model {
         ModelKind::EmbeddingGemma2 => {
-            let Some(full) = &models.gemma_full else {
+            let Some(gemma) = &models.gemma else {
+                return Err(ApiError::model_not_found(
+                    model.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
+            let Some(full) = &gemma.full else {
                 return Err(ApiError::bad_request(
                     "multimodal image/audio inputs require a server loaded with a full embeddinggemma2 model",
                     Some("input"),
@@ -1682,7 +1719,7 @@ fn compute_heavy_subbatch(
             };
             let encoded = encode_gemma_samples(
                 full,
-                &models.gemma_tokenizer,
+                &gemma.tokenizer,
                 samples,
                 prompt,
                 max_soft_tokens,
@@ -1698,7 +1735,13 @@ fn compute_heavy_subbatch(
             Ok((vectors, encoded.token_count))
         }
         ModelKind::Siglip2 => {
-            let Some(full) = &models.siglip_full else {
+            let Some(siglip) = &models.siglip else {
+                return Err(ApiError::model_not_found(
+                    model.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
+            let Some(full) = &siglip.full else {
                 return Err(ApiError::bad_request(
                     "image inputs require a server loaded with a full siglip2 model",
                     Some("input"),
@@ -1706,7 +1749,7 @@ fn compute_heavy_subbatch(
             };
             let mut encoded = encode_siglip_samples(
                 full,
-                &models.siglip_tokenizer,
+                &siglip.tokenizer,
                 samples,
                 models.siglip_seq_len,
                 None,
@@ -1730,6 +1773,12 @@ fn compute_text_batch(
     }
     match model_kind {
         ModelKind::EmbeddingGemma2 => {
+            let Some(gemma) = &models.gemma else {
+                return Err(ApiError::model_not_found(
+                    model_kind.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
             let mut formatted = Vec::new();
             let mut spans = Vec::with_capacity(requests.len());
             for request in requests {
@@ -1744,11 +1793,11 @@ fn compute_text_batch(
                 }
                 spans.push((start, formatted.len() - start));
             }
-            let batch = models
-                .gemma_tokenizer
+            let batch = gemma
+                .tokenizer
                 .encode_batch_packed(&formatted)
                 .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-            let max_length = models.gemma_text.config().max_length;
+            let max_length = gemma.text.config().max_length;
             if batch.max_seq_len > max_length {
                 return Err(ApiError::bad_request(
                     format!(
@@ -1758,13 +1807,13 @@ fn compute_text_batch(
                     Some("input"),
                 ));
             }
-            let raw = models
-                .gemma_text
+            let raw = gemma
+                .text
                 .encode_packed(&batch.input_ids, &batch.cu_seqlens)
                 .map_err(|error| {
                     ApiError::internal(format!("EmbeddingGemma 2 inference: {error}"))
                 })?;
-            let full_dim = models.gemma_text.config().embedding_dim;
+            let full_dim = gemma.text.config().embedding_dim;
             let mut results = Vec::with_capacity(requests.len());
             for (request, &(start, count)) in requests.iter().zip(&spans) {
                 let rows = &raw[start * full_dim..(start + count) * full_dim];
@@ -1793,6 +1842,12 @@ fn compute_text_batch(
             Ok(results)
         }
         ModelKind::Siglip2 => {
+            let Some(siglip) = &models.siglip else {
+                return Err(ApiError::model_not_found(
+                    model_kind.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
             let mut texts = Vec::new();
             let mut spans = Vec::with_capacity(requests.len());
             for request in requests {
@@ -1802,16 +1857,16 @@ fn compute_text_batch(
                 texts.extend(req_texts);
                 spans.push((start, texts.len() - start));
             }
-            let token_ids = models
-                .siglip_tokenizer
+            let token_ids = siglip
+                .tokenizer
                 .encode_batch(&texts)
                 .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-            let dimensions = models.siglip_text.config().projection_size;
-            let raw = models
-                .siglip_text
+            let dimensions = siglip.text.config().projection_size;
+            let raw = siglip
+                .text
                 .encode_ids(&token_ids, texts.len())
                 .map_err(|error| ApiError::internal(format!("SigLIP2 inference: {error}")))?;
-            let context = models.siglip_tokenizer.context();
+            let context = siglip.tokenizer.context();
             let mut results = Vec::with_capacity(requests.len());
             for (request, &(start, count)) in requests.iter().zip(&spans) {
                 let mut vectors = raw[start * dimensions..(start + count) * dimensions].to_vec();
@@ -2004,7 +2059,9 @@ async fn decode_and_preprocess_request_media(
         return Ok(());
     }
     match request.model {
-        ModelKind::EmbeddingGemma2 if state.models.gemma_full.is_none() => {
+        ModelKind::EmbeddingGemma2
+            if state.models.gemma.as_ref().is_none_or(|g| g.full.is_none()) =>
+        {
             return Err(ApiError::bad_request(
                 "multimodal image/audio inputs require a server loaded with a full embeddinggemma2 model",
                 Some("input"),
@@ -2016,7 +2073,13 @@ async fn decode_and_preprocess_request_media(
                 Some("input"),
             ));
         }
-        ModelKind::Siglip2 if state.models.siglip_full.is_none() => {
+        ModelKind::Siglip2
+            if state
+                .models
+                .siglip
+                .as_ref()
+                .is_none_or(|s| s.full.is_none()) =>
+        {
             return Err(ApiError::bad_request(
                 "image inputs require a server loaded with a full siglip2 model",
                 Some("input"),
@@ -2032,8 +2095,9 @@ async fn decode_and_preprocess_request_media(
     let max_audio_seconds = state.max_audio_seconds;
     let audio_frontend = state
         .models
-        .gemma_full
+        .gemma
         .as_ref()
+        .and_then(|g| g.full.as_ref())
         .map(|m| m.audio.config().frontend_config())
         .unwrap_or_else(AudioFrontendConfig::default);
 
@@ -2515,8 +2579,10 @@ async fn embeddings(
     };
     drop(body);
 
+    let loaded_models = state.models.loaded_model_ids();
     let mut request = match parse_embeddings_request(
         value,
+        &loaded_models,
         state.max_samples_per_request,
         state.max_body_bytes,
     ) {
@@ -2677,7 +2743,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     debug!(event = "probe", path = "/health", status = 200u16, draining);
     Json(json!({
         "status": if draining { "draining" } else { "ok" },
-        "models": ["embeddinggemma-2", "siglip2-so400m-patch16-naflex"],
+        "models": state.models.loaded_model_ids(),
         "threads": state.total_threads,
         "worker_groups": state.worker_group_count,
         "decode_threads": state.decode_threads,
@@ -2787,8 +2853,9 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         m.requests_cancelled.load(Ordering::Relaxed),
         m.requests_internal_error.load(Ordering::Relaxed),
     );
+    let loaded_kinds = state.models.loaded_model_kinds();
     let _ = writeln!(body, "# TYPE picurate_cpu_requests_by_model_total counter");
-    for model in ModelKind::ALL {
+    for &model in &loaded_kinds {
         for kind in RequestKind::ALL {
             let v = m.requests_by_model_kind[model_kind_slot(model, kind)].load(Ordering::Relaxed);
             let _ = writeln!(
@@ -2800,7 +2867,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     let _ = writeln!(body, "# TYPE picurate_cpu_samples_total counter");
-    for model in ModelKind::ALL {
+    for &model in &loaded_kinds {
         for kind in RequestKind::ALL {
             let v = m.samples_by_model_kind[model_kind_slot(model, kind)].load(Ordering::Relaxed);
             let _ = writeln!(
@@ -2812,7 +2879,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     let _ = writeln!(body, "# TYPE picurate_cpu_tokens_total counter");
-    for model in ModelKind::ALL {
+    for &model in &loaded_kinds {
         for kind in RequestKind::ALL {
             let v = m.tokens_by_model_kind[model_kind_slot(model, kind)].load(Ordering::Relaxed);
             let _ = writeln!(
@@ -2841,15 +2908,11 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
 async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     debug!(event = "probe", path = "/v1/models", status = 200u16);
     let models = &state.models;
-    let gemma_meta = models.gemma_dir.metadata();
-    let siglip_meta = models.siglip_dir.metadata();
-    let gemma_bound_id = format!("embeddinggemma-2:native-{}", gemma_meta.precision);
-    let siglip_bound_id = format!(
-        "{SIGLIP_DATABASE_MODEL_ID}:native-{}@{}",
-        siglip_meta.precision, models.siglip_seq_len
-    );
-    let data = vec![
-        json!({
+    let mut data = Vec::with_capacity(2);
+    if let Some(gemma) = &models.gemma {
+        let gemma_meta = gemma.dir.metadata();
+        let gemma_bound_id = format!("embeddinggemma-2:native-{}", gemma_meta.precision);
+        data.push(json!({
             "id": "embeddinggemma-2",
             "object": "model",
             "created": 0,
@@ -2861,13 +2924,20 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "bound_database_model_id": gemma_bound_id,
             "dimensions": GEMMA_DIMENSIONS,
             "default_dimensions": 768,
-            "context_length": models.gemma_text.config().max_length,
-            "image_supported": models.gemma_full.is_some(),
-            "audio_supported": models.gemma_full.is_some(),
+            "context_length": gemma.text.config().max_length,
+            "image_supported": gemma.full.is_some(),
+            "audio_supported": gemma.full.is_some(),
             "max_audio_seconds": state.max_audio_seconds as f64,
             "tasks": TASK_NAMES,
-        }),
-        json!({
+        }));
+    }
+    if let Some(siglip) = &models.siglip {
+        let siglip_meta = siglip.dir.metadata();
+        let siglip_bound_id = format!(
+            "{SIGLIP_DATABASE_MODEL_ID}:native-{}@{}",
+            siglip_meta.precision, models.siglip_seq_len
+        );
+        data.push(json!({
             "id": "siglip2-so400m-patch16-naflex",
             "object": "model",
             "created": 0,
@@ -2880,12 +2950,12 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "dimensions": SIGLIP_DIMENSIONS,
             "default_dimensions": 1152,
             "patch_budget": models.siglip_seq_len,
-            "image_supported": models.siglip_full.is_some(),
+            "image_supported": siglip.full.is_some(),
             "audio_supported": false,
-            "logit_scale": models.siglip_text.logit_scale() as f64,
-            "logit_bias": models.siglip_text.logit_bias() as f64,
-        }),
-    ];
+            "logit_scale": siglip.text.logit_scale() as f64,
+            "logit_bias": siglip.text.logit_bias() as f64,
+        }));
+    }
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -2894,63 +2964,85 @@ async fn not_found() -> ApiError {
 }
 
 fn load_models(config: &ServerConfig) -> Result<ModelSet> {
-    if config.siglip_seq_len == 0 {
+    if config.embeddinggemma_dir.is_none() && config.siglip2_dir.is_none() {
+        return Err(Error::new(
+            "serve requires at least one of --embeddinggemma-dir or --siglip2-dir",
+        ));
+    }
+    if config.siglip2_dir.is_some() && config.siglip_seq_len == 0 {
         return Err(Error::new("SigLIP2 patch budget must be positive"));
     }
-    let gemma_dir = ModelDir::load_ram(&config.embeddinggemma_dir)?;
-    let is_gemma_full = match gemma_dir.metadata().model.as_str() {
-        "embeddinggemma2_text" => false,
-        "embeddinggemma2" => true,
-        other => {
-            return Err(Error::new(format!(
-                "{} is not an EmbeddingGemma 2 model directory (model {other:?})",
-                config.embeddinggemma_dir.display()
-            )));
-        }
-    };
-    let gemma_full = if is_gemma_full {
-        Some(EmbeddingGemma2Model::from_dir(&gemma_dir)?)
-    } else {
-        None
-    };
-    let gemma_text = match &gemma_full {
-        Some(full) => full.text.clone(),
-        None => EmbeddingGemma2TextModel::from_dir(&gemma_dir)?,
-    };
-    let gemma_tokenizer = EmbeddingGemma2Tokenizer::from_dir(&gemma_dir)?;
 
-    let siglip_dir = ModelDir::load_ram(&config.siglip2_dir)?;
-    let is_siglip_full = match siglip_dir.metadata().model.as_str() {
-        "siglip2_text" => false,
-        "siglip2" => true,
-        other => {
-            return Err(Error::new(format!(
-                "{} is not a SigLIP2 model directory (model {other:?})",
-                config.siglip2_dir.display()
-            )));
+    let gemma = match &config.embeddinggemma_dir {
+        Some(dir_path) => {
+            let dir = ModelDir::load_ram(dir_path)?;
+            let is_full = match dir.metadata().model.as_str() {
+                "embeddinggemma2_text" => false,
+                "embeddinggemma2" => true,
+                other => {
+                    return Err(Error::new(format!(
+                        "{} is not an EmbeddingGemma 2 model directory (model {other:?})",
+                        dir_path.display()
+                    )));
+                }
+            };
+            let full = if is_full {
+                Some(EmbeddingGemma2Model::from_dir(&dir)?)
+            } else {
+                None
+            };
+            let text = match &full {
+                Some(m) => m.text.clone(),
+                None => EmbeddingGemma2TextModel::from_dir(&dir)?,
+            };
+            let tokenizer = EmbeddingGemma2Tokenizer::from_dir(&dir)?;
+            Some(LoadedGemma {
+                dir,
+                tokenizer,
+                text,
+                full,
+            })
         }
+        None => None,
     };
-    let siglip_full = if is_siglip_full {
-        Some(Siglip2Model::from_dir(&siglip_dir)?)
-    } else {
-        None
+
+    let siglip = match &config.siglip2_dir {
+        Some(dir_path) => {
+            let dir = ModelDir::load_ram(dir_path)?;
+            let is_full = match dir.metadata().model.as_str() {
+                "siglip2_text" => false,
+                "siglip2" => true,
+                other => {
+                    return Err(Error::new(format!(
+                        "{} is not a SigLIP2 model directory (model {other:?})",
+                        dir_path.display()
+                    )));
+                }
+            };
+            let full = if is_full {
+                Some(Siglip2Model::from_dir(&dir)?)
+            } else {
+                None
+            };
+            let text = match &full {
+                Some(m) => m.text.clone(),
+                None => Siglip2TextModel::from_dir(&dir)?,
+            };
+            let tokenizer =
+                Siglip2Tokenizer::from_dir(&dir, text.config().max_position_embeddings)?;
+            Some(LoadedSiglip {
+                dir,
+                tokenizer,
+                text,
+                full,
+            })
+        }
+        None => None,
     };
-    let siglip_text = match &siglip_full {
-        Some(full) => full.text.clone(),
-        None => Siglip2TextModel::from_dir(&siglip_dir)?,
-    };
-    let siglip_tokenizer =
-        Siglip2Tokenizer::from_dir(&siglip_dir, siglip_text.config().max_position_embeddings)?;
 
     Ok(ModelSet {
-        gemma_dir,
-        gemma_tokenizer,
-        gemma_text,
-        gemma_full,
-        siglip_dir,
-        siglip_tokenizer,
-        siglip_text,
-        siglip_full,
+        gemma,
+        siglip,
         siglip_seq_len: config.siglip_seq_len,
     })
 }
@@ -3597,30 +3689,44 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         ));
     }
 
-    let gemma_prec = state.models.gemma_dir.metadata().precision.as_str();
-    let gemma_modes = if state.models.gemma_full.is_some() {
-        "text+image+audio"
-    } else {
-        "text"
+    let loaded_openai_models = state.models.loaded_model_ids();
+    let gemma_summary = match &state.models.gemma {
+        Some(g) => {
+            let prec = g.dir.metadata().precision.as_str();
+            let modes = if g.full.is_some() {
+                "text+image+audio"
+            } else {
+                "text"
+            };
+            format!("{prec}({modes})")
+        }
+        None => "disabled".to_owned(),
     };
-    let siglip_prec = state.models.siglip_dir.metadata().precision.as_str();
-    let siglip_modes = if state.models.siglip_full.is_some() {
-        "text+image"
-    } else {
-        "text"
+    let siglip_summary = match &state.models.siglip {
+        Some(s) => {
+            let prec = s.dir.metadata().precision.as_str();
+            let modes = if s.full.is_some() {
+                "text+image"
+            } else {
+                "text"
+            };
+            format!("{prec}({modes},seq={})", config.siglip_seq_len)
+        }
+        None => "disabled".to_owned(),
     };
     info!(
         event = "startup",
         engine = ENGINE_NAME,
         version = crate::VERSION,
         endpoints = %endpoints.join(","),
+        openai_models = %loaded_openai_models.join(","),
         isa = active_isa().as_str(),
         groups = groups.len(),
         threads = total_threads,
         decode_threads,
         numa_replicas,
-        eg2 = %format!("{gemma_prec}({gemma_modes})"),
-        siglip2 = %format!("{siglip_prec}({siglip_modes},seq={})", config.siglip_seq_len),
+        eg2 = %gemma_summary,
+        siglip2 = %siglip_summary,
         max_batch_size = config.max_batch_size,
         batch_window_ms = config.batch_window_ms,
         max_body_mib = config.max_body_bytes / (1024 * 1024),
@@ -3631,6 +3737,36 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         slow_request_ms = config.slow_request_ms,
         stats_interval_secs = config.stats_interval_secs,
     );
+    if let Some(g) = &state.models.gemma {
+        let modes = if g.full.is_some() {
+            "text+image+audio"
+        } else {
+            "text"
+        };
+        info!(
+            event = "model_ready",
+            openai_model = "embeddinggemma-2",
+            precision = g.dir.metadata().precision.as_str(),
+            modalities = modes,
+            dimensions = "128,256,512,768",
+            context_length = g.text.config().max_length,
+        );
+    }
+    if let Some(s) = &state.models.siglip {
+        let modes = if s.full.is_some() {
+            "text+image"
+        } else {
+            "text"
+        };
+        info!(
+            event = "model_ready",
+            openai_model = "siglip2-so400m-patch16-naflex",
+            precision = s.dir.metadata().precision.as_str(),
+            modalities = modes,
+            dimensions = 1152usize,
+            patch_budget = config.siglip_seq_len,
+        );
+    }
 
     let stats_handle = if config.stats_interval_secs > 0 {
         Some(tokio::spawn(periodic_stats_loop(

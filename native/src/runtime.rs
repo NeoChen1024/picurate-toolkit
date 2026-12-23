@@ -1,11 +1,12 @@
 //! Topology-aware worker groups and NUMA/CCD thread pinning for the CPU engine.
 //!
-//! Topology discovery and worker binding use `hwloc2` (libhwloc), grouping physical cores by
-//! `(numa_node, package, l3_domain)` so multi-socket Xeon/EPYC and multi-CCD Ryzen hosts can run
-//! isolated per-domain Rayon pools with NUMA-local first-touched 2 MiB THP weight replicas.
+//! Uses zero-dependency OS-native topology discovery and thread affinity:
+//! - Linux: `/sys/devices/system/cpu` + `/sys/devices/system/node` (respecting `sched_getaffinity`)
+//!   and `libc::sched_setaffinity`.
+//! - Windows: `GetLogicalProcessorInformationEx` and `SetThreadGroupAffinity`.
+//! - Other platforms: portable `available_parallelism` fallback without external C libraries.
 
 use crate::error::{Error, Result};
-use hwloc2::{CpuBindFlags, CpuSet, ObjectType, Topology, TopologyObject};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -63,63 +64,365 @@ impl WorkerGroup {
     }
 }
 
-fn ancestor_index(obj: &TopologyObject, target: ObjectType) -> Option<u32> {
-    let mut cur = obj.parent();
-    while let Some(parent) = cur {
-        if parent.object_type() == target {
-            return Some(parent.logical_index());
-        }
-        cur = parent.parent();
-    }
-    None
-}
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::PhysicalCore;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
 
-pub fn discover_physical_cores() -> Vec<PhysicalCore> {
-    let Some(topology) = Topology::new() else {
-        return Vec::new();
-    };
-    let cores = topology
-        .objects_with_type(&ObjectType::Core)
-        .unwrap_or_default();
-    let mut out: Vec<PhysicalCore> = cores
-        .into_iter()
-        .filter_map(|core| {
-            let cpuset = core.cpuset()?;
-            let cpus: Vec<u32> = cpuset.into_iter().collect();
-            if cpus.is_empty() {
-                return None;
+    fn parse_cpu_list(raw: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for token in raw.trim().split(',') {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
             }
-            let numa_node = core
-                .nodeset()
-                .and_then(|ns| ns.into_iter().next())
-                .unwrap_or(0);
-            let package = ancestor_index(core, ObjectType::Package).unwrap_or(0);
-            let l3_domain = ancestor_index(core, ObjectType::L3Cache).unwrap_or(package);
-            Some(PhysicalCore {
+            if let Some((start, end)) = token.split_once('-') {
+                if let (Ok(lo), Ok(hi)) = (start.trim().parse::<u32>(), end.trim().parse::<u32>()) {
+                    if lo <= hi {
+                        out.extend(lo..=hi);
+                    }
+                }
+            } else if let Ok(cpu) = token.parse::<u32>() {
+                out.push(cpu);
+            }
+        }
+        out
+    }
+
+    fn read_u32_file(path: &Path) -> Option<u32> {
+        fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+    }
+
+    fn process_allowed_cpus() -> Option<BTreeSet<u32>> {
+        let mut set = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set.as_mut_ptr())
+        };
+        if rc != 0 {
+            return None;
+        }
+        let set = unsafe { set.assume_init() };
+        let mut allowed = BTreeSet::new();
+        for cpu in 0..(libc::CPU_SETSIZE as usize) {
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                allowed.insert(cpu as u32);
+            }
+        }
+        if allowed.is_empty() {
+            None
+        } else {
+            Some(allowed)
+        }
+    }
+
+    fn discover_numa_nodes() -> BTreeMap<u32, u32> {
+        let mut map = BTreeMap::new();
+        let Ok(entries) = fs::read_dir("/sys/devices/system/node") else {
+            return map;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(id_str) = name_str.strip_prefix("node") else {
+                continue;
+            };
+            let Ok(node_id) = id_str.parse::<u32>() else {
+                continue;
+            };
+            let cpulist_path = entry.path().join("cpulist");
+            if let Ok(raw) = fs::read_to_string(cpulist_path) {
+                for cpu in parse_cpu_list(&raw) {
+                    map.insert(cpu, node_id);
+                }
+            }
+        }
+        map
+    }
+
+    fn read_l3_key(cpu_dir: &Path, package: u32) -> (u32, u32) {
+        let cache_dir = cpu_dir.join("cache");
+        let Ok(entries) = fs::read_dir(&cache_dir) else {
+            return (0, package);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if read_u32_file(&path.join("level")) != Some(3) {
+                continue;
+            }
+            if let Ok(shared_raw) = fs::read_to_string(path.join("shared_cpu_list")) {
+                if let Some(first_cpu) = parse_cpu_list(&shared_raw).into_iter().min() {
+                    return (1, first_cpu);
+                }
+            }
+            if let Some(cache_id) = read_u32_file(&path.join("id")) {
+                return (2, cache_id);
+            }
+        }
+        (0, package)
+    }
+
+    pub fn discover_physical_cores() -> Vec<PhysicalCore> {
+        let online_raw = match fs::read_to_string("/sys/devices/system/cpu/online") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let online: BTreeSet<u32> = parse_cpu_list(&online_raw).into_iter().collect();
+        if online.is_empty() {
+            return Vec::new();
+        }
+        let allowed = match process_allowed_cpus() {
+            Some(mask) => online.intersection(&mask).copied().collect::<BTreeSet<_>>(),
+            None => online,
+        };
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+
+        let numa_map = discover_numa_nodes();
+        let mut seen_cores: BTreeSet<u32> = BTreeSet::new();
+        let mut l3_key_to_domain: BTreeMap<(u32, u32, u32), u32> = BTreeMap::new();
+        let mut out = Vec::new();
+
+        for &cpu in &allowed {
+            let cpu_dir = Path::new("/sys/devices/system/cpu").join(format!("cpu{cpu}"));
+            let topo_dir = cpu_dir.join("topology");
+            let siblings_raw = fs::read_to_string(topo_dir.join("core_cpus_list"))
+                .or_else(|_| fs::read_to_string(topo_dir.join("thread_siblings_list")));
+            let mut cpus: Vec<u32> = match siblings_raw {
+                Ok(raw) => parse_cpu_list(&raw)
+                    .into_iter()
+                    .filter(|c| allowed.contains(c))
+                    .collect(),
+                Err(_) => vec![cpu],
+            };
+            cpus.sort_unstable();
+            cpus.dedup();
+            if cpus.is_empty() {
+                cpus.push(cpu);
+            }
+            let core_key = cpus[0];
+            if !seen_cores.insert(core_key) {
+                continue;
+            }
+
+            let numa_node = numa_map.get(&core_key).copied().unwrap_or(0);
+            let package = read_u32_file(&topo_dir.join("physical_package_id")).unwrap_or(0);
+            let (l3_kind, l3_tag) = read_l3_key(&cpu_dir, package);
+            let next_domain = l3_key_to_domain.len() as u32;
+            let l3_domain = *l3_key_to_domain
+                .entry((numa_node, l3_kind, l3_tag))
+                .or_insert(next_domain);
+
+            out.push(PhysicalCore {
                 cpus,
                 numa_node,
                 package,
                 l3_domain,
+            });
+        }
+
+        out.sort_by_key(|c| (c.numa_node, c.package, c.l3_domain, c.cpus[0]));
+        out
+    }
+
+    pub fn bind_worker_to_core(cpus: &[u32]) {
+        if cpus.is_empty() {
+            return;
+        }
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut set);
+            let mut added = false;
+            for &cpu in cpus {
+                if (cpu as usize) < (libc::CPU_SETSIZE as usize) {
+                    libc::CPU_SET(cpu as usize, &mut set);
+                    added = true;
+                }
+            }
+            if added {
+                // Non-fatal in restricted containers or cpusets.
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::PhysicalCore;
+    use std::collections::BTreeMap;
+    use windows_sys::Win32::System::SystemInformation::{
+        GROUP_AFFINITY, GetLogicalProcessorInformationEx, RelationAll, RelationCache,
+        RelationNumaNode, RelationProcessorCore, RelationProcessorPackage,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadGroupAffinity};
+
+    fn mask_to_cpus(group: u16, mask: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let bits = usize::BITS as usize;
+        for bit in 0..bits {
+            if (mask & (1usize << bit)) != 0 {
+                out.push((group as u32) * 64 + (bit as u32));
+            }
+        }
+        out
+    }
+
+    pub fn discover_physical_cores() -> Vec<PhysicalCore> {
+        let mut len: u32 = 0;
+        unsafe {
+            GetLogicalProcessorInformationEx(RelationAll, std::ptr::null_mut(), &mut len);
+        }
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationAll,
+                buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                &mut len,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+
+        let mut raw_cores: Vec<Vec<u32>> = Vec::new();
+        let mut numa_map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut package_map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut l3_map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut next_package = 0u32;
+        let mut next_l3 = 0u32;
+
+        let mut offset = 0usize;
+        let total = len as usize;
+        while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= total {
+            let info = unsafe {
+                &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+            };
+            let size = info.Size as usize;
+            if size == 0 || offset + size > total {
+                break;
+            }
+            #[allow(non_upper_case_globals)]
+            match info.Relationship {
+                RelationProcessorCore => {
+                    let proc = unsafe { &info.Anonymous.Processor };
+                    let count = proc.GroupCount as usize;
+                    let mut cpus = Vec::new();
+                    for i in 0..count {
+                        let gm = unsafe { *proc.GroupMask.as_ptr().add(i) };
+                        cpus.extend(mask_to_cpus(gm.Group, gm.Mask));
+                    }
+                    if !cpus.is_empty() {
+                        cpus.sort_unstable();
+                        raw_cores.push(cpus);
+                    }
+                }
+                RelationNumaNode => {
+                    let node = unsafe { &info.Anonymous.NumaNode };
+                    let gm = unsafe { node.Anonymous.GroupMask };
+                    for cpu in mask_to_cpus(gm.Group, gm.Mask) {
+                        numa_map.insert(cpu, node.NodeNumber);
+                    }
+                }
+                RelationProcessorPackage => {
+                    let proc = unsafe { &info.Anonymous.Processor };
+                    let count = proc.GroupCount as usize;
+                    let pkg_id = next_package;
+                    next_package += 1;
+                    for i in 0..count {
+                        let gm = unsafe { *proc.GroupMask.as_ptr().add(i) };
+                        for cpu in mask_to_cpus(gm.Group, gm.Mask) {
+                            package_map.insert(cpu, pkg_id);
+                        }
+                    }
+                }
+                RelationCache => {
+                    let cache = unsafe { &info.Anonymous.Cache };
+                    if cache.Level == 3 {
+                        let l3_id = next_l3;
+                        next_l3 += 1;
+                        let gm = unsafe { cache.Anonymous.GroupMask };
+                        for cpu in mask_to_cpus(gm.Group, gm.Mask) {
+                            l3_map.insert(cpu, l3_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            offset += size;
+        }
+
+        let mut out: Vec<PhysicalCore> = raw_cores
+            .into_iter()
+            .map(|cpus| {
+                let first = cpus[0];
+                let numa_node = numa_map.get(&first).copied().unwrap_or(0);
+                let package = package_map.get(&first).copied().unwrap_or(0);
+                let l3_domain = l3_map.get(&first).copied().unwrap_or(package);
+                PhysicalCore {
+                    cpus,
+                    numa_node,
+                    package,
+                    l3_domain,
+                }
             })
-        })
-        .collect();
-    out.sort_by_key(|c| (c.numa_node, c.package, c.l3_domain, c.cpus[0]));
-    out
+            .collect();
+        out.sort_by_key(|c| (c.numa_node, c.package, c.l3_domain, c.cpus[0]));
+        out
+    }
+
+    pub fn bind_worker_to_core(cpus: &[u32]) {
+        let Some(&first) = cpus.first() else {
+            return;
+        };
+        let group = (first / 64) as u16;
+        let mut mask = 0usize;
+        for &cpu in cpus {
+            if (cpu / 64) as u16 == group {
+                let bit = (cpu % 64) as usize;
+                if bit < (usize::BITS as usize) {
+                    mask |= 1usize << bit;
+                }
+            }
+        }
+        if mask != 0 {
+            let affinity = GROUP_AFFINITY {
+                Mask: mask,
+                Group: group,
+                Reserved: [0; 3],
+            };
+            unsafe {
+                let _ = SetThreadGroupAffinity(GetCurrentThread(), &affinity, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+mod platform {
+    use super::PhysicalCore;
+
+    pub fn discover_physical_cores() -> Vec<PhysicalCore> {
+        Vec::new()
+    }
+
+    pub fn bind_worker_to_core(_cpus: &[u32]) {}
+}
+
+pub fn discover_physical_cores() -> Vec<PhysicalCore> {
+    platform::discover_physical_cores()
 }
 
 fn bind_worker_to_core(cpus: &[u32]) {
-    if cpus.is_empty() {
-        return;
-    }
-    let Some(mut topology) = Topology::new() else {
-        return;
-    };
-    let mut set = CpuSet::new();
-    for &cpu in cpus {
-        set.set(cpu);
-    }
-    // CPUBIND_THREAD binds only this worker thread; failure is non-fatal in restricted cpusets.
-    let _ = topology.set_cpubind(set, CpuBindFlags::CPUBIND_THREAD);
+    platform::bind_worker_to_core(cpus);
 }
 
 fn build_one_group(

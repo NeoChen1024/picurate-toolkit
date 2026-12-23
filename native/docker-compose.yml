@@ -1,0 +1,38 @@
+services:
+  picurate-cpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: picurate-cpu:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./models:/models:ro
+    # Load one model or both. Remove the flag for any model you do not need.
+    command:
+      - serve
+      - --embeddinggemma-dir
+      - /models/embeddinggemma2-int8
+      # - --siglip2-dir
+      # - /models/siglip2-int8
+      # - --siglip-seq-len
+      # - "1024"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --log-format
+      - text
+      - --log-level
+      - info
+      - --slow-request-ms
+      - "2000"
+      - --stats-interval-secs
+      - "60"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
