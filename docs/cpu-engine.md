@@ -200,20 +200,29 @@ The `picurate-cpu serve` daemon runs a four-stage bounded pipeline over TCP, a U
 - Stage 2 enqueues compact text, pre-downscaled image, or pre-extracted Log-Mel audio requests into a lock-free-across-await fair scheduler.
 - Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, enforces `--request-timeout-ms` (`HTTP 504`), and drops disconnected client requests before compute and between image sub-batches.
 
-On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), rejects new work with `HTTP 503`, drains in-flight requests up to `--drain-timeout-ms`, and unlinks any Unix socket file.
+On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), rejects new work with `HTTP 503`, drains in-flight requests up to `--drain-timeout-ms`, emits a shutdown summary, and unlinks any Unix socket file.
+
+Daemon observability and request logging:
+
+- The server writes structured `tracing` events to `stderr` in `text` (default) or flattened JSONL (`--log-format json`).
+- `--log-level` selects `error`, `warn`, `info` (default), or `debug`, and `RUST_LOG` overrides it. At `info`, the server logs startup, `/v1/embeddings` outcomes, rolling stats, draining, and shutdown; probe routes (`/health`, `/readyz`, `/metrics`, `/v1/models`) log at `debug` only.
+- `--log-timestamps` selects `auto` (default), `on`, or `off`. In `auto` mode, the server omits timestamps in `text` logs when `JOURNAL_STREAM` is set under `systemd`.
+- Each `/v1/embeddings` request preserves a valid printable-ASCII `X-Request-Id` header (up to 128 bytes) or assigns a monotonic ID (`r000001`). The server echoes `X-Request-Id` on every response and attaches `Server-Timing` (`decode`, `queue`, `compute`, `total`) on `HTTP 200`.
+- Request logs record model, request kind (`text`, `image`, `audio`, or `multimodal`), counts, stage timings, pure-inference throughput (`tok_per_s` and `img_per_s`), worker group, and coalesced batch size. Logs never include user prompts or raw media payloads.
+- `--slow-request-ms` logs completed requests at `WARN` with `slow=true` when total latency reaches the threshold. Client disconnects log `status=499` (`code="client_cancelled"`). `--stats-interval-secs` emits periodic rolling throughput and queue-peak summaries whenever traffic occurs.
 
 CLI commands (`picurate-cpu`):
 
 - `tokenize --model-dir <dir> --input-file <json> --output <json>`
 - `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
 - `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
-- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
 
 HTTP endpoints:
 
 - `GET /health`: reports daemon status, active ISA, total threads, worker groups, decode threads, NUMA replicas, and live queue/decode gauges.
 - `GET /readyz`: returns `HTTP 200` when accepting traffic and `HTTP 503` when draining or when queue depth permits are exhausted.
-- `GET /metrics`: exposes Prometheus text counters and gauges for requests, downscaled images, preprocessed audios, queue depth, byte budgets, and latency.
+- `GET /metrics`: exposes Prometheus text counters, gauges, per-`(model, kind)` request/sample/token counters, and total-latency and compute-latency histograms (`picurate_cpu_request_duration_seconds` and `picurate_cpu_compute_duration_seconds`).
 - `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-{fp32|w8a8}@{patch_budget}`), dimensions, `image_supported`, `audio_supported`, `max_audio_seconds`, and SigLIP2 logit parameters.
 - `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"text"`, `"image_url"`, `"input_audio"` (`{"data": "<base64>", "format": "wav"}`), and `"audio_url"` (`"data:audio/...;base64,..."`) content parts (freely interleaved on `embeddinggemma-2`), `"encoding_format"` (`"float"` or `"base64"`), and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate-dedupe` and `picurate-curate`).
 

@@ -51,7 +51,7 @@ pub use image::{
 };
 pub use model_dir::{Int8LinearWeight, LinearWeight, ModelDir, ModelMetadata};
 #[cfg(feature = "cli")]
-pub use server::{ServerConfig, serve};
+pub use server::{LogFormat, LogLevel, LogTimestamps, ServerConfig, serve};
 pub use siglip2::{Siglip2TextConfig, Siglip2TextModel};
 pub use siglip2_image::{Siglip2Model, Siglip2VisionConfig, Siglip2VisionModel};
 pub use simd::{ActiveIsa, IsaChoice, active_isa, init_isa};

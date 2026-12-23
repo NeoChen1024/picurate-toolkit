@@ -11,8 +11,8 @@ use picurate_cpu::image::{
 use picurate_cpu::ops::l2_normalize_rows;
 use picurate_cpu::{
     ENGINE_NAME, EmbeddingGemma2Model, EmbeddingGemma2TextModel, EmbeddingGemma2Tokenizer, Error,
-    IsaChoice, ModelDir, Result, ServerConfig, Siglip2Model, Siglip2TextConfig, Siglip2TextModel,
-    Siglip2Tokenizer, VERSION, init_isa, serve,
+    IsaChoice, LogFormat, LogLevel, LogTimestamps, ModelDir, Result, ServerConfig, Siglip2Model,
+    Siglip2TextConfig, Siglip2TextModel, Siglip2Tokenizer, VERSION, init_isa, serve,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -147,6 +147,21 @@ enum Command {
         /// Milliseconds to wait for in-flight requests to drain on SIGINT/SIGTERM
         #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_DRAIN_TIMEOUT_MS)]
         drain_timeout_ms: u64,
+        /// Server log output format: text or json (JSONL)
+        #[arg(long, default_value_t = LogFormat::Text)]
+        log_format: LogFormat,
+        /// Minimum log verbosity: error, warn, info, or debug (overridden by RUST_LOG when set)
+        #[arg(long, default_value_t = LogLevel::Info)]
+        log_level: LogLevel,
+        /// Timestamp display for logs: auto (omits in text mode under systemd journald), on, or off
+        #[arg(long, default_value_t = LogTimestamps::Auto)]
+        log_timestamps: LogTimestamps,
+        /// Log completed 200 requests at WARN with slow=true when total latency reaches this threshold in ms (0 disables)
+        #[arg(long, default_value_t = 0)]
+        slow_request_ms: u64,
+        /// Emit periodic rolling throughput/queue summary every N seconds when traffic occurred (0 disables)
+        #[arg(long, default_value_t = 0)]
+        stats_interval_secs: u64,
     },
 }
 
@@ -977,6 +992,11 @@ fn run() -> Result<()> {
             queue_wait_ms,
             request_timeout_ms,
             drain_timeout_ms,
+            log_format,
+            log_level,
+            log_timestamps,
+            slow_request_ms,
+            stats_interval_secs,
         } => {
             serve(ServerConfig {
                 embeddinggemma_dir,
@@ -1001,6 +1021,11 @@ fn run() -> Result<()> {
                 queue_wait_ms,
                 request_timeout_ms,
                 drain_timeout_ms,
+                log_format,
+                log_level,
+                log_timestamps,
+                slow_request_ms,
+                stats_interval_secs,
             })?;
         }
     }

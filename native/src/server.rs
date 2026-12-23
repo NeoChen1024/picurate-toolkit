@@ -16,14 +16,17 @@ use crate::simd::{IsaChoice, active_isa, init_isa};
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -31,6 +34,8 @@ use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::EnvFilter;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_DECODE_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
@@ -44,6 +49,230 @@ pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 10_000;
 
 /// 4 KiB unit for byte-budget semaphores so `u32` permit counts scale up to 16 TiB without overflow.
 const BYTE_PERMIT_UNIT: usize = 4096;
+
+const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const HEADER_SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
+
+const HIST_BOUNDS_MICROS: [u64; 12] = [
+    5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+    10_000_000, 30_000_000,
+];
+const HIST_BOUNDS_LABELS: [&str; 12] = [
+    "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+}
+
+impl fmt::Display for LogFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LogFormat {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "unsupported --log-format {other:?}; expected text or json"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LogLevel {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(Self::Error),
+            "warn" | "warning" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
+            "debug" => Ok(Self::Debug),
+            other => Err(format!(
+                "unsupported --log-level {other:?}; expected error, warn, info, or debug"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogTimestamps {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl LogTimestamps {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for LogTimestamps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LogTimestamps {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "true" => Ok(Self::On),
+            "off" | "false" => Ok(Self::Off),
+            other => Err(format!(
+                "unsupported --log-timestamps {other:?}; expected auto, on, or off"
+            )),
+        }
+    }
+}
+
+fn init_server_logging(format: LogFormat, level: LogLevel, timestamps: LogTimestamps) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(format!("picurate_cpu={},warn", level.as_str())));
+    let show_ts = match timestamps {
+        LogTimestamps::On => true,
+        LogTimestamps::Off => false,
+        LogTimestamps::Auto => match format {
+            LogFormat::Json => true,
+            LogFormat::Text => std::env::var_os("JOURNAL_STREAM").is_none(),
+        },
+    };
+    let ansi = format == LogFormat::Text && std::io::stderr().is_terminal();
+
+    match (format, show_ts) {
+        (LogFormat::Text, true) => {
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(ansi)
+                .try_init();
+        }
+        (LogFormat::Text, false) => {
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(ansi)
+                .without_time()
+                .try_init();
+        }
+        (LogFormat::Json, true) => {
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .with_target(false)
+                .json()
+                .flatten_event(true)
+                .try_init();
+        }
+        (LogFormat::Json, false) => {
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(filter)
+                .with_target(false)
+                .json()
+                .flatten_event(true)
+                .without_time()
+                .try_init();
+        }
+    }
+}
+
+#[inline]
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+#[inline]
+fn round1(val: f64) -> f64 {
+    (val * 10.0).round() / 10.0
+}
+
+fn sanitize_client_request_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(&HEADER_X_REQUEST_ID)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    if raw.bytes().all(|b| b.is_ascii_graphic()) {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+fn attach_request_id(resp: &mut Response, req_id: &str) {
+    if let Ok(val) = HeaderValue::from_str(req_id) {
+        resp.headers_mut().insert(HEADER_X_REQUEST_ID, val);
+    }
+}
+
+fn attach_server_timing(
+    resp: &mut Response,
+    decode_ms: f64,
+    queue_ms: f64,
+    compute_ms: f64,
+    total_ms: f64,
+) {
+    let header_str = format!(
+        "decode;dur={decode_ms:.2}, queue;dur={queue_ms:.2}, compute;dur={compute_ms:.2}, total;dur={total_ms:.2}"
+    );
+    if let Ok(val) = HeaderValue::from_str(&header_str) {
+        resp.headers_mut().insert(HEADER_SERVER_TIMING, val);
+    }
+}
 
 const GEMMA_DIMENSIONS: [usize; 4] = [128, 256, 512, 768];
 const SIGLIP_DIMENSIONS: [usize; 1] = [1152];
@@ -83,6 +312,11 @@ pub struct ServerConfig {
     pub queue_wait_ms: u64,
     pub request_timeout_ms: u64,
     pub drain_timeout_ms: u64,
+    pub log_format: LogFormat,
+    pub log_level: LogLevel,
+    pub log_timestamps: LogTimestamps,
+    pub slow_request_ms: u64,
+    pub stats_interval_secs: u64,
 }
 
 struct ModelSet {
@@ -110,6 +344,22 @@ impl ModelKind {
             Self::Siglip2 => "siglip2-so400m-patch16-naflex",
         }
     }
+
+    fn short_name(self) -> &'static str {
+        match self {
+            Self::EmbeddingGemma2 => "eg2",
+            Self::Siglip2 => "siglip2",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::EmbeddingGemma2 => 0,
+            Self::Siglip2 => 1,
+        }
+    }
+
+    const ALL: [Self; 2] = [Self::EmbeddingGemma2, Self::Siglip2];
 
     fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -188,6 +438,50 @@ enum EncodingFormat {
     Base64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Text,
+    Image,
+    Audio,
+    Multimodal,
+}
+
+impl RequestKind {
+    const ALL: [Self; 4] = [Self::Text, Self::Image, Self::Audio, Self::Multimodal];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Multimodal => "mm",
+        }
+    }
+
+    fn metric_label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Multimodal => "multimodal",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Text => 0,
+            Self::Image => 1,
+            Self::Audio => 2,
+            Self::Multimodal => 3,
+        }
+    }
+}
+
+#[inline]
+fn model_kind_slot(model: ModelKind, kind: RequestKind) -> usize {
+    model.index() * 4 + kind.index()
+}
+
 struct ParsedRequest {
     model: ModelKind,
     samples: Vec<InputSample>,
@@ -205,6 +499,26 @@ impl ParsedRequest {
 
     fn has_audios(&self) -> bool {
         self.samples.iter().any(InputSample::has_audio)
+    }
+
+    fn has_text(&self) -> bool {
+        self.samples
+            .iter()
+            .flat_map(|s| &s.parts)
+            .any(|p| matches!(p, InputPart::Text(_)))
+    }
+
+    fn kind(&self) -> RequestKind {
+        let img = self.has_images();
+        let aud = self.has_audios();
+        let txt = self.has_text();
+        match (txt, img, aud) {
+            (_, true, true) => RequestKind::Multimodal,
+            (true, true, false) | (true, false, true) => RequestKind::Multimodal,
+            (false, true, false) => RequestKind::Image,
+            (false, false, true) => RequestKind::Audio,
+            _ => RequestKind::Text,
+        }
     }
 
     fn image_count(&self) -> usize {
@@ -242,13 +556,69 @@ struct ComputedEmbeddings {
     dimensions: usize,
     prompt_tokens: usize,
     encoding_format: EncodingFormat,
+    worker_group: usize,
+    batch_samples: usize,
+    queue_micros: u64,
+    compute_micros: u64,
 }
 
-#[derive(Default)]
+struct LatencyHistogram {
+    buckets: [AtomicU64; 13],
+    sum_micros: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_micros: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LatencyHistogram {
+    fn observe_micros(&self, micros: u64) {
+        let mut idx = HIST_BOUNDS_MICROS.len();
+        for (i, &bound) in HIST_BOUNDS_MICROS.iter().enumerate() {
+            if micros <= bound {
+                idx = i;
+                break;
+            }
+        }
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render_prometheus(&self, out: &mut String, metric_name: &str) {
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "# TYPE {metric_name} histogram");
+        let mut cumulative = 0u64;
+        for (i, label) in HIST_BOUNDS_LABELS.iter().enumerate() {
+            cumulative += self.buckets[i].load(Ordering::Relaxed);
+            let _ = writeln!(out, "{metric_name}_bucket{{le=\"{label}\"}} {cumulative}");
+        }
+        cumulative += self.buckets[HIST_BOUNDS_MICROS.len()].load(Ordering::Relaxed);
+        let _ = writeln!(out, "{metric_name}_bucket{{le=\"+Inf\"}} {cumulative}");
+        let sum_secs = self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let _ = writeln!(out, "{metric_name}_sum {sum_secs:.6}");
+        let _ = writeln!(
+            out,
+            "{metric_name}_count {}",
+            self.count.load(Ordering::Relaxed)
+        );
+    }
+}
+
 struct ServerMetrics {
+    next_req_id: AtomicU64,
     queued_requests: AtomicUsize,
+    queue_depth_peak: AtomicUsize,
     queued_bytes: AtomicUsize,
     decode_bytes: AtomicUsize,
+    decode_bytes_peak: AtomicUsize,
     in_flight_requests: AtomicUsize,
     requests_ok: AtomicU64,
     requests_bad_request: AtomicU64,
@@ -259,8 +629,54 @@ struct ServerMetrics {
     requests_internal_error: AtomicU64,
     images_downscaled: AtomicU64,
     audios_preprocessed: AtomicU64,
-    latency_micros_sum: AtomicU64,
-    latency_count: AtomicU64,
+    total_samples: AtomicU64,
+    total_tokens: AtomicU64,
+    requests_by_model_kind: [AtomicU64; 8],
+    samples_by_model_kind: [AtomicU64; 8],
+    tokens_by_model_kind: [AtomicU64; 8],
+    request_duration_hist: LatencyHistogram,
+    compute_duration_hist: LatencyHistogram,
+}
+
+impl Default for ServerMetrics {
+    fn default() -> Self {
+        Self {
+            next_req_id: AtomicU64::new(0),
+            queued_requests: AtomicUsize::new(0),
+            queue_depth_peak: AtomicUsize::new(0),
+            queued_bytes: AtomicUsize::new(0),
+            decode_bytes: AtomicUsize::new(0),
+            decode_bytes_peak: AtomicUsize::new(0),
+            in_flight_requests: AtomicUsize::new(0),
+            requests_ok: AtomicU64::new(0),
+            requests_bad_request: AtomicU64::new(0),
+            requests_overloaded: AtomicU64::new(0),
+            requests_draining: AtomicU64::new(0),
+            requests_timed_out: AtomicU64::new(0),
+            requests_cancelled: AtomicU64::new(0),
+            requests_internal_error: AtomicU64::new(0),
+            images_downscaled: AtomicU64::new(0),
+            audios_preprocessed: AtomicU64::new(0),
+            total_samples: AtomicU64::new(0),
+            total_tokens: AtomicU64::new(0),
+            requests_by_model_kind: std::array::from_fn(|_| AtomicU64::new(0)),
+            samples_by_model_kind: std::array::from_fn(|_| AtomicU64::new(0)),
+            tokens_by_model_kind: std::array::from_fn(|_| AtomicU64::new(0)),
+            request_duration_hist: LatencyHistogram::default(),
+            compute_duration_hist: LatencyHistogram::default(),
+        }
+    }
+}
+
+impl ServerMetrics {
+    fn record_cancel_once(&self, flag: &AtomicBool) -> bool {
+        if !flag.swap(true, Ordering::AcqRel) {
+            self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct InFlightGuard {
@@ -304,7 +720,8 @@ impl QueueTicket {
         metrics: Arc<ServerMetrics>,
         tracked_bytes: usize,
     ) -> Self {
-        metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
+        let new_q = metrics.queued_requests.fetch_add(1, Ordering::Relaxed) + 1;
+        metrics.queue_depth_peak.fetch_max(new_q, Ordering::Relaxed);
         metrics
             .queued_bytes
             .fetch_add(tracked_bytes, Ordering::Relaxed);
@@ -338,9 +755,13 @@ impl DecodeBufferGuard {
         metrics: Arc<ServerMetrics>,
         tracked_bytes: usize,
     ) -> Self {
-        metrics
+        let new_dec = metrics
             .decode_bytes
-            .fetch_add(tracked_bytes, Ordering::Relaxed);
+            .fetch_add(tracked_bytes, Ordering::Relaxed)
+            + tracked_bytes;
+        metrics
+            .decode_bytes_peak
+            .fetch_max(new_dec, Ordering::Relaxed);
         Self {
             _permit: permit,
             metrics,
@@ -359,7 +780,9 @@ impl Drop for DecodeBufferGuard {
 
 struct PendingRequest {
     request: ParsedRequest,
+    enqueued_at: Instant,
     deadline: Option<Instant>,
+    cancelled_flag: Arc<AtomicBool>,
     _ticket: QueueTicket,
     response: oneshot::Sender<std::result::Result<ComputedEmbeddings, ApiError>>,
 }
@@ -577,6 +1000,7 @@ struct AppState {
     max_samples_per_request: usize,
     queue_wait_ms: u64,
     request_timeout_ms: u64,
+    slow_request_ms: u64,
 }
 
 struct ApiError {
@@ -1360,6 +1784,10 @@ fn compute_text_batch(
                     dimensions: request.dimensions,
                     prompt_tokens,
                     encoding_format: request.encoding_format,
+                    worker_group: 0,
+                    batch_samples: 0,
+                    queue_micros: 0,
+                    compute_micros: 0,
                 });
             }
             Ok(results)
@@ -1401,6 +1829,10 @@ fn compute_text_batch(
                     dimensions: request.dimensions,
                     prompt_tokens,
                     encoding_format: request.encoding_format,
+                    worker_group: 0,
+                    batch_samples: 0,
+                    queue_micros: 0,
+                    compute_micros: 0,
                 });
             }
             Ok(results)
@@ -1812,14 +2244,257 @@ async fn decode_and_preprocess_request_media(
     Ok(())
 }
 
-async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+struct RequestAuditGuard {
+    state: Arc<AppState>,
+    req_id: String,
+    started_at: Instant,
+    model: Option<ModelKind>,
+    kind: Option<RequestKind>,
+    samples: usize,
+    images: usize,
+    audios: usize,
+    decode_ms: f64,
+    cancelled_flag: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl RequestAuditGuard {
+    fn new(state: Arc<AppState>, req_id: String, started_at: Instant) -> Self {
+        Self {
+            state,
+            req_id,
+            started_at,
+            model: None,
+            kind: None,
+            samples: 0,
+            images: 0,
+            audios: 0,
+            decode_ms: 0.0,
+            cancelled_flag: Arc::new(AtomicBool::new(false)),
+            finished: false,
+        }
+    }
+
+    fn set_parsed(&mut self, req: &ParsedRequest) {
+        self.model = Some(req.model);
+        self.kind = Some(req.kind());
+        self.samples = req.samples.len();
+        self.images = req.image_count();
+        self.audios = req.audio_count();
+    }
+
+    fn finish_error(mut self, err: ApiError) -> Response {
+        self.finished = true;
+        let status = err.status.as_u16();
+        let code = err.code.as_deref().unwrap_or(err.error_type);
+        let msg = err.message.clone();
+        let total_ms = round2(self.started_at.elapsed().as_secs_f64() * 1000.0);
+        let decode_ms = round2(self.decode_ms);
+        let model = self.model.map_or("unknown", ModelKind::short_name);
+        let kind = self.kind.map_or("unknown", RequestKind::as_str);
+        if status >= 500 && status != 503 && status != 504 {
+            error!(
+                event = "request",
+                req = %self.req_id,
+                status,
+                model,
+                kind,
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                total_ms,
+                decode_ms,
+                code,
+                msg = %msg,
+            );
+        } else {
+            warn!(
+                event = "request",
+                req = %self.req_id,
+                status,
+                model,
+                kind,
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                total_ms,
+                decode_ms,
+                code,
+                msg = %msg,
+            );
+        }
+        let mut resp = err.into_response();
+        attach_request_id(&mut resp, &self.req_id);
+        resp
+    }
+
+    fn finish_ok(mut self, computed: ComputedEmbeddings) -> Response {
+        self.finished = true;
+        let total_micros = u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let total_ms = total_micros as f64 / 1000.0;
+        let decode_ms = self.decode_ms;
+        let queue_ms = computed.queue_micros as f64 / 1000.0;
+        let compute_ms = computed.compute_micros as f64 / 1000.0;
+        let tokens = computed.prompt_tokens;
+        let wg = computed.worker_group;
+        let batch_samples = computed.batch_samples;
+        let model_kind = self.model.unwrap_or(ModelKind::EmbeddingGemma2);
+        let req_kind = self.kind.unwrap_or(RequestKind::Text);
+
+        let m = &self.state.metrics;
+        m.requests_ok.fetch_add(1, Ordering::Relaxed);
+        m.total_samples
+            .fetch_add(self.samples as u64, Ordering::Relaxed);
+        m.total_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
+        let slot = model_kind_slot(model_kind, req_kind);
+        m.requests_by_model_kind[slot].fetch_add(1, Ordering::Relaxed);
+        m.samples_by_model_kind[slot].fetch_add(self.samples as u64, Ordering::Relaxed);
+        m.tokens_by_model_kind[slot].fetch_add(tokens as u64, Ordering::Relaxed);
+        m.request_duration_hist.observe_micros(total_micros);
+        m.compute_duration_hist
+            .observe_micros(computed.compute_micros);
+
+        let compute_secs = computed.compute_micros as f64 / 1_000_000.0;
+        let tok_per_s = if compute_secs > 0.0 {
+            round1(tokens as f64 / compute_secs)
+        } else {
+            0.0
+        };
+        let img_per_s = if self.images > 0 && compute_secs > 0.0 {
+            Some(round2(self.images as f64 / compute_secs))
+        } else {
+            None
+        };
+        let is_slow = self.state.slow_request_ms > 0
+            && total_micros >= self.state.slow_request_ms.saturating_mul(1000);
+
+        match (is_slow, img_per_s) {
+            (true, Some(ips)) => warn!(
+                event = "request",
+                slow = true,
+                req = %self.req_id,
+                status = 200u16,
+                model = model_kind.short_name(),
+                kind = req_kind.as_str(),
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                tokens,
+                total_ms = round2(total_ms),
+                decode_ms = round2(decode_ms),
+                queue_ms = round2(queue_ms),
+                compute_ms = round2(compute_ms),
+                wg,
+                batch = batch_samples,
+                tok_per_s,
+                img_per_s = ips,
+            ),
+            (true, None) => warn!(
+                event = "request",
+                slow = true,
+                req = %self.req_id,
+                status = 200u16,
+                model = model_kind.short_name(),
+                kind = req_kind.as_str(),
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                tokens,
+                total_ms = round2(total_ms),
+                decode_ms = round2(decode_ms),
+                queue_ms = round2(queue_ms),
+                compute_ms = round2(compute_ms),
+                wg,
+                batch = batch_samples,
+                tok_per_s,
+            ),
+            (false, Some(ips)) => info!(
+                event = "request",
+                req = %self.req_id,
+                status = 200u16,
+                model = model_kind.short_name(),
+                kind = req_kind.as_str(),
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                tokens,
+                total_ms = round2(total_ms),
+                decode_ms = round2(decode_ms),
+                queue_ms = round2(queue_ms),
+                compute_ms = round2(compute_ms),
+                wg,
+                batch = batch_samples,
+                tok_per_s,
+                img_per_s = ips,
+            ),
+            (false, None) => info!(
+                event = "request",
+                req = %self.req_id,
+                status = 200u16,
+                model = model_kind.short_name(),
+                kind = req_kind.as_str(),
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                tokens,
+                total_ms = round2(total_ms),
+                decode_ms = round2(decode_ms),
+                queue_ms = round2(queue_ms),
+                compute_ms = round2(compute_ms),
+                wg,
+                batch = batch_samples,
+                tok_per_s,
+            ),
+        }
+
+        let mut resp = embeddings_response(computed);
+        attach_request_id(&mut resp, &self.req_id);
+        attach_server_timing(&mut resp, decode_ms, queue_ms, compute_ms, total_ms);
+        resp
+    }
+}
+
+impl Drop for RequestAuditGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.state.metrics.record_cancel_once(&self.cancelled_flag);
+            let total_ms = round2(self.started_at.elapsed().as_secs_f64() * 1000.0);
+            let decode_ms = round2(self.decode_ms);
+            warn!(
+                event = "request",
+                req = %self.req_id,
+                status = 499u16,
+                model = self.model.map_or("unknown", ModelKind::short_name),
+                kind = self.kind.map_or("unknown", RequestKind::as_str),
+                samples = self.samples,
+                images = self.images,
+                audios = self.audios,
+                total_ms,
+                decode_ms,
+                code = "client_cancelled",
+            );
+        }
+    }
+}
+
+async fn embeddings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let started_at = Instant::now();
+    let req_id = sanitize_client_request_id(&headers).unwrap_or_else(|| {
+        let seq = state.metrics.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("r{seq:06}")
+    });
+    let mut audit = RequestAuditGuard::new(state.clone(), req_id, started_at);
+
     if state.draining.load(Ordering::Acquire) {
         state
             .metrics
             .requests_draining
             .fetch_add(1, Ordering::Relaxed);
-        return ApiError::draining().into_response();
+        return audit.finish_error(ApiError::draining());
     }
     let _in_flight = InFlightGuard::enter(state.clone());
     let deadline = (state.request_timeout_ms > 0)
@@ -1832,8 +2507,10 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
                 .metrics
                 .requests_bad_request
                 .fetch_add(1, Ordering::Relaxed);
-            return ApiError::bad_request(format!("invalid JSON body: {error}"), None)
-                .into_response();
+            return audit.finish_error(ApiError::bad_request(
+                format!("invalid JSON body: {error}"),
+                None,
+            ));
         }
     };
     drop(body);
@@ -1849,9 +2526,10 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
                 .metrics
                 .requests_bad_request
                 .fetch_add(1, Ordering::Relaxed);
-            return error.into_response();
+            return audit.finish_error(error);
         }
     };
+    audit.set_parsed(&request);
 
     // Stage 0: Reserve queue depth + post-downscale byte permits before spending decode CPU.
     let est_queued_bytes =
@@ -1885,12 +2563,14 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            return error.into_response();
+            return audit.finish_error(error);
         }
     };
 
     // Stage 1: Bounded decode + immediate downscale/Log-Mel extraction.
+    let decode_started = Instant::now();
     if let Err(error) = decode_and_preprocess_request_media(&state, &mut request, deadline).await {
+        audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
         match error.status {
             StatusCode::GATEWAY_TIMEOUT => {
                 state
@@ -1911,8 +2591,13 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        return error.into_response();
+        return audit.finish_error(error);
     }
+    audit.decode_ms = if request.has_images() || request.has_audios() {
+        decode_started.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
 
     // Stage 2: Enqueue compact request into fair lock-free-across-await WorkerGroup scheduler.
     let text_only = text_only_strings(&request.samples).is_some();
@@ -1922,7 +2607,9 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         text_only,
         PendingRequest {
             request,
+            enqueued_at: Instant::now(),
             deadline,
+            cancelled_flag: audit.cancelled_flag.clone(),
             _ticket: ticket,
             response: response_tx,
         },
@@ -1931,7 +2618,7 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
             .metrics
             .requests_draining
             .fetch_add(1, Ordering::Relaxed);
-        return ApiError::draining().into_response();
+        return audit.finish_error(ApiError::draining());
     }
 
     let wait_res = if let Some(dl) = deadline {
@@ -1943,7 +2630,7 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
                     .metrics
                     .requests_timed_out
                     .fetch_add(1, Ordering::Relaxed);
-                return ApiError::gateway_timeout("request timed out").into_response();
+                return audit.finish_error(ApiError::gateway_timeout("request timed out"));
             }
         }
     } else {
@@ -1951,16 +2638,7 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
     };
 
     match wait_res {
-        Ok(Ok(computed)) => {
-            state.metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-            let micros = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-            state
-                .metrics
-                .latency_micros_sum
-                .fetch_add(micros, Ordering::Relaxed);
-            state.metrics.latency_count.fetch_add(1, Ordering::Relaxed);
-            embeddings_response(computed)
-        }
+        Ok(Ok(computed)) => audit.finish_ok(computed),
         Ok(Err(error)) => {
             match error.status {
                 StatusCode::GATEWAY_TIMEOUT => {
@@ -1982,20 +2660,21 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
                         .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            error.into_response()
+            audit.finish_error(error)
         }
         Err(_) => {
             state
                 .metrics
                 .requests_internal_error
                 .fetch_add(1, Ordering::Relaxed);
-            ApiError::internal("inference worker dropped the response").into_response()
+            audit.finish_error(ApiError::internal("inference worker dropped the response"))
         }
     }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let draining = state.draining.load(Ordering::Acquire);
+    debug!(event = "probe", path = "/health", status = 200u16, draining);
     Json(json!({
         "status": if draining { "draining" } else { "ok" },
         "models": ["embeddinggemma-2", "siglip2-so400m-patch16-naflex"],
@@ -2018,6 +2697,12 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     if state.draining.load(Ordering::Acquire) {
+        debug!(
+            event = "probe",
+            path = "/readyz",
+            status = 503u16,
+            reason = "draining"
+        );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "status": "draining" })),
@@ -2025,20 +2710,29 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     }
     if state.queue_depth_sem.available_permits() == 0 {
+        debug!(
+            event = "probe",
+            path = "/readyz",
+            status = 503u16,
+            reason = "overloaded"
+        );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "status": "overloaded" })),
         )
             .into_response();
     }
+    debug!(event = "probe", path = "/readyz", status = 200u16);
     (StatusCode::OK, Json(json!({ "status": "ready" }))).into_response()
 }
 
 async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
+    use std::fmt::Write as _;
+    debug!(event = "probe", path = "/metrics", status = 200u16);
     let m = &state.metrics;
     let draining = state.draining.load(Ordering::Acquire);
     let ready = !draining && state.queue_depth_sem.available_permits() > 0;
-    let body = format!(
+    let mut body = format!(
         "# TYPE picurate_cpu_up gauge\n\
          picurate_cpu_up 1\n\
          # TYPE picurate_cpu_ready gauge\n\
@@ -2072,11 +2766,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
          picurate_cpu_requests_total{{status=\"draining\"}} {}\n\
          picurate_cpu_requests_total{{status=\"timeout\"}} {}\n\
          picurate_cpu_requests_total{{status=\"cancelled\"}} {}\n\
-         picurate_cpu_requests_total{{status=\"error\"}} {}\n\
-         # TYPE picurate_cpu_request_duration_seconds_sum counter\n\
-         picurate_cpu_request_duration_seconds_sum {:.6}\n\
-         # TYPE picurate_cpu_request_duration_seconds_count counter\n\
-         picurate_cpu_request_duration_seconds_count {}\n",
+         picurate_cpu_requests_total{{status=\"error\"}} {}\n",
         usize::from(ready),
         state.worker_group_count,
         state.total_threads,
@@ -2096,9 +2786,47 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         m.requests_timed_out.load(Ordering::Relaxed),
         m.requests_cancelled.load(Ordering::Relaxed),
         m.requests_internal_error.load(Ordering::Relaxed),
-        m.latency_micros_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-        m.latency_count.load(Ordering::Relaxed),
     );
+    let _ = writeln!(body, "# TYPE picurate_cpu_requests_by_model_total counter");
+    for model in ModelKind::ALL {
+        for kind in RequestKind::ALL {
+            let v = m.requests_by_model_kind[model_kind_slot(model, kind)].load(Ordering::Relaxed);
+            let _ = writeln!(
+                body,
+                "picurate_cpu_requests_by_model_total{{model=\"{}\",kind=\"{}\"}} {v}",
+                model.id(),
+                kind.metric_label()
+            );
+        }
+    }
+    let _ = writeln!(body, "# TYPE picurate_cpu_samples_total counter");
+    for model in ModelKind::ALL {
+        for kind in RequestKind::ALL {
+            let v = m.samples_by_model_kind[model_kind_slot(model, kind)].load(Ordering::Relaxed);
+            let _ = writeln!(
+                body,
+                "picurate_cpu_samples_total{{model=\"{}\",kind=\"{}\"}} {v}",
+                model.id(),
+                kind.metric_label()
+            );
+        }
+    }
+    let _ = writeln!(body, "# TYPE picurate_cpu_tokens_total counter");
+    for model in ModelKind::ALL {
+        for kind in RequestKind::ALL {
+            let v = m.tokens_by_model_kind[model_kind_slot(model, kind)].load(Ordering::Relaxed);
+            let _ = writeln!(
+                body,
+                "picurate_cpu_tokens_total{{model=\"{}\",kind=\"{}\"}} {v}",
+                model.id(),
+                kind.metric_label()
+            );
+        }
+    }
+    m.request_duration_hist
+        .render_prometheus(&mut body, "picurate_cpu_request_duration_seconds");
+    m.compute_duration_hist
+        .render_prometheus(&mut body, "picurate_cpu_compute_duration_seconds");
     (
         StatusCode::OK,
         [(
@@ -2111,6 +2839,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
+    debug!(event = "probe", path = "/v1/models", status = 200u16);
     let models = &state.models;
     let gemma_meta = models.gemma_dir.metadata();
     let siglip_meta = models.siglip_dir.metadata();
@@ -2228,7 +2957,7 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
 
 fn check_live_request(pending: PendingRequest, metrics: &ServerMetrics) -> Option<PendingRequest> {
     if pending.response.is_closed() {
-        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+        metrics.record_cancel_once(&pending.cancelled_flag);
         return None;
     }
     if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -2318,14 +3047,25 @@ async fn group_worker_loop(
                     );
                 }
 
+                let compute_started = Instant::now();
                 let mut requests = Vec::with_capacity(batch.len());
+                let mut queue_micros_list = Vec::with_capacity(batch.len());
                 let mut tickets = Vec::with_capacity(batch.len());
                 let mut senders = Vec::with_capacity(batch.len());
                 for p in batch {
+                    let q_us = u64::try_from(
+                        compute_started
+                            .saturating_duration_since(p.enqueued_at)
+                            .as_micros(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    queue_micros_list.push(q_us);
                     requests.push(p.request);
                     tickets.push(p._ticket);
                     senders.push(p.response);
                 }
+                let wg_id = group.id();
+                let batch_samples = samples;
                 let wg = group.clone();
                 let worker_models = models.clone();
                 let result = tokio::task::spawn_blocking(move || {
@@ -2334,11 +3074,22 @@ async fn group_worker_loop(
                     })
                 })
                 .await;
+                let compute_micros =
+                    u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 drop(tickets);
                 match result {
                     Ok(results) => {
-                        for (sender, res) in senders.into_iter().zip(results) {
-                            let _ = sender.send(res);
+                        for ((sender, q_us), res) in
+                            senders.into_iter().zip(queue_micros_list).zip(results)
+                        {
+                            let enriched = res.map(|mut c| {
+                                c.worker_group = wg_id;
+                                c.batch_samples = batch_samples;
+                                c.queue_micros = q_us;
+                                c.compute_micros = compute_micros;
+                                c
+                            });
+                            let _ = sender.send(enriched);
                         }
                     }
                     Err(error) => {
@@ -2352,11 +3103,22 @@ async fn group_worker_loop(
             WorkItem::Heavy(pending) => {
                 let PendingRequest {
                     request,
+                    enqueued_at,
                     deadline,
+                    cancelled_flag,
                     _ticket,
                     response,
                 } = pending;
+                let wg_id = group.id();
                 if text_only_strings(&request.samples).is_some() {
+                    let compute_started = Instant::now();
+                    let queue_micros = u64::try_from(
+                        compute_started
+                            .saturating_duration_since(enqueued_at)
+                            .as_micros(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let batch_samples = request.samples.len();
                     let wg = group.clone();
                     let worker_models = models.clone();
                     let model_kind = request.model;
@@ -2371,8 +3133,17 @@ async fn group_worker_loop(
                         })
                     })
                     .await;
+                    let compute_micros =
+                        u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                     let res = match result {
-                        Ok(r) => r,
+                        Ok(Ok(mut c)) => {
+                            c.worker_group = wg_id;
+                            c.batch_samples = batch_samples;
+                            c.queue_micros = queue_micros;
+                            c.compute_micros = compute_micros;
+                            Ok(c)
+                        }
+                        Ok(Err(e)) => Err(e),
                         Err(e) => Err(ApiError::internal(format!("inference worker failed: {e}"))),
                     };
                     let _ = response.send(res);
@@ -2388,13 +3159,20 @@ async fn group_worker_loop(
                 let max_soft_tokens = request.max_soft_tokens;
                 let prompt = request.prompt.clone();
 
+                let compute_started = Instant::now();
+                let queue_micros = u64::try_from(
+                    compute_started
+                        .saturating_duration_since(enqueued_at)
+                        .as_micros(),
+                )
+                .unwrap_or(u64::MAX);
                 let mut all_vectors = Vec::with_capacity(total_samples * dimensions);
                 let mut total_tokens = 0usize;
                 let mut abort_outcome: Option<Option<ApiError>> = None;
 
                 for chunk in request.samples.chunks(chunk_cap) {
                     if response.is_closed() {
-                        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                        metrics.record_cancel_once(&cancelled_flag);
                         abort_outcome = Some(None);
                         break;
                     }
@@ -2439,6 +3217,8 @@ async fn group_worker_loop(
                         }
                     }
                 }
+                let compute_micros =
+                    u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 drop(_ticket);
                 match abort_outcome {
                     None => {
@@ -2449,6 +3229,10 @@ async fn group_worker_loop(
                             dimensions,
                             prompt_tokens: total_tokens,
                             encoding_format,
+                            worker_group: wg_id,
+                            batch_samples: total_samples,
+                            queue_micros,
+                            compute_micros,
                         }));
                     }
                     Some(Some(err)) => {
@@ -2546,6 +3330,7 @@ pub fn serve(config: ServerConfig) -> Result<()> {
         ));
     }
 
+    init_server_logging(config.log_format, config.log_level, config.log_timestamps);
     init_isa(config.isa)?;
     let _ = crate::runtime::init_groups(config.threads, config.worker_groups)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2557,7 +3342,103 @@ pub fn serve(config: ServerConfig) -> Result<()> {
     res
 }
 
+async fn periodic_stats_loop(
+    state: Arc<AppState>,
+    interval_secs: u64,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // consume immediate initial tick
+
+    let m = &state.metrics;
+    let mut prev_ok = 0u64;
+    let mut prev_err = 0u64;
+    let mut prev_samples = 0u64;
+    let mut prev_tokens = 0u64;
+    let mut prev_req_us = 0u64;
+    let mut prev_comp_us = 0u64;
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let ok = m.requests_ok.load(Ordering::Relaxed);
+                let err = m.requests_bad_request.load(Ordering::Relaxed)
+                    + m.requests_overloaded.load(Ordering::Relaxed)
+                    + m.requests_draining.load(Ordering::Relaxed)
+                    + m.requests_timed_out.load(Ordering::Relaxed)
+                    + m.requests_cancelled.load(Ordering::Relaxed)
+                    + m.requests_internal_error.load(Ordering::Relaxed);
+                let samples = m.total_samples.load(Ordering::Relaxed);
+                let tokens = m.total_tokens.load(Ordering::Relaxed);
+                let req_us = m.request_duration_hist.sum_micros.load(Ordering::Relaxed);
+                let comp_us = m.compute_duration_hist.sum_micros.load(Ordering::Relaxed);
+
+                let d_ok = ok.saturating_sub(prev_ok);
+                let d_err = err.saturating_sub(prev_err);
+                let d_total = d_ok + d_err;
+                let d_samples = samples.saturating_sub(prev_samples);
+                let d_tokens = tokens.saturating_sub(prev_tokens);
+                let d_req_us = req_us.saturating_sub(prev_req_us);
+                let d_comp_us = comp_us.saturating_sub(prev_comp_us);
+
+                let q_now = m.queued_requests.load(Ordering::Relaxed);
+                let q_peak = m.queue_depth_peak.swap(q_now, Ordering::Relaxed).max(q_now);
+                let dec_now = m.decode_bytes.load(Ordering::Relaxed);
+                let dec_peak = m.decode_bytes_peak.swap(dec_now, Ordering::Relaxed).max(dec_now);
+
+                prev_ok = ok;
+                prev_err = err;
+                prev_samples = samples;
+                prev_tokens = tokens;
+                prev_req_us = req_us;
+                prev_comp_us = comp_us;
+
+                if d_total == 0 {
+                    continue;
+                }
+                let qps = round2(d_total as f64 / interval_secs as f64);
+                let tok_per_s = if d_comp_us > 0 {
+                    round1(d_tokens as f64 / (d_comp_us as f64 / 1_000_000.0))
+                } else {
+                    0.0
+                };
+                let avg_total_ms = if d_ok > 0 {
+                    round2(d_req_us as f64 / d_ok as f64 / 1000.0)
+                } else {
+                    0.0
+                };
+                let avg_compute_ms = if d_ok > 0 {
+                    round2(d_comp_us as f64 / d_ok as f64 / 1000.0)
+                } else {
+                    0.0
+                };
+                info!(
+                    event = "stats",
+                    window_secs = interval_secs,
+                    requests = d_total,
+                    ok = d_ok,
+                    errors = d_err,
+                    qps,
+                    samples = d_samples,
+                    tokens = d_tokens,
+                    tok_per_s,
+                    avg_total_ms,
+                    avg_compute_ms,
+                    queue_depth = q_now,
+                    queue_peak = q_peak,
+                    decode_peak_mib = round1(dec_peak as f64 / (1024.0 * 1024.0)),
+                );
+            }
+            _ = shutdown_rx.changed() => {
+                break;
+            }
+        }
+    }
+}
+
 async fn serve_async(config: ServerConfig) -> Result<()> {
+    let server_started = Instant::now();
     let groups = crate::runtime::groups();
     if groups.is_empty() {
         return Err(Error::new("no worker groups initialized"));
@@ -2643,6 +3524,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         max_samples_per_request: config.max_samples_per_request,
         queue_wait_ms: config.queue_wait_ms,
         request_timeout_ms: config.request_timeout_ms,
+        slow_request_ms: config.slow_request_ms,
     });
 
     let app = Router::new()
@@ -2665,18 +3547,12 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     });
 
     let mut server_tasks = Vec::new();
+    let mut endpoints = Vec::new();
 
     if !config.host.is_empty() && config.port > 0 {
         let address = format!("{}:{}", config.host, config.port);
         let listener = TcpListener::bind(&address).await?;
-        eprintln!(
-            "{ENGINE_NAME} listening on http://{address} (isa={}, groups={}, threads={}, decode_threads={}, numa_replicas={})",
-            active_isa().as_str(),
-            groups.len(),
-            total_threads,
-            decode_threads,
-            numa_replicas
-        );
+        endpoints.push(format!("http://{address}"));
         let tcp_app = app.clone();
         let mut rx = shutdown_rx.clone();
         server_tasks.push(tokio::spawn(async move {
@@ -2699,14 +3575,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         let listener = UnixListener::bind(uds_path)?;
-        eprintln!(
-            "{ENGINE_NAME} listening on unix://{} (isa={}, groups={}, threads={}, decode_threads={})",
-            uds_path.display(),
-            active_isa().as_str(),
-            groups.len(),
-            total_threads,
-            decode_threads
-        );
+        endpoints.push(format!("unix://{}", uds_path.display()));
         let uds_app = app.clone();
         let mut rx = shutdown_rx.clone();
         server_tasks.push(tokio::spawn(async move {
@@ -2728,11 +3597,61 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         ));
     }
 
+    let gemma_prec = state.models.gemma_dir.metadata().precision.as_str();
+    let gemma_modes = if state.models.gemma_full.is_some() {
+        "text+image+audio"
+    } else {
+        "text"
+    };
+    let siglip_prec = state.models.siglip_dir.metadata().precision.as_str();
+    let siglip_modes = if state.models.siglip_full.is_some() {
+        "text+image"
+    } else {
+        "text"
+    };
+    info!(
+        event = "startup",
+        engine = ENGINE_NAME,
+        version = crate::VERSION,
+        endpoints = %endpoints.join(","),
+        isa = active_isa().as_str(),
+        groups = groups.len(),
+        threads = total_threads,
+        decode_threads,
+        numa_replicas,
+        eg2 = %format!("{gemma_prec}({gemma_modes})"),
+        siglip2 = %format!("{siglip_prec}({siglip_modes},seq={})", config.siglip_seq_len),
+        max_batch_size = config.max_batch_size,
+        batch_window_ms = config.batch_window_ms,
+        max_body_mib = config.max_body_bytes / (1024 * 1024),
+        max_queue_depth = config.max_queue_depth,
+        max_queued_mib = config.max_queued_bytes / (1024 * 1024),
+        max_decode_mib = config.max_decode_buffer_bytes / (1024 * 1024),
+        request_timeout_ms = config.request_timeout_ms,
+        slow_request_ms = config.slow_request_ms,
+        stats_interval_secs = config.stats_interval_secs,
+    );
+
+    let stats_handle = if config.stats_interval_secs > 0 {
+        Some(tokio::spawn(periodic_stats_loop(
+            state.clone(),
+            config.stats_interval_secs,
+            shutdown_rx.clone(),
+        )))
+    } else {
+        None
+    };
+
     sd_notify("READY=1\n");
 
     let drain_deadline_ms = config.drain_timeout_ms;
     let mut stop_rx = shutdown_rx.clone();
     let _ = stop_rx.wait_for(|&v| v).await;
+    info!(
+        event = "draining",
+        in_flight = state.metrics.in_flight_requests.load(Ordering::Relaxed),
+        drain_timeout_ms = drain_deadline_ms,
+    );
 
     // Wait up to `drain_timeout_ms` for accepted in-flight requests to complete cleanly.
     if drain_deadline_ms > 0 {
@@ -2748,6 +3667,9 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_millis(drain_deadline_ms), drain_fut).await;
     }
     work_queue.close();
+    if let Some(handle) = stats_handle {
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+    }
 
     for mut handle in server_tasks {
         if tokio::time::timeout(Duration::from_millis(500), &mut handle)
@@ -2762,6 +3684,21 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     if let Some(uds_path) = uds_cleanup_path {
         let _ = std::fs::remove_file(uds_path);
     }
+
+    let m = &state.metrics;
+    info!(
+        event = "shutdown",
+        uptime_secs = round2(server_started.elapsed().as_secs_f64()),
+        requests_ok = m.requests_ok.load(Ordering::Relaxed),
+        requests_bad_request = m.requests_bad_request.load(Ordering::Relaxed),
+        requests_overloaded = m.requests_overloaded.load(Ordering::Relaxed),
+        requests_draining = m.requests_draining.load(Ordering::Relaxed),
+        requests_timed_out = m.requests_timed_out.load(Ordering::Relaxed),
+        requests_cancelled = m.requests_cancelled.load(Ordering::Relaxed),
+        requests_error = m.requests_internal_error.load(Ordering::Relaxed),
+        total_samples = m.total_samples.load(Ordering::Relaxed),
+        total_tokens = m.total_tokens.load(Ordering::Relaxed),
+    );
 
     Ok(())
 }
