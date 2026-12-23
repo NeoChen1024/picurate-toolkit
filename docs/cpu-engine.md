@@ -120,6 +120,24 @@ Offline weight layouts in `model.safetensors`:
 
 All three INT8 backends (`AVX2`, `AVX-VNNI`, and `AVX512-VNNI`) load the exact same packed `model.safetensors` files without runtime repacking. CLI commands map `model.safetensors` read-only via `mmap` by default (`--ram` opts into RAM loading). The server allocates one 2 MiB-aligned `ModelSet` replica per distinct NUMA node, faults pages on a worker pinned to that node (`MADV_HUGEPAGE` and `MADV_POPULATE_WRITE`), and drops the file page cache via `POSIX_FADV_DONTNEED`.
 
+### Pre-packed Hugging Face models
+
+Pre-packed directories are published on Hugging Face Hub. Each repository stores the calibrated W8A8 INT8 build on `main` and the FP32 reference build on `fp32`:
+
+| Model | Hugging Face repository | `main` (W8A8) | `fp32` | Upstream checkpoint |
+| --- | --- | ---: | ---: | --- |
+| EmbeddingGemma 2 (multimodal) | [NeoChen1024/embeddinggemma-2-picurate](https://huggingface.co/NeoChen1024/embeddinggemma-2-picurate) | 1.20 GiB | 2.80 GiB | `google/embeddinggemma-2` |
+| SigLIP2 SO400M Patch16 NaFlex | [NeoChen1024/siglip2-so400m-patch16-naflex-picurate](https://huggingface.co/NeoChen1024/siglip2-so400m-patch16-naflex-picurate) | 1.97 GiB | 4.26 GiB | `google/siglip2-so400m-patch16-naflex` |
+| PixAI Tagger v1.0 | [NeoChen1024/pixai-tagger-v1.0-picurate](https://huggingface.co/NeoChen1024/pixai-tagger-v1.0-picurate) | 604.8 MiB | 1.83 GiB | `pixai-labs/pixai-tagger-v1.0` |
+
+Download a W8A8 model directory with the Hugging Face CLI (add `--revision fp32` for FP32):
+
+```shell
+hf download NeoChen1024/embeddinggemma-2-picurate --local-dir ./models/embeddinggemma2-int8
+hf download NeoChen1024/siglip2-so400m-patch16-naflex-picurate --local-dir ./models/siglip2-int8
+hf download NeoChen1024/pixai-tagger-v1.0-picurate --local-dir ./models/pixai-tagger-int8
+```
+
 ## SIMD architecture and kernels
 
 The binary compiles for the `x86-64-v3` baseline and dispatches at kernel entry through `#[target_feature]` functions parameterized by two Rust traits: `FloatIsa` (`Avx2F32`, `Avx512F32`) and `Int8Isa` (`Avx2Int8`, `AvxVnniInt8`, `Avx512VnniInt8`). Users select `--isa auto` (default CPUID detection), `--isa avx2`, `--isa avx-vnni`, or `--isa avx512`. If the host CPU lacks the requested instruction set, startup fails with an explicit error.

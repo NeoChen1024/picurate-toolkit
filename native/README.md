@@ -45,14 +45,15 @@ docker build -t picurate-cpu native/
 
 ## Model directories
 
-`picurate-cpu` runs strictly offline and reads model directories from local disk. Each packed model directory contains `config.json`, `model.safetensors`, and (for text/multimodal models) `tokenizer.json`. Download pre-packed directories with the Hugging Face CLI:
+`picurate-cpu` runs strictly offline and reads model directories from local disk. Each packed model directory contains `config.json`, `model.safetensors`, and (for text/multimodal models) `tokenizer.json`. Download pre-packed directories with the Hugging Face CLI (default `main` branch holds W8A8 INT8 weights; add `--revision fp32` for FP32 reference weights):
 
 ```shell
-# Default branch (main) holds W8A8 INT8 weights; add --revision fp32 for FP32 reference weights.
-hf download <namespace>/<model-repo> --local-dir ./models/<model-dir>
+hf download NeoChen1024/embeddinggemma-2-picurate --local-dir ./models/embeddinggemma2-int8
+hf download NeoChen1024/siglip2-so400m-patch16-naflex-picurate --local-dir ./models/siglip2-int8
+hf download NeoChen1024/pixai-tagger-v1.0-picurate --local-dir ./models/pixai-tagger-int8
 ```
 
-Or convert official Hugging Face checkpoints locally with `native/tools/pack_model.py` (see [docs/cpu-engine.md](../docs/cpu-engine.md)).
+For branch sizes, upstream commits, and local packing with `native/tools/pack_model.py`, see [docs/cpu-engine.md](../docs/cpu-engine.md#pre-packed-hugging-face-models).
 
 ## Running the server
 
