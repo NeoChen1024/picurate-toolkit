@@ -536,6 +536,72 @@ pub fn gelu_tanh_in_place(values: &mut [f32]) {
     }
 }
 
+#[inline]
+fn gelu_exact_scalar(x: f32) -> f32 {
+    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+    let poly = t
+        * (0.254_829_6
+            + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152 + t * 1.061_405_4))));
+    let half_erfc = 0.5 * poly * (-z * z).exp();
+    if x >= 0.0 {
+        x * (1.0 - half_erfc)
+    } else {
+        x * half_erfc
+    }
+}
+
+/// Exact `nn.GELU()` (`0.5 * x * (1 + erf(x / sqrt(2)))`) in place.
+pub fn gelu_exact_in_place(values: &mut [f32]) {
+    let _profile = crate::profile::scope(crate::profile::Phase::Gelu);
+    let run_chunk = |chunk: &mut [f32]| {
+        dispatch_float_isa!(isa => {
+            unsafe {
+                let lanes = lanes_of(&isa);
+                let ptr = chunk.as_mut_ptr();
+                let mut o = 0usize;
+                while o + lanes <= chunk.len() {
+                    isa.storeu(ptr.add(o), isa.gelu_exact(isa.loadu(ptr.add(o))));
+                    o += lanes;
+                }
+                for v in &mut chunk[o..] {
+                    *v = gelu_exact_scalar(*v);
+                }
+            }
+        });
+    };
+    const CHUNK: usize = 8192;
+    if crate::runtime::threads() > 1 && values.len() >= 262_144 {
+        crate::runtime::install(|| {
+            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+        });
+    } else {
+        run_chunk(values);
+    }
+}
+
+/// `1 / (1 + exp(-x))` in place.
+pub fn sigmoid_in_place(values: &mut [f32]) {
+    dispatch_float_isa!(isa => {
+        unsafe {
+            let lanes = lanes_of(&isa);
+            let zero = isa.zero();
+            let one = isa.splat(1.0);
+            let ptr = values.as_mut_ptr();
+            let mut o = 0usize;
+            while o + lanes <= values.len() {
+                let x = isa.loadu(ptr.add(o));
+                let denom = isa.add(one, isa.fast_exp(isa.sub(zero, x)));
+                isa.storeu(ptr.add(o), isa.div(one, denom));
+                o += lanes;
+            }
+            for v in &mut values[o..] {
+                *v = 1.0 / (1.0 + (-*v).exp());
+            }
+        }
+    });
+}
+
 /// Fused `gate[i] = gelu(gate[i]) * up[i]` pass.
 pub fn gelu_mul_in_place(gate: &mut [f32], up: &[f32]) {
     let _profile = crate::profile::scope(crate::profile::Phase::Gelu);

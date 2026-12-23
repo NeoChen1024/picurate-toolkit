@@ -11,8 +11,8 @@ use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, MAX_IMAGE_PIXELS, encode_gemma_samples};
 use crate::error::{Error, Result};
 use crate::image::{
-    GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, decode_image, downscale_gemma_image,
-    preprocess_siglip_image,
+    AlphaPolicy, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, decode_image, decode_image_with_policy,
+    downscale_gemma_image, preprocess_siglip_image, preprocess_tagger_u8_chw,
 };
 use crate::model_dir::{ModelDir, ModelMetadata};
 use crate::runtime::{WorkerGroup, build_worker_groups, discover_physical_cores};
@@ -22,6 +22,7 @@ use crate::simd::{
     IsaChoice, cpu_has_avx_vnni, cpu_has_avx2_fma, cpu_has_avx512_vnni, cpu_has_avx512f, init_isa,
     validate_model_isa,
 };
+use crate::tagger::PixaiTaggerModel;
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use crate::{ENGINE_NAME, VERSION};
 use rayon::prelude::*;
@@ -248,6 +249,7 @@ enum ModelKind {
     Siglip2Text,
     EmbeddingGemma2,
     EmbeddingGemma2Text,
+    PixaiTagger,
 }
 
 impl ModelKind {
@@ -257,14 +259,22 @@ impl ModelKind {
             "siglip2_text" => Ok(Self::Siglip2Text),
             "embeddinggemma2" => Ok(Self::EmbeddingGemma2),
             "embeddinggemma2_text" => Ok(Self::EmbeddingGemma2Text),
+            "pixai_tagger" => Ok(Self::PixaiTagger),
             other => Err(Error::new(format!(
                 "unsupported model kind {other:?} in config.json"
             ))),
         }
     }
 
+    fn has_text(self) -> bool {
+        !matches!(self, Self::PixaiTagger)
+    }
+
     fn has_image(self) -> bool {
-        matches!(self, Self::Siglip2 | Self::EmbeddingGemma2)
+        matches!(
+            self,
+            Self::Siglip2 | Self::EmbeddingGemma2 | Self::PixaiTagger
+        )
     }
 
     fn has_audio(self) -> bool {
@@ -278,8 +288,10 @@ enum ConcreteWorkload {
     SiglipImage { seq_len: usize },
     GemmaImage { soft_tokens: usize },
     GemmaAudio { seconds: f32 },
+    TaggerImage,
     ImageDirSiglip { seq_len: usize },
     ImageDirGemma { soft_tokens: usize },
+    ImageDirTagger,
 }
 
 impl ConcreteWorkload {
@@ -289,26 +301,30 @@ impl ConcreteWorkload {
             Self::SiglipImage { seq_len } => format!("image:{seq_len}p"),
             Self::GemmaImage { soft_tokens } => format!("image:{soft_tokens}t"),
             Self::GemmaAudio { seconds } => format!("audio:{seconds:.1}s"),
+            Self::TaggerImage => "image:tagger".to_owned(),
             Self::ImageDirSiglip { seq_len } => format!("image-dir:{image_dir_count}({seq_len}p)"),
             Self::ImageDirGemma { soft_tokens } => {
                 format!("image-dir:{image_dir_count}({soft_tokens}t)")
             }
+            Self::ImageDirTagger => format!("image-dir:{image_dir_count}(tagger)"),
         }
     }
 
     fn kind_str(&self) -> &'static str {
         match self {
             Self::Text { .. } => "text",
-            Self::SiglipImage { .. } | Self::GemmaImage { .. } => "image",
+            Self::SiglipImage { .. } | Self::GemmaImage { .. } | Self::TaggerImage => "image",
             Self::GemmaAudio { .. } => "audio",
-            Self::ImageDirSiglip { .. } | Self::ImageDirGemma { .. } => "image-dir",
+            Self::ImageDirSiglip { .. } | Self::ImageDirGemma { .. } | Self::ImageDirTagger => {
+                "image-dir"
+            }
         }
     }
 
     fn is_image_dir(&self) -> bool {
         matches!(
             self,
-            Self::ImageDirSiglip { .. } | Self::ImageDirGemma { .. }
+            Self::ImageDirSiglip { .. } | Self::ImageDirGemma { .. } | Self::ImageDirTagger
         )
     }
 }
@@ -318,11 +334,13 @@ enum LoadedReplica {
     Siglip2Text(Siglip2TextModel),
     EmbeddingGemma2(EmbeddingGemma2Model),
     EmbeddingGemma2Text(EmbeddingGemma2TextModel),
+    PixaiTagger(PixaiTaggerModel),
 }
 
 enum LoadedTokenizer {
     Siglip2(Siglip2Tokenizer),
     EmbeddingGemma2(EmbeddingGemma2Tokenizer),
+    None,
 }
 
 struct ReplicaCache {
@@ -605,7 +623,9 @@ fn resolve_workloads(config: &BenchConfig, model_kind: ModelKind) -> Result<Vec<
                     }
                     expanded.push(BenchWorkloadChoice::ImageDir);
                 } else {
-                    expanded.push(BenchWorkloadChoice::Text);
+                    if model_kind.has_text() {
+                        expanded.push(BenchWorkloadChoice::Text);
+                    }
                     if model_kind.has_image() {
                         expanded.push(BenchWorkloadChoice::Image);
                     }
@@ -639,6 +659,11 @@ fn resolve_workloads(config: &BenchConfig, model_kind: ModelKind) -> Result<Vec<
                         out.push(ConcreteWorkload::Text { target_tokens: len });
                     }
                 }
+                ModelKind::PixaiTagger => {
+                    return Err(Error::new(
+                        "workload `text` is not supported for pixai_tagger models",
+                    ));
+                }
             },
             BenchWorkloadChoice::Image => match model_kind {
                 ModelKind::Siglip2 => {
@@ -660,6 +685,9 @@ fn resolve_workloads(config: &BenchConfig, model_kind: ModelKind) -> Result<Vec<
                             soft_tokens: budget,
                         });
                     }
+                }
+                ModelKind::PixaiTagger => {
+                    out.push(ConcreteWorkload::TaggerImage);
                 }
                 ModelKind::Siglip2Text | ModelKind::EmbeddingGemma2Text => {
                     return Err(Error::new(
@@ -710,6 +738,9 @@ fn resolve_workloads(config: &BenchConfig, model_kind: ModelKind) -> Result<Vec<
                                 soft_tokens: budget,
                             });
                         }
+                    }
+                    ModelKind::PixaiTagger => {
+                        out.push(ConcreteWorkload::ImageDirTagger);
                     }
                     ModelKind::Siglip2Text | ModelKind::EmbeddingGemma2Text => {
                         return Err(Error::new(
@@ -834,6 +865,7 @@ fn build_replica_from_dir(dir: &ModelDir, kind: ModelKind) -> Result<LoadedRepli
         ModelKind::EmbeddingGemma2Text => Ok(LoadedReplica::EmbeddingGemma2Text(
             EmbeddingGemma2TextModel::from_dir(dir)?,
         )),
+        ModelKind::PixaiTagger => Ok(LoadedReplica::PixaiTagger(PixaiTaggerModel::from_dir(dir)?)),
     }
 }
 
@@ -865,6 +897,7 @@ fn load_tokenizer_from_dir(dir: &ModelDir, kind: ModelKind) -> Result<LoadedToke
         ModelKind::EmbeddingGemma2 | ModelKind::EmbeddingGemma2Text => Ok(
             LoadedTokenizer::EmbeddingGemma2(EmbeddingGemma2Tokenizer::from_dir(dir)?),
         ),
+        ModelKind::PixaiTagger => Ok(LoadedTokenizer::None),
     }
 }
 
@@ -944,6 +977,9 @@ enum PreparedSynthetic {
         pcms: Vec<Vec<f32>>,
         seconds: f32,
     },
+    TaggerImage {
+        images: Vec<RgbImage>,
+    },
 }
 
 fn prepare_synthetic(
@@ -998,6 +1034,12 @@ fn prepare_synthetic(
                 pcms,
                 seconds: *seconds,
             })
+        }
+        (ConcreteWorkload::TaggerImage, ModelKind::PixaiTagger, _) => {
+            let images = (0..batch_size)
+                .map(|i| make_synthetic_rgb(1024, 768, i))
+                .collect();
+            Ok(PreparedSynthetic::TaggerImage { images })
         }
         _ => Err(Error::new(
             "internal mismatch between workload, model kind, and tokenizer",
@@ -1252,6 +1294,42 @@ fn run_synthetic_job(
                 audio_secs: (*seconds as f64) * (samples.len() as f64),
             })
         }
+        (LoadedReplica::PixaiTagger(model), _, PreparedSynthetic::TaggerImage { images }) => {
+            let img_size = model.config().img_size;
+            let pre_start = Instant::now();
+            let chws: Result<Vec<Vec<u8>>> = if images.len() > 1 {
+                images
+                    .par_iter()
+                    .map(|img| preprocess_tagger_u8_chw(img, img_size))
+                    .collect()
+            } else {
+                images
+                    .iter()
+                    .map(|img| preprocess_tagger_u8_chw(img, img_size))
+                    .collect()
+            };
+            let chws = chws?;
+            let mut batch_chw = Vec::with_capacity(images.len() * 3 * img_size * img_size);
+            for c in chws {
+                batch_chw.extend_from_slice(&c);
+            }
+            let pre_ms = pre_start.elapsed().as_secs_f64() * 1000.0;
+
+            let cmp_start = Instant::now();
+            let probs = model.encode_u8_chw_probs(&batch_chw, images.len())?;
+            std::hint::black_box(&probs);
+            let cmp_ms = cmp_start.elapsed().as_secs_f64() * 1000.0;
+
+            Ok(JobSample {
+                pre_ms,
+                cmp_ms,
+                total_ms: job_start.elapsed().as_secs_f64() * 1000.0,
+                samples: images.len(),
+                skipped: 0,
+                tokens: images.len() * model.config().num_patches(),
+                audio_secs: 0.0,
+            })
+        }
         _ => Err(Error::new("incompatible replica/workload combination")),
     }
 }
@@ -1396,6 +1474,73 @@ fn run_image_dir_chunk(
                 samples: samples.len(),
                 skipped,
                 tokens: encoded.token_count,
+                audio_secs: 0.0,
+            })
+        }
+        (LoadedReplica::PixaiTagger(model), _, ConcreteWorkload::ImageDirTagger) => {
+            let img_size = model.config().img_size;
+            let pre_start = Instant::now();
+            let decoded_results: Vec<Result<Vec<u8>>> = if chunk.len() > 1 {
+                chunk
+                    .par_iter()
+                    .map(|bytes| {
+                        let dec = decode_image_with_policy(
+                            bytes,
+                            MAX_IMAGE_PIXELS,
+                            AlphaPolicy::CompositeWhite255,
+                        )?;
+                        preprocess_tagger_u8_chw(&dec.image, img_size)
+                    })
+                    .collect()
+            } else {
+                chunk
+                    .iter()
+                    .map(|bytes| {
+                        let dec = decode_image_with_policy(
+                            bytes,
+                            MAX_IMAGE_PIXELS,
+                            AlphaPolicy::CompositeWhite255,
+                        )?;
+                        preprocess_tagger_u8_chw(&dec.image, img_size)
+                    })
+                    .collect()
+            };
+            let mut batch_chw = Vec::with_capacity(chunk.len() * 3 * img_size * img_size);
+            let mut count = 0usize;
+            let mut skipped = 0usize;
+            for res in decoded_results {
+                match res {
+                    Ok(chw) => {
+                        batch_chw.extend_from_slice(&chw);
+                        count += 1;
+                    }
+                    Err(_) => skipped += 1,
+                }
+            }
+            let pre_ms = pre_start.elapsed().as_secs_f64() * 1000.0;
+            if count == 0 {
+                return Ok(JobSample {
+                    pre_ms,
+                    cmp_ms: 0.0,
+                    total_ms: job_start.elapsed().as_secs_f64() * 1000.0,
+                    samples: 0,
+                    skipped,
+                    tokens: 0,
+                    audio_secs: 0.0,
+                });
+            }
+            let cmp_start = Instant::now();
+            let probs = model.encode_u8_chw_probs(&batch_chw, count)?;
+            std::hint::black_box(&probs);
+            let cmp_ms = cmp_start.elapsed().as_secs_f64() * 1000.0;
+
+            Ok(JobSample {
+                pre_ms,
+                cmp_ms,
+                total_ms: job_start.elapsed().as_secs_f64() * 1000.0,
+                samples: count,
+                skipped,
+                tokens: count * model.config().num_patches(),
                 audio_secs: 0.0,
             })
         }

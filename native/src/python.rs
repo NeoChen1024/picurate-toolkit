@@ -4,8 +4,8 @@
 //! for GPU PyTorch pipelines, `check_pixel_pairs`, and `F16C` + AVX2/AVX512 distance/cosine kernels.
 
 use crate::batch_io::{
-    DecodedFileMeta, FileFailure, NativeSiglipFileStreamer, SiglipBatchPrefetcher,
-    TaggerBatchPrefetcher,
+    DecodedFileMeta, FileFailure, NativeSiglipFileStreamer, NativeTaggerFileStreamer,
+    SiglipBatchPrefetcher, TaggerBatchPrefetcher,
 };
 use crate::distance::{
     f16_cosine_scores as rust_f16_cosine_scores, f16_row_norms as rust_f16_row_norms,
@@ -17,8 +17,9 @@ use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples};
 use crate::error::Error;
 use crate::image::{
-    DEFAULT_SIGLIP_SEQ_LEN, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, SIGLIP_PATCH, decode_image,
-    preprocess_siglip_image, preprocess_siglip_u8_compact, preprocess_tagger_u8_chw,
+    AlphaPolicy, DEFAULT_SIGLIP_SEQ_LEN, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, SIGLIP_PATCH,
+    decode_image, decode_image_with_policy, preprocess_siglip_image, preprocess_siglip_u8_compact,
+    preprocess_tagger_u8_chw,
 };
 use crate::model_dir::ModelDir;
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
@@ -27,10 +28,12 @@ use crate::runtime::{WorkerGroup, build_worker_groups};
 use crate::siglip2::Siglip2TextModel;
 use crate::siglip2_image::Siglip2Model;
 use crate::simd::{IsaChoice, active_isa, init_isa};
+use crate::tagger::PixaiTaggerModel;
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadwriteArray2, PyReadwriteArray3, PyReadwriteArray4, PyUntypedArrayMethods,
+    PyReadonlyArray4, PyReadwriteArray2, PyReadwriteArray3, PyReadwriteArray4,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -1670,6 +1673,410 @@ fn find_close_pairs_f16<'py>(
     ))
 }
 
+#[pyclass]
+struct TaggerFileStreamer {
+    inner: NativeTaggerFileStreamer,
+}
+
+#[pymethods]
+impl TaggerFileStreamer {
+    fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
+        let next = py.detach(|| self.inner.next_batch());
+        let Some(batch_res) = next else {
+            return Ok(None);
+        };
+        let batch = batch_res.map_err(to_py_err)?;
+        let n = batch.metas.len();
+        let num_classes = batch.num_classes;
+        let probs_arr = if n > 0 {
+            PyArray2::from_vec2(
+                py,
+                &batch
+                    .probs
+                    .chunks_exact(num_classes)
+                    .map(|row| row.to_vec())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+        } else {
+            PyArray2::<f32>::zeros(py, [0, num_classes], false)
+        };
+        let metas_list = PyList::empty(py);
+        for m in &batch.metas {
+            metas_list.append(meta_to_py(py, m)?)?;
+        }
+        let failures_list = PyList::empty(py);
+        for f in &batch.failures {
+            failures_list.append(failure_to_py(py, f)?)?;
+        }
+        Ok(Some(
+            PyTuple::new(
+                py,
+                [
+                    metas_list.into_any(),
+                    probs_arr.into_any(),
+                    failures_list.into_any(),
+                ],
+            )?
+            .into_any()
+            .unbind(),
+        ))
+    }
+}
+
+#[pyclass]
+struct NativeTagger {
+    replicas: Vec<Arc<PixaiTaggerModel>>,
+    groups: Vec<Arc<WorkerGroup>>,
+    replica_for_group: Vec<usize>,
+    next_group: AtomicUsize,
+    model_id: String,
+    precision: String,
+    config_json: String,
+    image_size: usize,
+    num_classes: usize,
+    total_threads: usize,
+}
+
+#[pymethods]
+impl NativeTagger {
+    #[new]
+    #[pyo3(signature = (model_dir, *, ram = true, threads = 0, worker_groups = 0, isa = "auto"))]
+    fn new(
+        py: Python<'_>,
+        model_dir: PathBuf,
+        ram: bool,
+        threads: usize,
+        worker_groups: usize,
+        isa: &str,
+    ) -> PyResult<Self> {
+        let choice = IsaChoice::from_str(isa).map_err(PyValueError::new_err)?;
+        py.detach(|| -> crate::error::Result<Self> {
+            init_isa(choice)?;
+            let groups = build_worker_groups(threads, worker_groups)?;
+            let total_threads: usize = groups.iter().map(|g| g.num_threads()).sum();
+
+            let mut numa_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut replicas: Vec<Arc<PixaiTaggerModel>> = Vec::new();
+            let mut replica_for_group: Vec<usize> = Vec::with_capacity(groups.len());
+
+            if ram {
+                for wg in &groups {
+                    let node = wg.numa_node();
+                    let r_idx = if let Some(&idx) = numa_to_idx.get(&node) {
+                        idx
+                    } else {
+                        let path = model_dir.clone();
+                        let model = wg.install(|| -> crate::error::Result<PixaiTaggerModel> {
+                            let dir = ModelDir::load_ram(&path)?;
+                            PixaiTaggerModel::from_dir(&dir)
+                        })?;
+                        let idx = replicas.len();
+                        replicas.push(Arc::new(model));
+                        numa_to_idx.insert(node, idx);
+                        idx
+                    };
+                    replica_for_group.push(r_idx);
+                }
+            } else {
+                let dir = ModelDir::open(&model_dir)?;
+                let model = Arc::new(PixaiTaggerModel::from_dir(&dir)?);
+                replicas.push(model);
+                replica_for_group.resize(groups.len(), 0);
+            }
+
+            let first = &replicas[0];
+            let meta = first.dir().metadata();
+            let precision = if first.dir().is_w8a8_quantized() {
+                "w8a8".to_owned()
+            } else {
+                meta.precision.clone()
+            };
+            let repo = meta
+                .repo
+                .as_deref()
+                .unwrap_or("pixai-labs/pixai-tagger-v1.0");
+            let rev = meta.revision.as_deref().unwrap_or("main");
+            let model_id = format!("{repo}@{rev}");
+            let config_json = serde_json::to_string(&meta.extra)
+                .map_err(|e| Error::new(format!("serialize tagger config extra: {e}")))?;
+            let image_size = first.config().img_size;
+            let num_classes = first.config().num_classes;
+
+            Ok(Self {
+                replicas,
+                groups,
+                replica_for_group,
+                next_group: AtomicUsize::new(0),
+                model_id,
+                precision,
+                config_json,
+                image_size,
+                num_classes,
+                total_threads,
+            })
+        })
+        .map_err(to_py_err)
+    }
+
+    #[getter]
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    #[getter]
+    fn precision(&self) -> &str {
+        &self.precision
+    }
+
+    #[getter]
+    fn config_json(&self) -> &str {
+        &self.config_json
+    }
+
+    #[getter]
+    fn image_size(&self) -> usize {
+        self.image_size
+    }
+
+    #[getter]
+    fn num_classes(&self) -> usize {
+        self.num_classes
+    }
+
+    #[getter]
+    fn isa(&self) -> &'static str {
+        active_isa().as_str()
+    }
+
+    #[getter]
+    fn worker_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    #[getter]
+    fn threads(&self) -> usize {
+        self.total_threads
+    }
+
+    #[getter]
+    fn numa_replicas(&self) -> usize {
+        self.replicas.len()
+    }
+
+    /// Predict sigmoid probabilities `[B, num_classes]` from `[B, 3, S, S]` `u8` CHW batch.
+    fn predict_u8_chw<'py>(
+        &self,
+        py: Python<'py>,
+        chw: PyReadonlyArray4<'py, u8>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let shape = chw.shape();
+        if shape[1] != 3 || shape[2] != self.image_size || shape[3] != self.image_size {
+            return Err(PyValueError::new_err(format!(
+                "expected CHW shape [B, 3, {}, {}], got {shape:?}",
+                self.image_size, self.image_size
+            )));
+        }
+        let batch = shape[0];
+        if batch == 0 {
+            return Ok(PyArray2::<f32>::zeros(py, [0, self.num_classes], false));
+        }
+        let slice = chw
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("chw array must be C-contiguous"))?;
+        let gid = self.next_group.fetch_add(1, Ordering::Relaxed) % self.groups.len();
+        let wg = &self.groups[gid];
+        let model = &self.replicas[self.replica_for_group[gid]];
+        let probs = py
+            .detach(|| wg.install(|| model.encode_u8_chw_probs(slice, batch)))
+            .map_err(to_py_err)?;
+        let rows: Vec<Vec<f32>> = probs
+            .chunks_exact(self.num_classes)
+            .map(|r| r.to_vec())
+            .collect();
+        PyArray2::from_vec2(py, &rows).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Decode raw encoded image bytes (white-composited) and predict sigmoid probabilities `[B, num_classes]`.
+    fn predict_image_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        blobs: Vec<Vec<u8>>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        if blobs.is_empty() {
+            return Ok(PyArray2::<f32>::zeros(py, [0, self.num_classes], false));
+        }
+        let gid = self.next_group.fetch_add(1, Ordering::Relaxed) % self.groups.len();
+        let wg = &self.groups[gid];
+        let model = &self.replicas[self.replica_for_group[gid]];
+        let img_size = self.image_size;
+        let probs = py
+            .detach(|| -> crate::error::Result<Vec<f32>> {
+                wg.install(|| {
+                    let chws: crate::error::Result<Vec<Vec<u8>>> = blobs
+                        .par_iter()
+                        .map(|b| {
+                            let dec = decode_image_with_policy(
+                                b,
+                                usize::MAX,
+                                AlphaPolicy::CompositeWhite255,
+                            )?;
+                            preprocess_tagger_u8_chw(&dec.image, img_size)
+                        })
+                        .collect();
+                    let chws = chws?;
+                    let mut flat = Vec::with_capacity(blobs.len() * 3 * img_size * img_size);
+                    for c in chws {
+                        flat.extend_from_slice(&c);
+                    }
+                    model.encode_u8_chw_probs(&flat, blobs.len())
+                })
+            })
+            .map_err(to_py_err)?;
+        let rows: Vec<Vec<f32>> = probs
+            .chunks_exact(self.num_classes)
+            .map(|r| r.to_vec())
+            .collect();
+        PyArray2::from_vec2(py, &rows).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Stream image file paths through sequential disk reads + Rayon decode/resize + NUMA WorkerGroups.
+    #[pyo3(signature = (paths, *, batch_size = 4, io_threads = 1, prefetch_batches = 2))]
+    fn stream_files(
+        &self,
+        paths: Vec<String>,
+        batch_size: usize,
+        io_threads: usize,
+        prefetch_batches: usize,
+    ) -> PyResult<TaggerFileStreamer> {
+        let streamer = NativeTaggerFileStreamer::start(
+            paths,
+            self.replicas.clone(),
+            self.groups.clone(),
+            self.replica_for_group.clone(),
+            batch_size,
+            io_threads,
+            prefetch_batches,
+        )
+        .map_err(to_py_err)?;
+        Ok(TaggerFileStreamer { inner: streamer })
+    }
+}
+
+fn metadata_size_mtime_ns(meta: &fs::Metadata) -> (u64, i64) {
+    let size = meta.len();
+    #[cfg(unix)]
+    let mtime_ns = {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec())
+    };
+    #[cfg(not(unix))]
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0i64, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+    (size, mtime_ns)
+}
+
+/// Stat a list of file paths without holding the GIL, returning `(size, mtime_ns)` or `None` on OSError.
+#[pyfunction]
+fn stat_paths(py: Python<'_>, paths: Vec<String>) -> Vec<Option<(u64, i64)>> {
+    py.detach(|| {
+        paths
+            .into_iter()
+            .map(|p| fs::metadata(&p).ok().map(|m| metadata_size_mtime_ns(&m)))
+            .collect()
+    })
+}
+
+/// Walk `directory` in Rust (without GIL), skipping dot-entries unless `include_hidden`, filtering by
+/// lowercase extensions (e.g. `".jpg"`), and returning sorted `(relative_posix_path, size, mtime_ns)`.
+#[pyfunction]
+#[pyo3(signature = (directory, *, recursive = false, include_hidden = false, extensions = Vec::new()))]
+fn list_image_files(
+    py: Python<'_>,
+    directory: String,
+    recursive: bool,
+    include_hidden: bool,
+    extensions: Vec<String>,
+) -> PyResult<Vec<(String, u64, i64)>> {
+    let ext_set: std::collections::HashSet<String> = extensions
+        .into_iter()
+        .map(|e| e.to_ascii_lowercase())
+        .collect();
+    py.detach(|| -> std::io::Result<Vec<(String, u64, i64)>> {
+        let root = PathBuf::from(&directory);
+        let mut results: Vec<(String, u64, i64)> = Vec::new();
+        let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(_) if !prefix.is_empty() => continue,
+                Err(e) => return Err(e),
+            };
+            let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+            for entry in entries.flatten() {
+                let name_os = entry.file_name();
+                let Some(name) = name_os.to_str() else {
+                    continue;
+                };
+                if !include_hidden && name.starts_with('.') {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let rel = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if ft.is_dir() {
+                    if recursive {
+                        subdirs.push((entry.path(), rel));
+                    }
+                    continue;
+                }
+                // Follow symlinks via metadata for files (matching os.walk / Path.is_file).
+                let meta = match fs::metadata(entry.path()) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if meta.is_dir() {
+                    if recursive {
+                        subdirs.push((entry.path(), rel));
+                    }
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                if !ext_set.is_empty() {
+                    let matched = Path::new(name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| ext_set.contains(&format!(".{}", e.to_ascii_lowercase())));
+                    if !matched {
+                        continue;
+                    }
+                }
+                let (size, mtime_ns) = metadata_size_mtime_ns(&meta);
+                results.push((rel, size, mtime_ns));
+            }
+            subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(results)
+    })
+    .map_err(|e| PyIOError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", crate::VERSION)?;
@@ -1678,6 +2085,8 @@ fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeSiglip2>()?;
     m.add_class::<SiglipFileStreamer>()?;
     m.add_class::<NativeEmbeddingGemma2>()?;
+    m.add_class::<NativeTagger>()?;
+    m.add_class::<TaggerFileStreamer>()?;
     m.add_class::<PySiglipBatchPrefetcher>()?;
     m.add_class::<PyTaggerBatchPrefetcher>()?;
     m.add_function(wrap_pyfunction!(preprocess_siglip_rgb_into, m)?)?;
@@ -1689,5 +2098,7 @@ fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(l2_distance_block_f16, m)?)?;
     m.add_function(wrap_pyfunction!(find_close_pairs_f32, m)?)?;
     m.add_function(wrap_pyfunction!(find_close_pairs_f16, m)?)?;
+    m.add_function(wrap_pyfunction!(stat_paths, m)?)?;
+    m.add_function(wrap_pyfunction!(list_image_files, m)?)?;
     Ok(())
 }

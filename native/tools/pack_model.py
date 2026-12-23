@@ -16,6 +16,8 @@ import torch
 from _common import (
     EMBEDDINGGEMMA2_REPO,
     EMBEDDINGGEMMA2_REVISION,
+    PIXAI_TAGGER_REPO,
+    PIXAI_TAGGER_REVISION,
     SIGLIP2_REPO,
     SIGLIP2_REVISION,
 )
@@ -40,6 +42,8 @@ _NON_LINEAR_2D = frozenset(
         "text_model.embeddings.token_embedding.weight",
         "text_model.embeddings.position_embedding.weight",
         "vision_model.embeddings.position_embedding.weight",
+        "pos_embed_tiled",
+        "head_pool.pos_embed",
     }
 )
 
@@ -211,7 +215,7 @@ def _write_model_dir(
     extra: dict,
     checkpoint: Any,
     keys: list[str],
-    tokenizer_path: Path,
+    tokenizer_path: Path | None,
     calib: CalibrationResult | None = None,
 ) -> None:
     quant_tensors = calib.quant_tensors if calib is not None else {}
@@ -351,7 +355,8 @@ def _write_model_dir(
             json.dumps(config_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        shutil.copyfile(tokenizer_path, stage_dir / "tokenizer.json")
+        if tokenizer_path is not None:
+            shutil.copyfile(tokenizer_path, stage_dir / "tokenizer.json")
         weights_file = stage_dir / "model.safetensors"
         with open(weights_file, "wb") as stream:
             stream.write(struct.pack("<Q", len(header_bytes)))
@@ -413,6 +418,147 @@ def _write_model_dir(
     print(f"repo={repo} revision={revision} model={model_name}")
 
 
+class _TensorSlice:
+    def __init__(self, shape: list[int]):
+        self._shape = shape
+
+    def get_shape(self) -> list[int]:
+        return self._shape
+
+    def get_dtype(self) -> str:
+        return "F32"
+
+
+class _DictCheckpoint:
+    """In-memory safetensors-compatible adapter for reshaped/split model tensors (e.g. PixAI tagger)."""
+
+    def __init__(self, tensors: dict[str, torch.Tensor]):
+        self._tensors = tensors
+
+    def get_slice(self, name: str) -> _TensorSlice:
+        return _TensorSlice(list(self._tensors[name].shape))
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        return self._tensors[name]
+
+
+def _pack_pixai_tagger(
+    out_dir: Path,
+    repo: str,
+    revision: str,
+    calib: CalibrationResult | None,
+) -> None:
+    from picurate.tagger.model import TaggerConfig
+
+    config_path = Path(hf_hub_download(repo, "config.json", revision=revision))
+    model_path = Path(hf_hub_download(repo, "model.safetensors", revision=revision))
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    cfg = TaggerConfig.from_json(raw)
+    grid = cfg.img_size // cfg.patch_size
+    dim = cfg.embed_dim
+    padded_classes = ((cfg.num_classes + 15) // 16) * 16
+
+    config = {
+        "img_size": cfg.img_size,
+        "patch_size": cfg.patch_size,
+        "embed_dim": dim,
+        "depth": cfg.depth,
+        "num_heads": cfg.num_heads,
+        "mlp_hidden": cfg.mlp_hidden,
+        "window_size": cfg.window_size,
+        "global_blocks": list(cfg.global_blocks),
+        "pretrain_grid": cfg.pretrain_grid,
+        "rope_pt": cfg.rope_pt,
+        "num_classes": cfg.num_classes,
+        "head_padded_classes": padded_classes,
+    }
+    extra: dict[str, Any] = {
+        "tags": raw["tags"],
+        "tags_split": raw["tags_split"],
+        "category_best_threshold": raw.get("category_best_threshold"),
+        "tags_best_threshold": raw.get("tags_best_threshold"),
+    }
+    if calib is not None:
+        extra["quantization"] = calib.report
+
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(model_path, framework="pt") as ckpt:
+        # Conv2d(3, dim, P, P, bias=False) -> [dim, 3*P*P] packed FP32 linear.
+        patch_w = ckpt.get_tensor("patch_embed.proj.weight").to(dtype=torch.float32)
+        tensors["patch_embed.proj.weight"] = patch_w.reshape(dim, -1).contiguous()
+
+        # Pre-tile [1, pretrain_grid^2 + 1, dim] -> [grid * grid, dim] row-major FP32.
+        pos_raw = ckpt.get_tensor("pos_embed").to(dtype=torch.float32)
+        p = cfg.pretrain_grid
+        pos_grid = pos_raw[:, 1:].reshape(1, p, p, dim)
+        reps = grid // p + 1
+        pos_tiled = pos_grid.tile(1, reps, reps, 1)[:, :grid, :grid].reshape(grid * grid, dim).contiguous()
+        tensors["pos_embed_tiled"] = pos_tiled
+
+        for key in ("ln_pre.weight", "ln_pre.bias"):
+            tensors[key] = ckpt.get_tensor(key).to(dtype=torch.float32)
+
+        for i in range(cfg.depth):
+            pref = f"blocks.{i}"
+            for suffix in (
+                "norm1.weight",
+                "norm1.bias",
+                "attn.proj.weight",
+                "attn.proj.bias",
+                "norm2.weight",
+                "norm2.bias",
+                "mlp.fc1.weight",
+                "mlp.fc1.bias",
+                "mlp.fc2.weight",
+                "mlp.fc2.bias",
+            ):
+                k = f"{pref}.{suffix}"
+                tensors[k] = ckpt.get_tensor(k).to(dtype=torch.float32)
+            qkv_w = ckpt.get_tensor(f"{pref}.attn.qkv.weight").to(dtype=torch.float32)
+            qkv_b = ckpt.get_tensor(f"{pref}.attn.qkv.bias").to(dtype=torch.float32)
+            for idx, name in enumerate(("q_proj", "k_proj", "v_proj")):
+                tensors[f"{pref}.attn.{name}.weight"] = qkv_w[idx * dim : (idx + 1) * dim].contiguous()
+                tensors[f"{pref}.attn.{name}.bias"] = qkv_b[idx * dim : (idx + 1) * dim].contiguous()
+
+        for key in (
+            "head_pool.norm.weight",
+            "head_pool.norm.bias",
+            "head_pool.q",
+            "head_pool.pos_embed",
+            "head_pool.proj.weight",
+            "head_pool.proj.bias",
+        ):
+            tensors[key] = ckpt.get_tensor(key).to(dtype=torch.float32)
+        pool_kv_w = ckpt.get_tensor("head_pool.kv.weight").to(dtype=torch.float32)
+        pool_kv_b = ckpt.get_tensor("head_pool.kv.bias").to(dtype=torch.float32)
+        for idx, name in enumerate(("k_proj", "v_proj")):
+            tensors[f"head_pool.{name}.weight"] = pool_kv_w[idx * dim : (idx + 1) * dim].contiguous()
+            tensors[f"head_pool.{name}.bias"] = pool_kv_b[idx * dim : (idx + 1) * dim].contiguous()
+
+        head_w = ckpt.get_tensor("head.weight").to(dtype=torch.float32)
+        head_b = ckpt.get_tensor("head.bias").to(dtype=torch.float32)
+        pad_rows = padded_classes - cfg.num_classes
+        if pad_rows > 0:
+            head_w = torch.cat([head_w, torch.zeros((pad_rows, dim), dtype=torch.float32)], dim=0)
+            head_b = torch.cat([head_b, torch.zeros((pad_rows,), dtype=torch.float32)], dim=0)
+        tensors["head.weight"] = head_w.contiguous()
+        tensors["head.bias"] = head_b.contiguous()
+
+    adapter = _DictCheckpoint(tensors)
+    _write_model_dir(
+        out_dir,
+        model_name="pixai_tagger",
+        repo=repo,
+        revision=revision,
+        config=config,
+        extra=extra,
+        checkpoint=adapter,
+        keys=sorted(tensors.keys()),
+        tokenizer_path=None,
+        calib=calib,
+    )
+
+
 def _pack_common(
     model_choice: str,
     out_dir: Path,
@@ -420,6 +566,9 @@ def _pack_common(
     revision: str,
     calib: CalibrationResult | None,
 ) -> None:
+    if model_choice == "pixai-tagger":
+        _pack_pixai_tagger(out_dir, repo, revision, calib)
+        return
     config_path = Path(hf_hub_download(repo, "config.json", revision=revision))
     model_path = Path(hf_hub_download(repo, "model.safetensors", revision=revision))
     tokenizer_path = Path(hf_hub_download(repo, "tokenizer.json", revision=revision))
@@ -481,7 +630,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model",
-        choices=("siglip2-text", "embeddinggemma2-text", "siglip2", "embeddinggemma2"),
+        choices=("siglip2-text", "embeddinggemma2-text", "siglip2", "embeddinggemma2", "pixai-tagger"),
         default="siglip2-text",
     )
     parser.add_argument("--out", type=Path, default=None)
@@ -506,9 +655,14 @@ def main() -> None:
     want_w8a8 = args.quantize == "w8a8" or args.load_quant is not None
     suffix = "-int8" if want_w8a8 else ""
     out = args.out or (root / "models" / f"{args.model}{suffix}")
-    is_siglip = args.model.startswith("siglip2")
-    repo = args.repo or (SIGLIP2_REPO if is_siglip else EMBEDDINGGEMMA2_REPO)
-    revision = args.revision or (SIGLIP2_REVISION if is_siglip else EMBEDDINGGEMMA2_REVISION)
+    if args.model.startswith("siglip2"):
+        default_repo, default_rev = SIGLIP2_REPO, SIGLIP2_REVISION
+    elif args.model == "pixai-tagger":
+        default_repo, default_rev = PIXAI_TAGGER_REPO, PIXAI_TAGGER_REVISION
+    else:
+        default_repo, default_rev = EMBEDDINGGEMMA2_REPO, EMBEDDINGGEMMA2_REVISION
+    repo = args.repo or default_repo
+    revision = args.revision or default_rev
 
     calib: CalibrationResult | None = None
     if args.load_quant is not None:

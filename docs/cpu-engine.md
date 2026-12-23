@@ -2,7 +2,7 @@
 
 ## Goal and scope
 
-The `picurate-cpu` crate in `native/` computes text, image, and audio embeddings on x86-64 CPUs for EmbeddingGemma 2 and SigLIP2 NaFlex. General language model runtimes optimize autoregressive token decoding. Embedding inference runs prefill only, with bidirectional attention and sequence pooling.
+The `picurate-cpu` crate in `native/` computes text, image, and audio embeddings on x86-64 CPUs for EmbeddingGemma 2 and SigLIP2 NaFlex, plus multi-label anime tagging for `pixai-labs/pixai-tagger-v1.0` (`ViTDetTagger`). General language model runtimes optimize autoregressive token decoding. Embedding and tagger inference runs prefill only, with bidirectional attention and pooling.
 
 - Minimum ISA: `x86-64-v3` (`AVX2` and `FMA`).
 - Five runtime SIMD paths: `AVX2` FP32, `AVX512F` FP32, `AVX2` INT8, `AVX-VNNI` INT8, and `AVX512-VNNI` INT8.
@@ -187,6 +187,8 @@ The extension exposes:
 
 - `NativeSiglip2(model_dir, *, seq_len=1024, ram=True, threads=0, worker_groups=0, isa="auto")`: encodes text (`encode_texts`), encoded image bytes (`encode_image_bytes`), RGB payloads (`encode_rgb_images`), and streaming file batches (`stream_files`) across NUMA-pinned `WorkerGroup` replicas. Batch tools (`picurate-dedupe`) load 2 MiB THP RAM replicas (`ram=True`), and interactive tools (`picurate-curate`) open weights via instant `mmap` (`ram=False`).
 - `NativeEmbeddingGemma2(model_dir, *, ram=True, threads=0, worker_groups=0, isa="auto")`: encodes text (`encode_texts`), images (`encode_images`), audio (`encode_audios`), and interleaved tri-modal inputs (`encode_multimodal`) with task prompts and MRL truncation (`128`, `256`, `512`, or `768` dimensions).
+- `NativeTagger(model_dir, *, ram=True, threads=0, worker_groups=0, isa="auto")`: runs `pixai-labs/pixai-tagger-v1.0` (`ViTDetTagger`, 32 blocks with window/global axial-RoPE attention, exact `GELU`, `AttentionPool`, and 30,877-class FP32 head) in FP32 or W8A8 INT8 (`predict_u8_chw`, `predict_image_bytes`, and `stream_files`). Used by `picurate-tag run` and `picurate-tag update` via `--native-model-dir` without importing PyTorch.
+- `list_image_files` and `stat_paths`: GIL-free Rust directory walking and sequential metadata `stat` helpers used by `picurate-project import` and `picurate-project sync`.
 - `SiglipBatchPrefetcher` and `TaggerBatchPrefetcher`: read files sequentially (`io_threads=1` by default so spinning disks do not thrash), compute `BLAKE3` hashes, decode without pixel caps on local collections, apply model-specific alpha rules (drop alpha for SigLIP2, composite on white for `ViTDetTagger`), resize on Rayon threads, and copy compact `uint8` batches into caller-supplied pinned staging buffers. Unsupported or truncated files fall back to Pillow in Python.
 - `check_pixel_pairs`: runs the `pixel_check` algorithm in Rust on Rayon threads with mid-grey `(128, 128, 128)` alpha compositing, `Box` resize, Pillow-matching 3-pass extended box `GaussianBlur(1.5)`, integral-image `16 x 16` stride-8 window peaks, connected-component scheduling, and per-worker byte-budgeted LRU caches.
 - `f16_row_norms`, `f16_cosine_scores`, `l2_distance_block_f16`, `l2_distance_block_f32`, `find_close_pairs_f16`, and `find_close_pairs_f32`: `F16C` plus `AVX2` or `AVX512F` direct-difference kernels that let `picurate-dedupe` and `picurate-curate` run CPU similarity matching and culling without importing PyTorch.

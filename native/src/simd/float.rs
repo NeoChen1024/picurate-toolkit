@@ -75,6 +75,33 @@ pub trait FloatIsa: Copy + Send + Sync + 'static {
         }
     }
 
+    /// PyTorch exact `nn.GELU()` (`0.5 * x * (1 + erf(x / sqrt(2)))`), shared across AVX2 and AVX512F.
+    ///
+    /// Uses Abramowitz & Stegun 7.1.26 (`max |err| < 1.5e-7`) in complementary form (`erfc(|z|)`)
+    /// so negative tails suffer zero catastrophic cancellation.
+    #[inline(always)]
+    unsafe fn gelu_exact(self, x: Self::V) -> Self::V {
+        unsafe {
+            let zero = self.zero();
+            let one = self.splat(1.0);
+            let half = self.splat(0.5);
+            let inv_sqrt2 = self.splat(std::f32::consts::FRAC_1_SQRT_2);
+            let z = self.mul(self.abs(x), inv_sqrt2);
+            let t = self.div(one, self.fmadd(self.splat(0.327_591_1), z, one));
+            let mut poly = self.splat(1.061_405_4);
+            poly = self.fmadd(poly, t, self.splat(-1.453_152));
+            poly = self.fmadd(poly, t, self.splat(1.421_413_8));
+            poly = self.fmadd(poly, t, self.splat(-0.284_496_72));
+            poly = self.fmadd(poly, t, self.splat(0.254_829_6));
+            poly = self.mul(poly, t);
+            let neg_z2 = self.sub(zero, self.mul(z, z));
+            let half_erfc = self.mul(half, self.mul(poly, self.fast_exp(neg_z2)));
+            let is_non_neg = self.cmp_eq(x, self.max(x, zero));
+            let scale = self.blend(is_non_neg, half_erfc, self.sub(one, half_erfc));
+            self.mul(x, scale)
+        }
+    }
+
     /// Compute one `MC x (panels * 16)` block of packed FP32 GEMM (`MR = 6`).
     #[allow(clippy::too_many_arguments)]
     unsafe fn gemm_packed_panels(

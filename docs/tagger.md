@@ -100,5 +100,8 @@ fp32, so fp16 (the default on CUDA) stays within ~1e-3 of fp32. Explicit fp32 on
 (`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--batch-size` defaults to `16` on CUDA
 and `4` on CPU. When `picurate_native` is installed, image decoding, white-background alpha compositing, and
 letterboxing run in Rust into a double-buffered pinned `uint8` ring with on-GPU normalization, avoiding full-resolution
-float32 CPU buffers. `--compile` compiles one static shape, padding the last batch: about 50% faster, roughly 14 img/s
-on an RTX 4080-class GPU, and about 1 GiB of VRAM at batch 1.
+float32 CPU buffers. Passing `--native-model-dir <dir>` (packed with `native/tools/pack_model.py --model pixai-tagger`,
+FP32 or W8A8 INT8) runs the entire tagger in-process on CPU through `picurate_native` without importing PyTorch
+([native CPU engine](cpu-engine.md)), binding `tags.sqlite` to `dtype = native-fp32` or `native-w8a8`. `--compile`
+compiles one static shape, padding the last batch: about 50% faster, roughly 14 img/s on an RTX 4080-class GPU, and
+about 1 GiB of VRAM at batch 1.

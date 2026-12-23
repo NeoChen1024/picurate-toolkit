@@ -32,6 +32,7 @@ pub mod server;
 pub mod siglip2;
 pub mod siglip2_image;
 pub mod simd;
+pub mod tagger;
 pub mod tokenizer;
 
 pub use audio::{
@@ -63,6 +64,7 @@ pub use server::{LogFormat, LogLevel, LogTimestamps, ServerConfig, serve};
 pub use siglip2::{Siglip2TextConfig, Siglip2TextModel};
 pub use siglip2_image::{Siglip2Model, Siglip2VisionConfig, Siglip2VisionModel};
 pub use simd::{ActiveIsa, IsaChoice, active_isa, init_isa};
+pub use tagger::{PixaiTaggerConfig, PixaiTaggerModel, patchify_tagger_u8_chw};
 pub use tokenizer::{
     EmbeddingGemma2Tokenizer, GemmaTokenBatch, PackedGemmaTokenBatch, Siglip2Tokenizer,
 };

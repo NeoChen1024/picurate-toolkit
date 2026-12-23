@@ -282,18 +282,36 @@ class Project:
         known = set(self.items)
         names = {row["output_stem"].casefold() for row in self.items.values()}
         candidates = []
+        pre_statted: dict[Path, tuple[int, int]] = {}
         new_sources = {}  # recorded once an image is actually imported from them
         modes = {}
         filters = [list(rule) for rule in filters]
         path_filter = PathFilter(filters)
+        try:
+            import picurate_native as _native_fs
+        except ImportError:
+            _native_fs = None
         for entry in paths:
             entry = Path(entry).expanduser().resolve()
             root = entry if entry.is_dir() else entry.parent
             if entry.is_dir():
-                listing = list_directory_relative(
-                    str(entry), recursive=recursive, include_hidden=include_hidden, path_filter=path_filter
-                )
-                files = sorted(entry / name for name in listing)
+                if _native_fs is not None and not path_filter and hasattr(_native_fs, "list_image_files"):
+                    listed = _native_fs.list_image_files(
+                        str(entry),
+                        recursive=recursive,
+                        include_hidden=include_hidden,
+                        extensions=list(EXTENSIONS),
+                    )
+                    files = []
+                    for rel_name, f_size, f_mtime_ns in listed:
+                        p = entry / rel_name
+                        files.append(p)
+                        pre_statted[p] = (f_size, f_mtime_ns)
+                else:
+                    listing = list_directory_relative(
+                        str(entry), recursive=recursive, include_hidden=include_hidden, path_filter=path_filter
+                    )
+                    files = sorted(entry / name for name in listing)
             else:
                 files = [entry]
             known_sources = {**self.sources, **{key: value for value, key in new_sources.items()}}
@@ -322,7 +340,8 @@ class Project:
         for done, (root, source_id, path) in enumerate(candidates):
             progress(done, len(candidates))
             # Never ingest generated artifacts from this project.
-            if path.is_relative_to(self.directory) or not path.is_file():
+            cached_stat = pre_statted.get(path)
+            if path.is_relative_to(self.directory) or (cached_stat is None and not path.is_file()):
                 continue
             if present(path):
                 skipped += 1
@@ -346,8 +365,12 @@ class Project:
                 self.sources[source_id] = root
                 self.source_modes[source_id] = modes[source_id]
                 self.save_settings()
-            stat = path.stat()
-            rows.append((identifier, source_id, relative, stat.st_size, stat.st_mtime_ns, caption, caption_path, stem, 0))
+            if cached_stat is not None:
+                f_size, f_mtime_ns = cached_stat
+            else:
+                stat = path.stat()
+                f_size, f_mtime_ns = stat.st_size, stat.st_mtime_ns
+            rows.append((identifier, source_id, relative, f_size, f_mtime_ns, caption, caption_path, stem, 0))
             names.add(stem.casefold())
             known.add(identifier)
             imported += 1
@@ -372,24 +395,52 @@ class Project:
         counts = {"added": 0, "changed": 0, "missing": 0, "back": 0}
         unavailable = {key for key, root in self.sources.items() if not root.is_dir()}
         updates = []
-        for done, (key, row) in enumerate(list(self.items.items())):
-            progress(done, len(self.items))
-            if row["source_id"] in unavailable or key in self.trashed:
-                continue
-            try:
-                stat = (self.sources[row["source_id"]] / row["path"]).stat()
-            except OSError:
-                if not row["missing"]:
-                    counts["missing"] += 1
-                    updates.append((row["size"], row["mtime_ns"], 1, key))
-                continue
-            if row["missing"]:
-                counts["back"] += 1
-            elif (stat.st_size, stat.st_mtime_ns) != (row["size"], row["mtime_ns"]):
-                counts["changed"] += 1
-            else:
-                continue
-            updates.append((stat.st_size, stat.st_mtime_ns, 0, key))
+        items_snapshot = list(self.items.items())
+        active_items = [
+            (key, row, str(self.sources[row["source_id"]] / row["path"]))
+            for key, row in items_snapshot
+            if row["source_id"] not in unavailable and key not in self.trashed
+        ]
+        try:
+            import picurate_native as _native_fs
+        except ImportError:
+            _native_fs = None
+        if _native_fs is not None and active_items and hasattr(_native_fs, "stat_paths"):
+            stat_results = _native_fs.stat_paths([full for _, _, full in active_items])
+            for done, ((key, row, _), st) in enumerate(zip(active_items, stat_results)):
+                progress(done, len(items_snapshot))
+                if st is None:
+                    if not row["missing"]:
+                        counts["missing"] += 1
+                        updates.append((row["size"], row["mtime_ns"], 1, key))
+                    continue
+                f_size, f_mtime_ns = st
+                if row["missing"]:
+                    counts["back"] += 1
+                elif (f_size, f_mtime_ns) != (row["size"], row["mtime_ns"]):
+                    counts["changed"] += 1
+                else:
+                    continue
+                updates.append((f_size, f_mtime_ns, 0, key))
+        else:
+            for done, (key, row) in enumerate(items_snapshot):
+                progress(done, len(items_snapshot))
+                if row["source_id"] in unavailable or key in self.trashed:
+                    continue
+                try:
+                    stat = (self.sources[row["source_id"]] / row["path"]).stat()
+                except OSError:
+                    if not row["missing"]:
+                        counts["missing"] += 1
+                        updates.append((row["size"], row["mtime_ns"], 1, key))
+                    continue
+                if row["missing"]:
+                    counts["back"] += 1
+                elif (stat.st_size, stat.st_mtime_ns) != (row["size"], row["mtime_ns"]):
+                    counts["changed"] += 1
+                else:
+                    continue
+                updates.append((stat.st_size, stat.st_mtime_ns, 0, key))
         with self._lock:
             self.db.execute("BEGIN")
             self.db.executemany("UPDATE items SET size = ?, mtime_ns = ?, missing = ? WHERE id = ?", updates)

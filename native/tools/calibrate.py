@@ -28,6 +28,8 @@ from _common import (
     EG2_ZH_TEXT,
     EMBEDDINGGEMMA2_REPO,
     EMBEDDINGGEMMA2_REVISION,
+    PIXAI_TAGGER_REPO,
+    PIXAI_TAGGER_REVISION,
     SIGLIP2_REPO,
     SIGLIP2_REVISION,
     SIGLIP2_TEXTS,
@@ -94,6 +96,7 @@ _EG2_OTHER_RE = re.compile(
 )
 _SIGLIP_TEXT_LAYER_RE = re.compile(r"^layers\.(\d+)\.(self_attn|mlp)\.(q_proj|k_proj|v_proj|out_proj|fc1|fc2)$")
 _SIGLIP_IMAGE_LAYER_RE = re.compile(r"^blocks\.(\d+)\.(attn|mlp)\.(qkv|proj|fc1|fc2)$")
+_TAGGER_BLOCK_RE = re.compile(r"^blocks\.(\d+)\.(attn|mlp)\.(qkv|proj|fc1|fc2)$")
 
 
 @dataclass
@@ -396,14 +399,9 @@ def load_calibration_and_holdout_data(
     captions: list[str] = []
 
     if calib_image_dir is not None:
-        paths = sorted(
-            p for p in calib_image_dir.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-        )
-        if len(paths) < need_images:
-            raise SystemExit(f"{calib_image_dir}: found {len(paths)} images, need at least {need_images}")
-        chosen = rng.choice(len(paths), size=need_images, replace=False)
-        for idx in chosen:
-            with PIL.Image.open(paths[int(idx)]) as im:
+        paths = _sample_local_image_paths(calib_image_dir, need_images, rng)
+        for p in paths:
+            with PIL.Image.open(p) as im:
                 images.append(im.convert("RGB"))
     else:
         half = need_images // 2
@@ -444,6 +442,158 @@ def load_calibration_and_holdout_data(
 # ---------------------------------------------------------------------------
 # Compiled GPU quantization solvers (SmoothQuant + Weight Clipping + GPTQ)
 # ---------------------------------------------------------------------------
+
+
+def _sample_local_image_paths(root: Path, need: int, rng: np.random.Generator) -> list[Path]:
+    """Bounded, deterministic sampling from a local directory (flat or with subdirectories)."""
+    exts = {".jpg", ".jpeg", ".png", ".webp"}
+    direct = sorted(p for p in root.iterdir() if p.is_file() and p.suffix.lower() in exts)
+    if len(direct) >= need:
+        chosen = rng.choice(len(direct), size=need, replace=False)
+        return [direct[int(i)] for i in chosen]
+
+    subdirs = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    per_dir_cap = max(need * 4, 2000)
+    pool: list[Path] = list(direct)
+    for sub in subdirs:
+        sub_count = 0
+        stack = [sub]
+        while stack and sub_count < per_dir_cap:
+            cur = stack.pop()
+            try:
+                entries = sorted(cur.iterdir())
+            except OSError:
+                continue
+            nested: list[Path] = []
+            for p in entries:
+                if p.name.startswith("."):
+                    continue
+                if p.is_dir():
+                    nested.append(p)
+                elif p.is_file() and p.suffix.lower() in exts:
+                    pool.append(p)
+                    sub_count += 1
+                    if sub_count >= per_dir_cap:
+                        break
+            for n in reversed(nested):
+                stack.append(n)
+    if len(pool) < need:
+        raise SystemExit(f"{root}: found {len(pool)} images, need at least {need}")
+    chosen = rng.choice(len(pool), size=need, replace=False)
+    return [pool[int(i)] for i in chosen]
+
+
+def _load_tagger_images(
+    *,
+    num_calib_images: int,
+    num_val_images: int,
+    calib_image_dir: Path | None,
+    seed: int = 42,
+) -> tuple[list[PIL.Image.Image], list[PIL.Image.Image]]:
+    rng = np.random.default_rng(seed)
+    need = num_calib_images + num_val_images
+    images: list[PIL.Image.Image] = []
+    if calib_image_dir is not None:
+        paths = _sample_local_image_paths(calib_image_dir, need, rng)
+        for p in paths:
+            try:
+                with PIL.Image.open(p) as im:
+                    images.append(im.copy())
+            except Exception:
+                continue
+        if len(images) < need:
+            raise SystemExit(f"{calib_image_dir}: decoded only {len(images)} valid images, need {need}")
+    else:
+        flickr_shards = _ensure_parquet_shards(FLICKR30K_REPO, FLICKR30K_REVISION, FLICKR30K_PATTERNS, expected_min=9)
+        im_f, _ = _sample_images_from_parquet(flickr_shards, ["image", "caption"], need, rng)
+        images.extend(im_f)
+    perm = rng.permutation(len(images))
+    images = [images[int(i)] for i in perm]
+    return images[:num_calib_images], images[num_calib_images : num_calib_images + num_val_images]
+
+
+def _build_tagger_groups(tagger_model: nn.Module) -> list[ProjectionGroup]:
+    mods = dict(tagger_model.named_modules())
+    grouped: dict[str, list[LinearMember]] = {}
+    in_dims: dict[str, int] = {}
+    fold_info: dict[str, tuple[nn.Module | None, str | None, str | None]] = {}
+
+    for module_name, module in tagger_model.named_modules():
+        if not isinstance(module, nn.Linear):
+            continue
+        m = _TAGGER_BLOCK_RE.match(module_name)
+        if m is None:
+            continue
+        idx, block, proj = m.groups()
+        prefix = f"blocks.{idx}"
+        if block == "attn" and proj == "qkv":
+            gkey = f"{prefix}.attn.qkv"
+            tensors = [f"{prefix}.attn.{p}_proj.weight" for p in ("q", "k", "v")]
+            ln = mods.get(f"{prefix}.norm1")
+            fold = (ln, f"{prefix}.norm1.weight", f"{prefix}.norm1.bias")
+        elif block == "mlp" and proj == "fc1":
+            gkey = f"{prefix}.mlp.fc1"
+            tensors = [f"{prefix}.mlp.fc1.weight"]
+            ln = mods.get(f"{prefix}.norm2")
+            fold = (ln, f"{prefix}.norm2.weight", f"{prefix}.norm2.bias")
+        elif block == "attn" and proj == "proj":
+            gkey = f"{prefix}.attn.proj"
+            tensors = [f"{prefix}.attn.proj.weight"]
+            fold = (None, None, None)
+        elif block == "mlp" and proj == "fc2":
+            gkey = f"{prefix}.mlp.fc2"
+            tensors = [f"{prefix}.mlp.fc2.weight"]
+            fold = (None, None, None)
+        else:
+            continue
+        grouped.setdefault(gkey, []).append(LinearMember(module=module, tensor_names=tensors))
+        in_dims[gkey] = module.in_features
+        fold_info.setdefault(gkey, fold)
+
+    out: list[ProjectionGroup] = []
+    for key in sorted(grouped):
+        nm, wk, bk = fold_info[key]
+        out.append(
+            ProjectionGroup(
+                name=key,
+                members=grouped[key],
+                in_dim=in_dims[key],
+                fold_norm_module=nm,
+                fold_weight_key=wk,
+                fold_bias_key=bk,
+            )
+        )
+    return out
+
+
+def _tagger_holdout_metrics(ref_logits: np.ndarray, cand_logits: np.ndarray, raw_cfg: dict[str, Any]) -> dict[str, Any]:
+    ref_p = 1.0 / (1.0 + np.exp(-np.clip(ref_logits, -40.0, 40.0)))
+    cand_p = 1.0 / (1.0 + np.exp(-np.clip(cand_logits, -40.0, 40.0)))
+    cat_thresh = raw_cfg.get("category_best_threshold") or {}
+    thresholds = np.full(ref_logits.shape[1], 0.25, dtype=np.float32)
+    offset = 0
+    for cat, count in raw_cfg.get("tags_split", []):
+        thresholds[offset : offset + int(count)] = float(cat_thresh.get(cat, 0.25))
+        offset += int(count)
+    ref_pos = ref_p >= thresholds[None, :]
+    cand_pos = cand_p >= thresholds[None, :]
+    tp = int(np.logical_and(ref_pos, cand_pos).sum())
+    fp = int(np.logical_and(~ref_pos, cand_pos).sum())
+    fn = int(np.logical_and(ref_pos, ~cand_pos).sum())
+    prec = tp / max(tp + fp, 1)
+    rec = tp / max(tp + fn, 1)
+    f1 = 2.0 * prec * rec / max(prec + rec, 1e-12)
+    return {
+        "prob_mean_abs_diff": float(np.abs(ref_p - cand_p).mean()),
+        "prob_max_abs_diff": float(np.abs(ref_p - cand_p).max()),
+        "logit_mean_abs_diff": float(np.abs(ref_logits - cand_logits).mean()),
+        "tag_precision": float(prec),
+        "tag_recall": float(rec),
+        "tag_f1": float(f1),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+    }
 
 
 def _eval_alpha_cols_eager(
@@ -898,8 +1048,9 @@ def calibrate_w8a8(
     """Calibrate SmoothQuant + Weight Clipping + GPTQ + Pre-Norm folding on GPU and verify on disjoint holdout."""
     is_text_only = model_name in ("embeddinggemma2-text", "embeddinggemma2_text", "siglip2-text", "siglip2_text")
     base_model = model_name.removesuffix("-text").removesuffix("_text")
-    if base_model not in ("embeddinggemma2", "siglip2"):
+    if base_model not in ("embeddinggemma2", "siglip2", "pixai-tagger"):
         raise ValueError(f"unsupported model {model_name!r}")
+    is_tagger = base_model == "pixai-tagger"
     want_audio = base_model == "embeddinggemma2" and not is_text_only
 
     torch.set_grad_enabled(False)
@@ -910,35 +1061,79 @@ def calibrate_w8a8(
     alpha_cols_fn, clip_fn, gptq_blk_fn = _make_compiled_kernels(can_compile)
 
     t_start = time.perf_counter()
-    print(
-        f"[calibrate] loading disjoint calibration ({num_calib_images} img, {num_calib_texts} txt"
-        + (f", {num_calib_audios} aud" if want_audio else "")
-        + f") & holdout ({num_val_images} img, {num_val_texts} txt"
-        + (f", {num_val_audios} aud" if want_audio else "")
-        + ") datasets...",
-        flush=True,
-    )
-    calib_imgs, val_imgs, calib_txts, val_txts = load_calibration_and_holdout_data(
-        num_calib_images=num_calib_images,
-        num_val_images=num_val_images,
-        num_calib_texts=num_calib_texts,
-        num_val_texts=num_val_texts,
-        calib_image_dir=calib_image_dir,
-        seed=seed,
-    )
-    calib_audios, val_audios = (
-        load_audio_calibration_and_holdout_data(
-            num_calib_audios=num_calib_audios,
-            num_val_audios=num_val_audios,
+    if is_tagger:
+        print(
+            f"[calibrate] loading disjoint tagger calibration ({num_calib_images} img) & holdout ({num_val_images} img)...",
+            flush=True,
+        )
+        calib_imgs, val_imgs = _load_tagger_images(
+            num_calib_images=num_calib_images,
+            num_val_images=num_val_images,
+            calib_image_dir=calib_image_dir,
             seed=seed,
         )
-        if want_audio
-        else ([], [])
-    )
+        calib_txts, val_txts, calib_audios, val_audios = [], [], [], []
+    else:
+        print(
+            f"[calibrate] loading disjoint calibration ({num_calib_images} img, {num_calib_texts} txt"
+            + (f", {num_calib_audios} aud" if want_audio else "")
+            + f") & holdout ({num_val_images} img, {num_val_texts} txt"
+            + (f", {num_val_audios} aud" if want_audio else "")
+            + ") datasets...",
+            flush=True,
+        )
+        calib_imgs, val_imgs, calib_txts, val_txts = load_calibration_and_holdout_data(
+            num_calib_images=num_calib_images,
+            num_val_images=num_val_images,
+            num_calib_texts=num_calib_texts,
+            num_val_texts=num_val_texts,
+            calib_image_dir=calib_image_dir,
+            seed=seed,
+        )
+        calib_audios, val_audios = (
+            load_audio_calibration_and_holdout_data(
+                num_calib_audios=num_calib_audios,
+                num_val_audios=num_val_audios,
+                seed=seed,
+            )
+            if want_audio
+            else ([], [])
+        )
 
     active_masks: dict[str, torch.Tensor | None] = {"text": None, "vision": None, "audio": None}
+    tagger_raw_cfg: dict[str, Any] | None = None
 
-    if base_model == "embeddinggemma2":
+    if is_tagger:
+        from picurate.tagger.model import TaggerPreprocess
+        from picurate.tagger.model import load_model as load_tagger_model
+
+        repo = repo or PIXAI_TAGGER_REPO
+        revision = revision or PIXAI_TAGGER_REVISION
+        loaded_tagger = load_tagger_model(repo, revision=revision, device=str(device), dtype=torch.float32)
+        tagger_net = loaded_tagger.model
+        tagger_raw_cfg = loaded_tagger.config
+        groups = _build_tagger_groups(tagger_net)
+        prep = TaggerPreprocess(tagger_net.cfg.img_size, np.dtype(np.float32))
+        calib_arrs = [prep(im) for im in calib_imgs]
+        val_arrs = [prep(im) for im in val_imgs]
+        tagger_bs = 2
+
+        def run_calib() -> None:
+            for s in range(0, len(calib_arrs), tagger_bs):
+                x = torch.from_numpy(np.stack(calib_arrs[s : s + tagger_bs], axis=0)).to(device)
+                _ = tagger_net(x)
+
+        def run_holdout() -> dict[str, np.ndarray]:
+            outs = []
+            for s in range(0, len(val_arrs), tagger_bs):
+                x = torch.from_numpy(np.stack(val_arrs[s : s + tagger_bs], axis=0)).to(device)
+                outs.append(tagger_net(x).detach().cpu().numpy())
+            return {"holdout_logits": np.vstack(outs)}
+
+        mask_getter = lambda _gname, _x: None
+        cleanup_hooks = []
+
+    elif base_model == "embeddinggemma2":
         repo = repo or EMBEDDINGGEMMA2_REPO
         revision = revision or EMBEDDINGGEMMA2_REVISION
         cfg_kwargs = {"vision_config": None, "audio_config": None} if is_text_only else {}
@@ -1339,6 +1534,21 @@ def calibrate_w8a8(
     for k, row in holdout_summary["cases"].items():
         print(f"  {k:20s} n={row['count']:3d}  min={row['min_cosine']:.6f}  mean={row['mean_cosine']:.6f}", flush=True)
 
+    tagger_metrics: dict[str, Any] | None = None
+    if is_tagger and tagger_raw_cfg is not None:
+        tagger_metrics = _tagger_holdout_metrics(
+            ref_holdout["holdout_logits"],
+            cand_holdout["holdout_logits"],
+            tagger_raw_cfg,
+        )
+        print(
+            f"[calibrate] tagger holdout: F1={tagger_metrics['tag_f1']:.4f} "
+            f"(P={tagger_metrics['tag_precision']:.4f}, R={tagger_metrics['tag_recall']:.4f}, "
+            f"prob_mean_diff={tagger_metrics['prob_mean_abs_diff']:.5f}, "
+            f"prob_max_diff={tagger_metrics['prob_max_abs_diff']:.4f})",
+            flush=True,
+        )
+
     if holdout_summary["min_cosine"] is not None and holdout_summary["min_cosine"] < 0.98:
         raise SystemExit(f"holdout min_cosine {holdout_summary['min_cosine']:.6f} < 0.98 safety gate")
     if holdout_summary["mean_cosine"] is not None and holdout_summary["mean_cosine"] < 0.995:
@@ -1348,19 +1558,23 @@ def calibrate_w8a8(
         "scheme": "w8a8_smooth_clip_gptq_fold",
         "datasets": {
             "images": (
-                str(calib_image_dir)
+                "local_image_dir"
                 if calib_image_dir is not None
                 else [f"{FLICKR30K_REPO}@{FLICKR30K_REVISION[:12]}", f"{COCO_REPO}@{COCO_REVISION[:12]}"]
             ),
-            "texts": [
-                f"{FLICKR30K_REPO}@{FLICKR30K_REVISION[:12]}",
-                f"{COCO_REPO}@{COCO_REVISION[:12]}",
-                f"{WIKIPEDIA_REPO}@{WIKIPEDIA_REVISION[:12]}(en,zh,ja)",
-            ],
+            "texts": (
+                []
+                if is_tagger
+                else [
+                    f"{FLICKR30K_REPO}@{FLICKR30K_REVISION[:12]}",
+                    f"{COCO_REPO}@{COCO_REVISION[:12]}",
+                    f"{WIKIPEDIA_REPO}@{WIKIPEDIA_REVISION[:12]}(en,zh,ja)",
+                ]
+            ),
             "calib_images": num_calib_images,
             "val_images": num_val_images,
-            "calib_texts": num_calib_texts,
-            "val_texts": num_val_texts,
+            "calib_texts": 0 if is_tagger else num_calib_texts,
+            "val_texts": 0 if is_tagger else num_val_texts,
             "audios": (
                 [
                     f"{FLEURS_REPO}@{FLEURS_REVISION[:12]}(en,zh,ja)",
@@ -1391,6 +1605,8 @@ def calibrate_w8a8(
         },
         "holdout_verification": holdout_summary,
     }
+    if tagger_metrics is not None:
+        report["tagger_holdout"] = tagger_metrics
     return CalibrationResult(
         model_name=base_model,
         quant_tensors=quant_tensors,
@@ -1453,6 +1669,8 @@ def load_calibration_safetensors(path: Path, expected_model: str) -> Calibration
         )
         for name in quant_q
     }
+    if tagger_metrics is not None:
+        report["tagger_holdout"] = tagger_metrics
     return CalibrationResult(
         model_name=base_model,
         quant_tensors=quant_tensors,
@@ -1463,7 +1681,7 @@ def load_calibration_safetensors(path: Path, expected_model: str) -> Calibration
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=("embeddinggemma2", "siglip2"), required=True)
+    parser.add_argument("--model", choices=("embeddinggemma2", "siglip2", "pixai-tagger"), required=True)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--calib-images", type=int, default=96)
     parser.add_argument("--val-images", type=int, default=32)

@@ -16,7 +16,6 @@ from collections.abc import Callable
 from pathlib import Path
 
 import click
-import torch
 import tqdm
 from blake3 import blake3
 from click.core import ParameterSource
@@ -42,9 +41,8 @@ from .captions import (
     parse_replacements,
     split_tag_list,
 )
-from .model import default_repo_id
 from .tag_db import Binding, TagDB, TagDBMismatchError, default_score_floor
-from .tagger import PRECISIONS, PendingProbs, Tagger
+from .tagger import DEFAULT_TAGGER_REPO, PRECISIONS, NativeTagger, PendingProbs, Tagger
 
 logger = logging.getLogger(__name__)
 
@@ -220,13 +218,15 @@ run_options = _options(
 )  # fmt: skip
 
 model_options = _options(
-    click.option("--model", "-m", default=default_repo_id, show_default=True, help="Hugging Face repo id, or a local directory with config.json + model.safetensors."),
+    click.option("--model", "-m", default=DEFAULT_TAGGER_REPO, show_default=True, help="Hugging Face repo id, or a local directory with config.json + model.safetensors."),
     click.option("--revision", default=None, help="Hub revision (default: the snapshot this implementation was verified against, for the default model)."),
-    click.option("--device", "-c", default="cuda" if torch.cuda.is_available() else "cpu", show_default=True),
-    click.option("--dtype", type=click.Choice(tuple(PRECISIONS)), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),
+    click.option("--native-model-dir", type=click.Path(exists=True, file_okay=False), default=None, help="Run in-process on CPU via picurate_native using this packed pixai-tagger model directory (no PyTorch required)."),
+    click.option("--native-isa", type=click.Choice(("auto", "avx2", "avx-vnni", "avx512")), default="auto", show_default=True, help="SIMD instruction set override for --native-model-dir."),
+    click.option("--device", "-c", default=None, help="PyTorch device (default: cuda if available, else cpu). Ignored with --native-model-dir."),
+    click.option("--dtype", type=click.Choice(PRECISIONS), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),
     click.option("--compile", "compile_", is_flag=True, help="torch.compile for a fixed batch shape: ~1.5x faster on an RTX 4080 SUPER, slower start."),
     click.option("--batch-size", "-b", type=click.IntRange(1), default=None,
-                 help="Images per forward pass (default: 16 on CUDA, 4 on CPU). VRAM ~1 GiB + 0.15 GiB per image in fp16."),
+                 help="Images per forward pass (default: 16 on CUDA, 4 on CPU/native). VRAM ~1 GiB + 0.15 GiB per image in fp16."),
     click.option("--workers", "-j", type=int, default=None, help="Image decoder threads/processes (default: number of CPUs)."),
 )  # fmt: skip
 
@@ -273,16 +273,30 @@ def _output_path(value: str | None) -> str | None:
     return value
 
 
-def _tagger(kw: dict) -> Tagger:
+def _tagger(kw: dict) -> Tagger | NativeTagger:
+    native_dir = kw.pop("native_model_dir")
+    native_isa = kw.pop("native_isa")
     device = kw.pop("device")
+    model = kw.pop("model")
+    revision = kw.pop("revision")
+    dtype = kw.pop("dtype")
+    compile_ = kw.pop("compile_")
+    if native_dir is not None:
+        if kw["batch_size"] is None:
+            kw["batch_size"] = 4
+        return NativeTagger(native_dir, isa=native_isa, batch_size=kw["batch_size"])
+    if device is None:
+        import torch
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     if kw["batch_size"] is None:
         kw["batch_size"] = 16 if device.startswith("cuda") else 4
     return Tagger(
-        kw.pop("model"),
-        revision=kw.pop("revision"),
+        model,
+        revision=revision,
         device=device,
-        dtype=kw.pop("dtype"),
-        compile=kw.pop("compile_"),
+        dtype=dtype,
+        compile=compile_,
         batch_size=kw["batch_size"],
     )
 

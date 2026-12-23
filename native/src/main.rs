@@ -5,15 +5,17 @@ use picurate_cpu::audio::{
 };
 use picurate_cpu::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
 use picurate_cpu::image::{
-    DEFAULT_SIGLIP_SEQ_LEN, GEMMA_PATCH, GEMMA_POOLING, SIGLIP_PATCH, decode_image,
-    preprocess_gemma_image, preprocess_siglip_image,
+    AlphaPolicy, DEFAULT_SIGLIP_SEQ_LEN, GEMMA_PATCH, GEMMA_POOLING, SIGLIP_PATCH, decode_image,
+    decode_image_with_policy, preprocess_gemma_image, preprocess_siglip_image,
+    preprocess_tagger_u8_chw,
 };
-use picurate_cpu::ops::l2_normalize_rows;
+use picurate_cpu::ops::{l2_normalize_rows, sigmoid_in_place};
 use picurate_cpu::{
     BenchBacking, BenchConfig, BenchOutputFormat, BenchWorkloadChoice, ENGINE_NAME,
     EmbeddingGemma2Model, EmbeddingGemma2TextModel, EmbeddingGemma2Tokenizer, Error, IsaChoice,
-    LogFormat, LogLevel, LogTimestamps, ModelDir, Result, ServerConfig, Siglip2Model,
-    Siglip2TextConfig, Siglip2TextModel, Siglip2Tokenizer, VERSION, init_isa, run_bench, serve,
+    LogFormat, LogLevel, LogTimestamps, ModelDir, PixaiTaggerModel, Result, ServerConfig,
+    Siglip2Model, Siglip2TextConfig, Siglip2TextModel, Siglip2Tokenizer, VERSION, init_isa,
+    patchify_tagger_u8_chw, run_bench, serve,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -872,6 +874,80 @@ fn run() -> Result<()> {
                 ModelDir::open(&model_dir)?
             };
             let model = dir.metadata().model.clone();
+            if model == "pixai_tagger" {
+                let Some(path) = input_file else {
+                    return Err(Error::new(
+                        "pixai_tagger encode requires --input-file with image paths",
+                    ));
+                };
+                let records = parse_records(&path)?;
+                let tagger = PixaiTaggerModel::from_dir(&dir)?;
+                let cfg = tagger.config();
+                let mut image_paths = Vec::with_capacity(records.len());
+                for rec in &records {
+                    match rec {
+                        CliRecord::Object { images, .. } if images.len() == 1 => {
+                            image_paths.push(images[0].clone());
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                "pixai_tagger records must be objects with a single `image` path",
+                            ));
+                        }
+                    }
+                }
+                let batch = image_paths.len();
+                let plane_bytes = 3 * cfg.img_size * cfg.img_size;
+                let mut chw_batch = vec![0u8; batch * plane_bytes];
+                for (i, img_path) in image_paths.iter().enumerate() {
+                    let bytes = fs::read(img_path)?;
+                    let dec = decode_image_with_policy(
+                        &bytes,
+                        usize::MAX,
+                        AlphaPolicy::CompositeWhite255,
+                    )?;
+                    let chw = preprocess_tagger_u8_chw(&dec.image, cfg.img_size)?;
+                    chw_batch[i * plane_bytes..(i + 1) * plane_bytes].copy_from_slice(&chw);
+                }
+                let mut patches = vec![0.0f32; batch * cfg.num_patches() * cfg.patch_dim()];
+                patchify_tagger_u8_chw(
+                    &chw_batch,
+                    batch,
+                    cfg.img_size,
+                    cfg.patch_size,
+                    &mut patches,
+                )?;
+                let mut logits = if let Some(d) = dump_dir.as_deref() {
+                    fs::create_dir_all(d)?;
+                    fs::write(d.join("tagger_u8_chw.u8"), &chw_batch)?;
+                    tagger.encode_patches_with_trace(&patches, batch, |name, values, shape| {
+                        write_trace_file(d, name, values, shape)
+                    })?
+                } else {
+                    tagger.encode_patches_with_trace(&patches, batch, |_, _, _| Ok(()))?
+                };
+                if normalize {
+                    sigmoid_in_place(&mut logits);
+                }
+                if let Some(d) = dump_dir.as_deref() {
+                    write_raw_f32(&d.join("final_raw.f32"), &logits)?;
+                }
+                if let Some(path) = output {
+                    write_raw_f32(&path, &logits)?;
+                } else {
+                    let rows: Vec<&[f32]> = logits.chunks_exact(cfg.num_classes).collect();
+                    write_json(
+                        None,
+                        &json!({
+                            "model": "pixai_tagger",
+                            "num_classes": cfg.num_classes,
+                            "sigmoid": normalize,
+                            "scores": rows,
+                        }),
+                    )?;
+                }
+                return Ok(());
+            }
             if model == "embeddinggemma2" || model == "siglip2" {
                 let records = match (input_file, text.is_empty()) {
                     (Some(path), true) => parse_records(&path)?,

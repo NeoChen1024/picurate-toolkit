@@ -15,6 +15,8 @@ EMBEDDINGGEMMA2_REPO = "google/embeddinggemma-2"
 EMBEDDINGGEMMA2_REVISION = "f9972ac22e696a105c482202646979e33e4b5a1e"
 SIGLIP2_REPO = "google/siglip2-so400m-patch16-naflex"
 SIGLIP2_REVISION = "cc24074f717b612951c2dead130904ab9b65a81e"
+PIXAI_TAGGER_REPO = "pixai-labs/pixai-tagger-v1.0"
+PIXAI_TAGGER_REVISION = "9fe10addf9326e292da8a85a98ea74cd91b41771"
 
 IMAGE_SPECS = {
     "landscape_320x240": {"width": 320, "height": 240, "seed": 1},

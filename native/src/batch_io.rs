@@ -12,6 +12,7 @@ use crate::image::{
 };
 use crate::runtime::WorkerGroup;
 use crate::siglip2_image::Siglip2Model;
+use crate::tagger::PixaiTaggerModel;
 use rayon::prelude::*;
 use std::fs;
 use std::sync::Arc;
@@ -771,6 +772,238 @@ impl NativeSiglipFileStreamer {
 }
 
 impl Drop for NativeSiglipFileStreamer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.rx.lock() {
+            guard.take();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// One encoded batch produced by [`NativeTaggerFileStreamer`].
+pub struct EncodedTaggerFileBatch {
+    pub metas: Vec<DecodedFileMeta>,
+    /// Contiguous `[metas.len(), num_classes]` sigmoid probabilities.
+    pub probs: Vec<f32>,
+    pub num_classes: usize,
+    pub failures: Vec<FileFailure>,
+}
+
+/// End-to-end Rust CPU streaming tagger: sequential I/O (`io_threads=1`) + `BLAKE3` + Rayon
+/// white-composited letterbox resize + NUMA-pinned `WorkerGroup` `PixaiTaggerModel` inference.
+pub struct NativeTaggerFileStreamer {
+    rx: std::sync::Mutex<Option<Receiver<Result<EncodedTaggerFileBatch>>>>,
+    cancel: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl NativeTaggerFileStreamer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        paths: Vec<String>,
+        replicas: Vec<Arc<PixaiTaggerModel>>,
+        groups: Vec<Arc<WorkerGroup>>,
+        replica_for_group: Vec<usize>,
+        batch_size: usize,
+        io_threads: usize,
+        prefetch_batches: usize,
+    ) -> Result<Self> {
+        let batch_size = batch_size.max(1);
+        let prefetch = prefetch_batches.max(1);
+        let n_groups = groups.len().max(1);
+        let img_size = replicas[0].config().img_size;
+        let num_classes = replicas[0].config().num_classes;
+        let plane_bytes = 3 * img_size * img_size;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = sync_channel::<Result<EncodedTaggerFileBatch>>(prefetch + n_groups);
+        let cancel_worker = Arc::clone(&cancel);
+
+        let worker = thread::spawn(move || {
+            let paths_arc = Arc::new(paths);
+            let read_chunk = (batch_size * 2).clamp(4, 16);
+            let (raw_rx, io_handles) = spawn_chunked_file_readers(
+                paths_arc,
+                io_threads,
+                read_chunk,
+                Arc::clone(&cancel_worker),
+            );
+
+            type PreBatch = (Vec<DecodedFileMeta>, Vec<u8>, Vec<FileFailure>);
+            let (pre_tx, pre_rx) = sync_channel::<PreBatch>((n_groups * 2).max(2));
+            let pre_rx = Arc::new(std::sync::Mutex::new(pre_rx));
+
+            let mut compute_handles = Vec::with_capacity(n_groups);
+            for (gid, wg) in groups.iter().cloned().enumerate() {
+                let model = Arc::clone(&replicas[replica_for_group[gid]]);
+                let rx_shared = Arc::clone(&pre_rx);
+                let tx_done = out_tx.clone();
+                let cancel_compute = Arc::clone(&cancel_worker);
+                compute_handles.push(thread::spawn(move || {
+                    loop {
+                        if cancel_compute.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let next = {
+                            let guard = rx_shared.lock().expect("tagger pre_rx mutex");
+                            guard.recv().ok()
+                        };
+                        let Some((metas, chw_batch, failures)) = next else {
+                            break;
+                        };
+                        if metas.is_empty() {
+                            if tx_done
+                                .send(Ok(EncodedTaggerFileBatch {
+                                    metas,
+                                    probs: Vec::new(),
+                                    num_classes,
+                                    failures,
+                                }))
+                                .is_err()
+                            {
+                                cancel_compute.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            continue;
+                        }
+                        let count = metas.len();
+                        let encoded = wg.install(|| model.encode_u8_chw_probs(&chw_batch, count));
+                        let msg = encoded.map(|probs| EncodedTaggerFileBatch {
+                            metas,
+                            probs,
+                            num_classes,
+                            failures,
+                        });
+                        if tx_done.send(msg).is_err() {
+                            cancel_compute.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }));
+            }
+            drop(out_tx);
+
+            let n_decode = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 8))
+                .unwrap_or(2);
+            let decode_pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_decode)
+                .thread_name(|i| format!("picurate-tag-dec-{i}"))
+                .build();
+
+            let mut metas = Vec::with_capacity(batch_size);
+            let mut chw_batch = Vec::with_capacity(batch_size * plane_bytes);
+            let mut failures = Vec::new();
+
+            for raw_chunk in raw_rx {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    break;
+                }
+                let decode_one = |raw: RawReadItem| match raw.result {
+                    Err(message) => Err(FileFailure::IoError {
+                        index: raw.index,
+                        message,
+                    }),
+                    Ok((read_meta, bytes)) => {
+                        match decode_image_with_policy(
+                            &bytes,
+                            usize::MAX,
+                            AlphaPolicy::CompositeWhite255,
+                        ) {
+                            Ok(dec) => {
+                                let width = dec.image.width;
+                                let height = dec.image.height;
+                                let format = dec.format;
+                                match preprocess_tagger_u8_chw(&dec.image, img_size) {
+                                    Ok(chw) => Ok((
+                                        DecodedFileMeta {
+                                            index: read_meta.index,
+                                            mtime: read_meta.mtime,
+                                            size: read_meta.size,
+                                            width,
+                                            height,
+                                            format,
+                                            blake3: read_meta.blake3,
+                                        },
+                                        chw,
+                                    )),
+                                    Err(err) => Err(FileFailure::DecodeFallback {
+                                        meta: read_meta,
+                                        message: err.to_string(),
+                                    }),
+                                }
+                            }
+                            Err(err) => Err(FileFailure::DecodeFallback {
+                                meta: read_meta,
+                                message: err.to_string(),
+                            }),
+                        }
+                    }
+                };
+                let decoded_chunk: Vec<
+                    std::result::Result<(DecodedFileMeta, Vec<u8>), FileFailure>,
+                > = match &decode_pool {
+                    Ok(pool) => {
+                        pool.install(|| raw_chunk.into_par_iter().map(decode_one).collect())
+                    }
+                    Err(_) => raw_chunk.into_iter().map(decode_one).collect(),
+                };
+
+                for entry in decoded_chunk {
+                    match entry {
+                        Ok((meta, chw)) => {
+                            metas.push(meta);
+                            chw_batch.extend_from_slice(&chw);
+                            if metas.len() == batch_size {
+                                let batch = (
+                                    std::mem::replace(&mut metas, Vec::with_capacity(batch_size)),
+                                    std::mem::replace(
+                                        &mut chw_batch,
+                                        Vec::with_capacity(batch_size * plane_bytes),
+                                    ),
+                                    std::mem::take(&mut failures),
+                                );
+                                if pre_tx.send(batch).is_err() {
+                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(fail) => failures.push(fail),
+                    }
+                }
+            }
+
+            if !cancel_worker.load(Ordering::Relaxed) && (!metas.is_empty() || !failures.is_empty())
+            {
+                let _ = pre_tx.send((metas, chw_batch, failures));
+            }
+            drop(pre_tx);
+
+            for h in compute_handles {
+                let _ = h.join();
+            }
+            for h in io_handles {
+                let _ = h.join();
+            }
+        });
+
+        Ok(Self {
+            rx: std::sync::Mutex::new(Some(out_rx)),
+            cancel,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn next_batch(&self) -> Option<Result<EncodedTaggerFileBatch>> {
+        let guard = self.rx.lock().expect("NativeTaggerFileStreamer rx lock");
+        guard.as_ref()?.recv().ok()
+    }
+}
+
+impl Drop for NativeTaggerFileStreamer {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.rx.lock() {
