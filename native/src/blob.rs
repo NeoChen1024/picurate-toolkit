@@ -482,6 +482,14 @@ impl Blob {
         &self.metadata
     }
 
+    /// Whether this blob was packed with W8A8 linear weights.
+    pub fn is_w8a8_quantized(&self) -> bool {
+        self.metadata
+            .extra
+            .get("quantization")
+            .is_some_and(|value| !value.is_null())
+    }
+
     pub fn entries(&self) -> &[TensorEntry] {
         &self.entries
     }

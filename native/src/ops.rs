@@ -11,6 +11,7 @@ thread_local! {
     static PACKED_ACTIVATION: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static QUANT_WORKSPACE: RefCell<QuantWorkspace> = RefCell::new(QuantWorkspace::default());
     static ATTENTION_WORKSPACE: RefCell<AttentionWorkspace> = RefCell::new(AttentionWorkspace::default());
+    static PACK_MEAN_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Default)]
@@ -38,12 +39,26 @@ impl QuantWorkspace {
     }
 }
 
+/// Per-worker scratch for INT8 QK attention.
+#[derive(Default)]
+pub struct Int8AttentionScratch {
+    q_i8: Vec<i8>,
+    q_scales: Vec<f32>,
+    q_sums: Vec<i32>,
+    k_packed: Vec<u8>,
+    k_scales: Vec<f32>,
+    k_mean: Vec<f32>,
+}
+
 /// Per-worker scratch for packed attention and online softmax.
 #[derive(Default)]
 pub struct AttentionWorkspace {
     pub scratch: Vec<f32>,
     pub packed_keys: Vec<f32>,
     pub packed_values: Vec<f32>,
+    pub packed_keys_u8: Vec<u8>,
+    pub packed_key_scales: Vec<f32>,
+    pub int8: Int8AttentionScratch,
 }
 
 /// Run `f` with the current worker's reusable attention scratch buffers.
@@ -52,6 +67,21 @@ pub fn with_attention_workspace<R>(f: impl FnOnce(&mut AttentionWorkspace) -> R)
 }
 
 const PACKED_GEMM_MIN_ROWS: usize = 128;
+
+/// Packed per-head key buffer for prepacked INT8 QK attention.
+#[derive(Clone, Copy)]
+pub struct Int8PackedKeys<'a> {
+    pub data: &'a [u8],
+    pub scales: &'a [f32],
+    pub panels: usize,
+}
+
+/// Key representation supplied to [`attention_online_packed`].
+#[derive(Clone, Copy)]
+pub enum PrepackedKeys<'a> {
+    Fp32 { data: &'a [f32], stride: usize },
+    Int8(Int8PackedKeys<'a>),
+}
 
 /// W8A8 INT8 linear weight in AVX512 VNNI panel layout.
 #[derive(Clone, Copy)]
@@ -1117,6 +1147,193 @@ pub fn pack_attention_keys(
     }
 }
 
+/// Number of 16-key panels needed for `keys` attention positions.
+#[inline]
+pub fn attention_key_panels(keys: usize) -> usize {
+    keys.div_ceil(16)
+}
+
+#[inline]
+fn attention_key_panel_bytes(head_dim: usize) -> usize {
+    head_dim * 16
+}
+
+fn compute_key_mean(
+    k: &[f32],
+    k_stride: usize,
+    k_head_offset: usize,
+    head_dim: usize,
+    keys: usize,
+    valid: Option<&[u8]>,
+    mean: &mut [f32],
+) -> bool {
+    let mean = &mut mean[..head_dim];
+    mean.fill(0.0);
+    let mut count = 0usize;
+    for j in 0..keys {
+        if valid.is_some_and(|mask| mask[j] == 0) {
+            continue;
+        }
+        let row = &k[j * k_stride + k_head_offset..j * k_stride + k_head_offset + head_dim];
+        for (dst, &value) in mean.iter_mut().zip(row.iter()) {
+            *dst += value;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return false;
+    }
+    let inv = 1.0 / count as f32;
+    for value in mean.iter_mut() {
+        *value *= inv;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_key_panels_with_mean(
+    k: &[f32],
+    k_stride: usize,
+    k_head_offset: usize,
+    head_dim: usize,
+    keys: usize,
+    valid: Option<&[u8]>,
+    mean: &[f32],
+    panels: usize,
+    out: &mut [u8],
+    scales: &mut [f32],
+) {
+    let panel_bytes = attention_key_panel_bytes(head_dim);
+    assert!(panels * 16 >= keys, "INT8 key panels too small");
+    assert!(out.len() >= panels * panel_bytes, "INT8 packed key bounds");
+    assert!(scales.len() >= panels, "INT8 key scale bounds");
+    for panel in 0..panels {
+        let dst = &mut out[panel * panel_bytes..(panel + 1) * panel_bytes];
+        dst.fill(128);
+        let start = panel * 16;
+        let end = (start + 16).min(keys);
+        let mut max_abs = 0.0f32;
+        for j in start..end {
+            if valid.is_some_and(|mask| mask[j] == 0) {
+                continue;
+            }
+            let row = &k[j * k_stride + k_head_offset..j * k_stride + k_head_offset + head_dim];
+            for d in 0..head_dim {
+                max_abs = max_abs.max((row[d] - mean[d]).abs());
+            }
+        }
+        let scale = (max_abs / 127.0).max(1e-12);
+        scales[panel] = scale;
+        let inv = 1.0 / scale;
+        for j in start..end {
+            if valid.is_some_and(|mask| mask[j] == 0) {
+                continue;
+            }
+            let lane = j - start;
+            let row = &k[j * k_stride + k_head_offset..j * k_stride + k_head_offset + head_dim];
+            for d in 0..head_dim {
+                let value = (row[d] - mean[d]) * inv;
+                let quantized = value.round_ties_even().clamp(-127.0, 127.0) as i32;
+                let group = d / 4;
+                let offset = group * 16 * 4 + lane * 4 + (d % 4);
+                dst[offset] = (quantized + 128) as u8;
+            }
+        }
+    }
+}
+
+/// Pack one head's keys into unsigned INT8 panels (`[panel][head_dim/4][16][4]`)
+/// plus one FP32 scale per 16-key panel. The per-head mean is subtracted first
+/// (SageAttention `smooth_k`), which leaves softmax outputs unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_attention_keys_u8(
+    k: &[f32],
+    k_stride: usize,
+    k_head_offset: usize,
+    head_dim: usize,
+    keys: usize,
+    valid: Option<&[u8]>,
+    panels: usize,
+    out: &mut [u8],
+    scales: &mut [f32],
+) {
+    let _profile = crate::profile::scope(crate::profile::Phase::AttentionQuant);
+    assert!(
+        head_dim > 0 && head_dim % 4 == 0,
+        "INT8 attention head_dim % 4"
+    );
+    assert!(panels * 16 >= keys, "INT8 key panels too small");
+    assert!(
+        out.len() >= panels * attention_key_panel_bytes(head_dim),
+        "INT8 packed key bounds"
+    );
+    assert!(scales.len() >= panels, "INT8 key scale bounds");
+    assert!(k_stride >= k_head_offset + head_dim, "INT8 key stride");
+    assert!(
+        keys == 0 || k.len() >= (keys - 1) * k_stride + k_head_offset + head_dim,
+        "INT8 key bounds"
+    );
+    assert!(
+        valid.is_none_or(|mask| mask.len() >= keys),
+        "INT8 key mask bounds"
+    );
+    PACK_MEAN_SCRATCH.with(|cell| {
+        let mut mean = cell.borrow_mut();
+        if mean.len() < head_dim {
+            mean.resize(head_dim, 0.0);
+        }
+        if !compute_key_mean(k, k_stride, k_head_offset, head_dim, keys, valid, &mut mean) {
+            out[..panels * attention_key_panel_bytes(head_dim)].fill(128);
+            scales[..panels].fill(1e-12);
+            return;
+        }
+        pack_key_panels_with_mean(
+            k,
+            k_stride,
+            k_head_offset,
+            head_dim,
+            keys,
+            valid,
+            &mean[..head_dim],
+            panels,
+            out,
+            scales,
+        );
+    });
+}
+
+fn quantize_attention_queries(
+    q: &[f32],
+    q_stride: usize,
+    q_head_offset: usize,
+    head_dim: usize,
+    queries: usize,
+    scratch: &mut Int8AttentionScratch,
+) {
+    let padded = queries.next_multiple_of(4);
+    scratch.q_i8.resize(padded * head_dim, 0);
+    scratch.q_scales.resize(padded, 0.0);
+    scratch.q_sums.resize(padded, 0);
+    for qi in 0..queries {
+        let row = &q[qi * q_stride + q_head_offset..qi * q_stride + q_head_offset + head_dim];
+        let max_abs = row.iter().fold(0.0f32, |acc, &value| acc.max(value.abs()));
+        let scale = (max_abs / 127.0).max(1e-12);
+        let inv = 1.0 / scale;
+        let dst = &mut scratch.q_i8[qi * head_dim..(qi + 1) * head_dim];
+        let mut sum = 0i32;
+        for (slot, &value) in dst.iter_mut().zip(row.iter()) {
+            let quantized = (value * inv).round_ties_even().clamp(-127.0, 127.0) as i32;
+            *slot = quantized as i8;
+            sum += quantized;
+        }
+        scratch.q_scales[qi] = scale;
+        scratch.q_sums[qi] = sum;
+    }
+    scratch.q_i8[queries * head_dim..padded * head_dim].fill(0);
+    scratch.q_scales[queries..padded].fill(0.0);
+    scratch.q_sums[queries..padded].fill(0);
+}
+
 /// Copy one head's V rows into contiguous `[keys][head_dim]` layout.
 pub fn pack_attention_values(
     v: &[f32],
@@ -1262,6 +1479,164 @@ fn attention_scores_prepacked(
                 sum += q_row[d] * packed[d * packed_stride + key_start + kj];
             }
             out[qi * out_stride + kj] = sum;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_scores_int8_panels(
+    q_i8: &[i8],
+    q_stride: usize,
+    q_scales: &[f32],
+    q_sums: &[i32],
+    k_panels: &[u8],
+    k_scales: &[f32],
+    panel_offset: usize,
+    head_dim: usize,
+    queries: usize,
+    keys: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    let panels = keys.div_ceil(16);
+    let panel_bytes = attention_key_panel_bytes(head_dim);
+    let data_start = panel_offset * panel_bytes;
+    assert!(
+        k_panels.len() >= data_start + panels * panel_bytes,
+        "INT8 attention packed key bounds"
+    );
+    assert!(
+        k_scales.len() >= panel_offset + panels,
+        "INT8 attention key scale bounds"
+    );
+    let panel_data = &k_panels[data_start..data_start + panels * panel_bytes];
+    let panel_scales = &k_scales[panel_offset..panel_offset + panels];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx512_vnni_supported() {
+            unsafe {
+                attention_scores_int8_vnni(
+                    q_i8,
+                    q_stride,
+                    q_scales,
+                    q_sums,
+                    panel_data,
+                    panel_scales,
+                    head_dim,
+                    queries,
+                    keys,
+                    out,
+                    out_stride,
+                );
+            }
+            return;
+        }
+    }
+    for panel in 0..panels {
+        let scale_k = panel_scales[panel];
+        let base = panel * panel_bytes;
+        let cols = (keys - panel * 16).min(16);
+        for qi in 0..queries {
+            let q_row = &q_i8[qi * q_stride..qi * q_stride + head_dim];
+            let q_scale = q_scales[qi];
+            for col in 0..cols {
+                let mut acc = 0i32;
+                for d in 0..head_dim {
+                    let unsigned = panel_data[base + (d / 4) * 64 + col * 4 + (d % 4)] as i32;
+                    acc += (unsigned - 128) * i32::from(q_row[d]);
+                }
+                out[qi * out_stride + panel * 16 + col] = acc as f32 * q_scale * scale_k;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn attention_scores_int8_vnni(
+    q_i8: &[i8],
+    q_stride: usize,
+    q_scales: &[f32],
+    q_sums: &[i32],
+    k_panels: &[u8],
+    k_scales: &[f32],
+    head_dim: usize,
+    queries: usize,
+    keys: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) {
+    use std::arch::x86_64::{
+        _mm512_cvtepi32_ps, _mm512_dpbusd_epi32, _mm512_loadu_si512, _mm512_mul_ps,
+        _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_si512, _mm512_storeu_ps, _mm512_sub_ps,
+    };
+    unsafe {
+        let panels = keys.div_ceil(16);
+        let panel_bytes = attention_key_panel_bytes(head_dim);
+        let d4 = head_dim / 4;
+        let q_ptr = q_i8.as_ptr();
+        let k_ptr = k_panels.as_ptr();
+        for panel in 0..panels {
+            let panel_ptr = k_ptr.add(panel * panel_bytes);
+            let k_scale = *k_scales.get_unchecked(panel);
+            let cols = (keys - panel * 16).min(16);
+            let mut qi = 0usize;
+            while qi < queries {
+                let rows = (queries - qi).min(4);
+                let q0_ptr = q_ptr.add(qi * q_stride);
+                let q1_ptr = q0_ptr.add(q_stride);
+                let q2_ptr = q1_ptr.add(q_stride);
+                let q3_ptr = q2_ptr.add(q_stride);
+                let mut c0 = _mm512_setzero_si512();
+                let mut c1 = _mm512_setzero_si512();
+                let mut c2 = _mm512_setzero_si512();
+                let mut c3 = _mm512_setzero_si512();
+                for dg in 0..d4 {
+                    let kvec = _mm512_loadu_si512(
+                        panel_ptr.add(dg * 64) as *const std::arch::x86_64::__m512i
+                    );
+                    let qb0 = _mm512_set1_epi32(std::ptr::read_unaligned(
+                        q0_ptr.add(dg * 4) as *const u32
+                    ) as i32);
+                    let qb1 = _mm512_set1_epi32(std::ptr::read_unaligned(
+                        q1_ptr.add(dg * 4) as *const u32
+                    ) as i32);
+                    let qb2 = _mm512_set1_epi32(std::ptr::read_unaligned(
+                        q2_ptr.add(dg * 4) as *const u32
+                    ) as i32);
+                    let qb3 = _mm512_set1_epi32(std::ptr::read_unaligned(
+                        q3_ptr.add(dg * 4) as *const u32
+                    ) as i32);
+                    c0 = _mm512_dpbusd_epi32(c0, kvec, qb0);
+                    c1 = _mm512_dpbusd_epi32(c1, kvec, qb1);
+                    c2 = _mm512_dpbusd_epi32(c2, kvec, qb2);
+                    c3 = _mm512_dpbusd_epi32(c3, kvec, qb3);
+                }
+                let accumulators = [c0, c1, c2, c3];
+                for r in 0..rows {
+                    let row_index = qi + r;
+                    let correction =
+                        _mm512_set1_ps((*q_sums.get_unchecked(row_index) as f32) * 128.0);
+                    let scale = _mm512_set1_ps(*q_scales.get_unchecked(row_index) * k_scale);
+                    let values = _mm512_mul_ps(
+                        _mm512_sub_ps(
+                            _mm512_cvtepi32_ps(*accumulators.get_unchecked(r)),
+                            correction,
+                        ),
+                        scale,
+                    );
+                    let out_row = out.as_mut_ptr().add(row_index * out_stride + panel * 16);
+                    if cols == 16 {
+                        _mm512_storeu_ps(out_row, values);
+                    } else {
+                        let mut temporary = [0.0f32; 16];
+                        _mm512_storeu_ps(temporary.as_mut_ptr(), values);
+                        std::ptr::copy_nonoverlapping(temporary.as_ptr(), out_row, cols);
+                    }
+                }
+                qi += 4;
+            }
         }
     }
 }
@@ -1630,6 +2005,7 @@ pub struct AttentionMask<'a> {
     pub q_positions: Option<&'a [usize]>,
     pub k_positions: Option<&'a [usize]>,
     pub window: Option<usize>,
+    pub int8_qk: bool,
 }
 
 /// Scratch length required by [`attention_online`] for a query block and head dimension.
@@ -1725,6 +2101,7 @@ pub fn attention_online(
     out_stride: usize,
     out_head_offset: usize,
     scratch: &mut [f32],
+    int8_scratch: &mut Int8AttentionScratch,
 ) {
     attention_online_internal(
         q,
@@ -1746,6 +2123,7 @@ pub fn attention_online(
         out_stride,
         out_head_offset,
         scratch,
+        int8_scratch,
     );
 }
 
@@ -1759,8 +2137,7 @@ pub fn attention_online_packed(
     k: &[f32],
     k_stride: usize,
     k_head_offset: usize,
-    packed_keys: &[f32],
-    packed_key_stride: usize,
+    prepacked_keys: PrepackedKeys<'_>,
     v: &[f32],
     v_stride: usize,
     v_head_offset: usize,
@@ -1773,6 +2150,7 @@ pub fn attention_online_packed(
     out_stride: usize,
     out_head_offset: usize,
     scratch: &mut [f32],
+    int8_scratch: &mut Int8AttentionScratch,
 ) {
     attention_online_internal(
         q,
@@ -1781,7 +2159,7 @@ pub fn attention_online_packed(
         k,
         k_stride,
         k_head_offset,
-        Some((packed_keys, packed_key_stride)),
+        Some(prepacked_keys),
         v,
         v_stride,
         v_head_offset,
@@ -1794,6 +2172,7 @@ pub fn attention_online_packed(
         out_stride,
         out_head_offset,
         scratch,
+        int8_scratch,
     );
 }
 
@@ -1805,7 +2184,7 @@ fn attention_online_internal(
     k: &[f32],
     k_stride: usize,
     k_head_offset: usize,
-    prepacked_keys: Option<(&[f32], usize)>,
+    prepacked_keys: Option<PrepackedKeys<'_>>,
     v: &[f32],
     v_stride: usize,
     v_head_offset: usize,
@@ -1818,6 +2197,7 @@ fn attention_online_internal(
     out_stride: usize,
     out_head_offset: usize,
     scratch: &mut [f32],
+    int8_scratch: &mut Int8AttentionScratch,
 ) {
     const MAX_QUERY_BLOCK: usize = 32;
     assert!(head_dim > 0, "attention head_dim must be positive");
@@ -1878,6 +2258,31 @@ fn attention_online_internal(
         score_scratch_len + head_dim * key_block,
         scratch.len()
     );
+    let use_int8 = mask.int8_qk && avx512_vnni_supported() && head_dim % 4 == 0;
+    let prepacked_fp32 = match prepacked_keys {
+        Some(PrepackedKeys::Fp32 { data, stride }) => Some((data, stride)),
+        _ => None,
+    };
+    let prepacked_int8 = match prepacked_keys {
+        Some(PrepackedKeys::Int8(keys)) if use_int8 => Some(keys),
+        _ => None,
+    };
+    if use_int8 {
+        let _profile = crate::profile::scope(crate::profile::Phase::AttentionQuant);
+        quantize_attention_queries(q, q_stride, q_head_offset, head_dim, queries, int8_scratch);
+        if prepacked_int8.is_none() {
+            int8_scratch.k_mean.resize(head_dim, 0.0);
+            compute_key_mean(
+                k,
+                k_stride,
+                k_head_offset,
+                head_dim,
+                keys,
+                mask.valid,
+                &mut int8_scratch.k_mean[..head_dim],
+            );
+        }
+    }
 
     for qi in 0..queries {
         out[qi * out_stride + out_head_offset..qi * out_stride + out_head_offset + head_dim]
@@ -1943,11 +2348,71 @@ fn attention_online_internal(
             }
         }
         let need_mask = !valid_all || !window_all;
+        if use_int8 && prepacked_int8.is_none() {
+            let _profile = crate::profile::scope(crate::profile::Phase::AttentionQuant);
+            let panels = attention_key_panels(key_count);
+            let bytes = panels * attention_key_panel_bytes(head_dim);
+            int8_scratch.k_packed.resize(bytes, 128);
+            int8_scratch.k_scales.resize(panels, 0.0);
+            let k_block = &k[key_start * k_stride..];
+            let Int8AttentionScratch {
+                k_packed,
+                k_scales,
+                k_mean,
+                ..
+            } = &mut *int8_scratch;
+            pack_key_panels_with_mean(
+                k_block,
+                k_stride,
+                k_head_offset,
+                head_dim,
+                key_count,
+                valid_keys,
+                &k_mean[..head_dim],
+                panels,
+                &mut k_packed[..bytes],
+                &mut k_scales[..panels],
+            );
+        }
         let (score_scratch, k_scratch) = scratch.split_at_mut(score_scratch_len);
         let score_block = &mut score_scratch[..queries * key_count];
         {
             let _profile = crate::profile::scope(crate::profile::Phase::AttentionScores);
-            if let Some((packed_keys, packed_key_stride)) = prepacked_keys {
+            if use_int8 {
+                if let Some(keys8) = prepacked_int8 {
+                    assert_eq!(key_start % 16, 0, "INT8 prepacked key alignment");
+                    let panel_offset = key_start / 16;
+                    attention_scores_int8_panels(
+                        &int8_scratch.q_i8,
+                        head_dim,
+                        &int8_scratch.q_scales,
+                        &int8_scratch.q_sums,
+                        keys8.data,
+                        keys8.scales,
+                        panel_offset,
+                        head_dim,
+                        queries,
+                        key_count,
+                        score_block,
+                        key_count,
+                    );
+                } else {
+                    attention_scores_int8_panels(
+                        &int8_scratch.q_i8,
+                        head_dim,
+                        &int8_scratch.q_scales,
+                        &int8_scratch.q_sums,
+                        &int8_scratch.k_packed,
+                        &int8_scratch.k_scales,
+                        0,
+                        head_dim,
+                        queries,
+                        key_count,
+                        score_block,
+                        key_count,
+                    );
+                }
+            } else if let Some((packed_keys, packed_key_stride)) = prepacked_fp32 {
                 attention_scores_prepacked(
                     q,
                     q_stride,

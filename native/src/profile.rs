@@ -22,9 +22,10 @@ pub enum Phase {
     Rope = 9,
     Residual = 10,
     Preprocess = 11,
+    AttentionQuant = 12,
 }
 
-const PHASE_COUNT: usize = 12;
+const PHASE_COUNT: usize = 13;
 const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "linear",
     "attn_scores",
@@ -38,8 +39,10 @@ const PHASE_NAMES: [&str; PHASE_COUNT] = [
     "rope",
     "residual",
     "preprocess",
+    "attn_quant",
 ];
 static NANOS: [AtomicU64; PHASE_COUNT] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),

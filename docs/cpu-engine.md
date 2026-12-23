@@ -12,7 +12,7 @@ Build a CPU-only engine that does one thing: produce text and image embeddings o
 around decode; embedding is prefill-only, with bidirectional attention and pooling.
 
 - ISA: AVX2 + FMA minimum (Haswell / Zen 1 and newer). Optional faster paths: AVX-VNNI, AVX512-VNNI, AMX-INT8.
-- Precision: W8A8 INT8 for linear layers, FP32 elsewhere.
+- Precision: W8A8 INT8 for linear layers and attention QK^T; FP32 for attention PV, softmax, norms, RoPE, pooling and output head.
 - Inputs: text (incl. code) and images. Audio is undecided; keep the encoder interface open for it.
 - Output: L2-normalized vectors; 768-d for EmbeddingGemma 2 with MRL truncation to 512 / 256 / 128 (re-normalized), 1152-d for SigLIP2 so400m.
 
@@ -149,7 +149,8 @@ Linear layers in both towers are W8A8. Everything numerically sensitive stays FP
 | Linear weights (incl. PLE projection) | INT8 symmetric, per output channel |
 | Linear inputs | INT8 symmetric, per-token dynamic, stored as u8 (`s8 XOR 0x80`) |
 | Residual, norms, softmax, RoPE, pooling, output head | FP32 |
-| Attention QK^T and PV | FP32; INT8 attention is not implemented |
+| Attention QK^T | INT8 per query row x per 16-key panel (AVX512 VNNI) |
+| Attention PV | FP32 |
 | Embedding table | FP32 (gather only) |
 | Vision patch embedding | FP32 (fallback) |
 
@@ -160,6 +161,7 @@ Linear layers in both towers are W8A8. Everything numerically sensitive stays FP
 - Calibration data: multilingual text incl. Traditional Chinese, code, photos, screenshots, document images, at several lengths and budgets.
 - Current W8A8 implementation: SmoothQuant (`alpha=0.5`) is calibrated per projection group, with one shared `smooth_inv` vector per fused QKV or gate/up group. `native/tools/fake_quant.py` calibrates and verifies the PyTorch fake-quant model and writes the frozen `native/quant/{embeddinggemma2,siglip2}.w8a8.json` configs. Internal transformer/tower linear groups are quantized; token embedding tables, EmbeddingGemma 2 embedding/vision projections and patch embedding, SigLIP2 text head and vision attention-pool head stay FP32. The PyTorch fake-quant check on fixed shapes gives minimum cosine `0.9984` (EmbeddingGemma 2) and `0.9975` (SigLIP2), above the `0.995/0.98` mean/min targets. `native/tools/check_int8.py` verifies Rust INT8 final embeddings against FP32 and bitwise repeatability.
 - Blob support: `pack_model.py --quant-config ...` writes mixed INT8/FP32 blobs (`*.int8.bin`). Quantized linear weights have four tensors: `<name>.int8_packed` (`i8`, 64-byte aligned), `.weight_scale` (`f32` per output channel), `.weight_colsum` (`f32` per output channel), and `.smooth_inv` (`f32` per input channel); fallback layers keep their FP32 tensor.
+- INT8 attention (SageAttention-style QK^T only): Q is quantized per query row (symmetric s8, dynamic scale); K is smoothed by subtracting the per-head mean over valid keys (`smooth_k`; the shift adds a per-query constant to all logits and cancels in softmax) and quantized per 16-key panel to unsigned u8 with offset 128. QK^T uses AVX512 `_mm512_dpbusd_epi32` with K as u8 and Q as s8; `128 * sum(Q_i8)` is a per-query row constant subtracted before multiplying by the row/panel scales. K panels are packed once per head (per sequence) and reused across query blocks; saving the original FP32 K is unnecessary in the INT8 path. PV, softmax and LSE accumulate in FP32; SageAttention's FP16 PV has no CPU advantage. On NeoPortable (8 cores), INT8 QK reduces attention-score CPU time about 4-12x on the long-text and image benchmarks; `native/tools/check_int8.py` final-embedding min/mean cosine is `0.9972`/`0.9986`.
 - Weight-only formats (W4A16 etc) are out of scope: prefill is compute-bound.
 
 ## Kernels
@@ -195,7 +197,7 @@ Attention:
 - GQA: stack Q heads that share a KV head as extra rows (2 per KV head on sliding layers, 4 on full layers).
 - Text: flash-style online softmax in FP32; size K/V tiles for L2.
 - Vision: one head’s K/V at 2,520 patches is about 645 KB in FP32, so it stays in L2. Materialize full score rows per query block and run an exact softmax.
-- Later experiment: INT8 QK^T and u8 P x s8 V. On AVX2, P or V must drop to 7 bits.
+- INT8 QK^T uses per-row Q scales, per-16-key-panel K scales, u8 K with `_mm512_dpbusd_epi32` and a per-query-row `128 * sum(Q_i8)` correction. PV remains FP32 (with FP32 softmax/probabilities); u8 P x s8 V is a later experiment after the FP32 PV kernel is optimized.
 
 ## Image preprocessing
 
@@ -324,7 +326,7 @@ Benchmarks: tokens/s and images/s at fixed shapes, plus p50/p99 latency for sing
    Exit: INT8 accuracy targets and microbenchmarks pass; FP32 path remains selectable.
 8. **R7 Server hardening and repository integration.** Input size and pixel limits, backpressure, lazy model loading and enable configuration; finalize both models' HTTP surface; `picurate-cpu encode` for batch use; shadow comparison against the Python encoder on real images and projects before any dedupe/curate integration, with no silent database replacement.
    Exit: shadow comparison passes; API limits and documentation complete.
-9. **R8 Optional ISA and audio.** AVX-VNNI and AMX-INT8 paths; INT8 attention experiments; NUMA/CCD groups and huge pages; audio encoder (mel frontend and conformer ops) if taken up.
+9. **R8 Optional ISA and audio.** AVX-VNNI and AMX-INT8 GEMM paths; INT8 PV attention experiments; NUMA/CCD groups and huge pages; audio encoder (mel frontend and conformer ops) if taken up.
    Exit: only where profiling shows a gain; existing gates remain.
 
 ## References

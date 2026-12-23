@@ -2,9 +2,11 @@ use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{
-    AttentionMask, LinearPart, LinearWeight, apply_rope_row, attention_online,
-    attention_scratch_len, gelu_mul_in_place, linear, linear_fused, rms_norm, rms_norm_add_into,
-    rms_norm_add_scaled_into, rms_norm_in_place, with_attention_workspace,
+    AttentionMask, Int8PackedKeys, LinearPart, LinearWeight, PrepackedKeys, apply_rope_row,
+    attention_key_panels, attention_online, attention_online_packed, attention_scratch_len,
+    avx512_vnni_supported, gelu_mul_in_place, linear, linear_fused, pack_attention_keys_u8,
+    rms_norm, rms_norm_add_into, rms_norm_add_scaled_into, rms_norm_in_place,
+    with_attention_workspace,
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -58,6 +60,7 @@ struct TextAttentionJob {
     head: usize,
     start: usize,
     end: usize,
+    seq_index: usize,
     qb: usize,
     qcount: usize,
     key_lo: usize,
@@ -161,6 +164,7 @@ pub struct EmbeddingGemma2TextModel<'a> {
     ple_projection_weight: LinearWeight<'a>,
     ple_projection_norm_weight: &'a [f32],
     layers: Vec<LayerWeights<'a>>,
+    int8_attention: bool,
 }
 
 fn shape2(rows: usize, cols: usize) -> [usize; 2] {
@@ -329,6 +333,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
             ple_projection_weight,
             ple_projection_norm_weight,
             layers: layer_weights,
+            int8_attention: blob.is_w8a8_quantized() && avx512_vnni_supported(),
         })
     }
 
@@ -688,7 +693,11 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
         const QUERY_BLOCK: usize = 32;
         let mut attention_jobs: Vec<TextAttentionJob> = Vec::new();
         let mut attention_job_out = ScratchVec::zeroed(0);
+        let mut packed_k_u8 = Vec::new();
+        let mut packed_k_scales = Vec::new();
+        let mut seq_base_panels = Vec::with_capacity(sequence_ranges.len());
 
+        let int8_attention = self.int8_attention;
         for (layer_index, layer) in self.layers.iter().enumerate() {
             let attention = &layer.attention;
             let head_dim = attention.head_dim;
@@ -768,14 +777,52 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                 rope,
             );
 
+            if int8_attention {
+                seq_base_panels.clear();
+                let mut total_panels = 0usize;
+                for &(start, end) in sequence_ranges {
+                    seq_base_panels.push(total_panels);
+                    let row_len = end - start;
+                    let panels = attention_key_panels(row_len);
+                    total_panels += panels * kv_heads;
+                }
+                let panel_bytes = head_dim * 16;
+                packed_k_u8.resize(total_panels * panel_bytes, 128);
+                packed_k_scales.resize(total_panels, 0.0);
+                let mut panel_cursor = 0usize;
+                for &(start, end) in sequence_ranges {
+                    let row_len = end - start;
+                    let panels = attention_key_panels(row_len);
+                    let seq_k = &k[start * kv_dim..end * kv_dim];
+                    let valid = key_valid.map(|mask| &mask[start..end]);
+                    for kv_head in 0..kv_heads {
+                        let data_start = panel_cursor * panel_bytes;
+                        let data_end = data_start + panels * panel_bytes;
+                        pack_attention_keys_u8(
+                            seq_k,
+                            kv_dim,
+                            kv_head * head_dim,
+                            head_dim,
+                            row_len,
+                            valid,
+                            panels,
+                            &mut packed_k_u8[data_start..data_end],
+                            &mut packed_k_scales[panel_cursor..panel_cursor + panels],
+                        );
+                        panel_cursor += panels;
+                    }
+                }
+                debug_assert_eq!(seq_base_panels.len(), sequence_ranges.len());
+            }
+
             attention_jobs.clear();
-            for &(start, end) in sequence_ranges {
+            for (seq_index, &(start, end)) in sequence_ranges.iter().enumerate() {
                 let row_len = end - start;
                 let sequence_positions = &positions[start..end];
                 let mut qb = 0usize;
                 while qb < row_len {
                     let qcount = (row_len - qb).min(QUERY_BLOCK);
-                    let (key_lo, key_hi) = match attention.kind {
+                    let (mut key_lo, key_hi) = match attention.kind {
                         LayerKind::Full => (0usize, row_len),
                         LayerKind::Sliding => {
                             let min_pos = sequence_positions[qb];
@@ -787,11 +834,15 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                             (lo, hi.max(lo))
                         }
                     };
+                    if int8_attention {
+                        key_lo = (key_lo / 16) * 16;
+                    }
                     for head in 0..q_heads {
                         attention_jobs.push(TextAttentionJob {
                             head,
                             start,
                             end,
+                            seq_index,
                             qb,
                             qcount,
                             key_lo,
@@ -828,27 +879,67 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                             .then_some(&sequence_positions[job.qb..job.qb + job.qcount]),
                         k_positions: sliding.then_some(&sequence_positions[job.key_lo..job.key_hi]),
                         window: sliding.then_some(cfg.sliding_window),
+                        int8_qk: int8_attention,
                     };
-                    attention_online(
-                        &q[q_start..job.end * q_dim],
-                        q_dim,
-                        q_head_offset,
-                        &k[k_start..(job.start + job.key_hi) * kv_dim],
-                        kv_dim,
-                        kv_head_offset,
-                        &v[v_start..(job.start + job.key_hi) * kv_dim],
-                        kv_dim,
-                        kv_head_offset,
-                        head_dim,
-                        job.qcount,
-                        job.key_hi - job.key_lo,
-                        1.0,
-                        mask,
-                        out,
-                        head_dim,
-                        0,
-                        scratch,
-                    );
+                    if int8_attention {
+                        let kv_head = job.head / group_size;
+                        let seq_panels = attention_key_panels(job.end - job.start);
+                        let panel_bytes = head_dim * 16;
+                        let panel_start =
+                            seq_base_panels[job.seq_index] + kv_head * seq_panels + job.key_lo / 16;
+                        let needed_panels = attention_key_panels(job.key_hi - job.key_lo);
+                        let data_start = panel_start * panel_bytes;
+                        let data_end = data_start + needed_panels * panel_bytes;
+                        let int8_keys = Int8PackedKeys {
+                            data: &packed_k_u8[data_start..data_end],
+                            scales: &packed_k_scales[panel_start..panel_start + needed_panels],
+                            panels: needed_panels,
+                        };
+                        attention_online_packed(
+                            &q[q_start..job.end * q_dim],
+                            q_dim,
+                            q_head_offset,
+                            &k[k_start..(job.start + job.key_hi) * kv_dim],
+                            kv_dim,
+                            kv_head_offset,
+                            PrepackedKeys::Int8(int8_keys),
+                            &v[v_start..(job.start + job.key_hi) * kv_dim],
+                            kv_dim,
+                            kv_head_offset,
+                            head_dim,
+                            job.qcount,
+                            job.key_hi - job.key_lo,
+                            1.0,
+                            mask,
+                            out,
+                            head_dim,
+                            0,
+                            scratch,
+                            &mut workspace.int8,
+                        );
+                    } else {
+                        attention_online(
+                            &q[q_start..job.end * q_dim],
+                            q_dim,
+                            q_head_offset,
+                            &k[k_start..(job.start + job.key_hi) * kv_dim],
+                            kv_dim,
+                            kv_head_offset,
+                            &v[v_start..(job.start + job.key_hi) * kv_dim],
+                            kv_dim,
+                            kv_head_offset,
+                            head_dim,
+                            job.qcount,
+                            job.key_hi - job.key_lo,
+                            1.0,
+                            mask,
+                            out,
+                            head_dim,
+                            0,
+                            scratch,
+                            &mut workspace.int8,
+                        );
+                    }
                 });
             };
             if crate::runtime::threads() > 1 && total >= 32 && attention_jobs.len() > 1 {

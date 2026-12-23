@@ -5,8 +5,9 @@ use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{
-    AttentionMask, LinearPart, LinearWeight, apply_rope_row, attention_online_packed,
-    attention_scratch_len, gelu_mul_in_place, linear, linear_fused, pack_attention_keys,
+    AttentionMask, Int8PackedKeys, LinearPart, LinearWeight, PrepackedKeys, apply_rope_row,
+    attention_key_panels, attention_online_packed, attention_scratch_len, avx512_vnni_supported,
+    gelu_mul_in_place, linear, linear_fused, pack_attention_keys, pack_attention_keys_u8,
     pack_attention_values, padded_attention_keys, rms_norm, rms_norm_add_into, rms_norm_in_place,
     scatter_heads_row_major, with_attention_workspace,
 };
@@ -65,6 +66,7 @@ pub struct EmbeddingGemma2VisionModel<'a> {
     layers: Vec<VisionLayerWeights<'a>>,
     embed_projection: LinearWeight<'a>,
     embed_output_dim: usize,
+    int8_attention: bool,
 }
 
 fn shape2(rows: usize, cols: usize) -> [usize; 2] {
@@ -239,6 +241,7 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
             layers,
             embed_projection,
             embed_output_dim: text_hidden_size,
+            int8_attention: blob.is_w8a8_quantized() && avx512_vnni_supported(),
         })
     }
 
@@ -393,6 +396,8 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
         let mut mlp_up = ScratchVec::zeroed(total_tokens * intermediate);
         const QUERY_BLOCK: usize = 32;
         let packed_key_cols = padded_attention_keys(max_patches);
+        let packed_key_panels = attention_key_panels(max_patches);
+        let int8_attention = self.int8_attention;
         let mut attn_head_out = Vec::new();
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
@@ -471,9 +476,16 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                 with_attention_workspace(|workspace| {
                     let keys_len = head_dim * packed_key_cols;
                     let values_len = max_patches * head_dim;
+                    let u8_keys_len = packed_key_panels * head_dim * 16;
                     let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
-                    if workspace.packed_keys.len() < keys_len {
+                    if !int8_attention && workspace.packed_keys.len() < keys_len {
                         workspace.packed_keys.resize(keys_len, 0.0);
+                    }
+                    if int8_attention && workspace.packed_keys_u8.len() < u8_keys_len {
+                        workspace.packed_keys_u8.resize(u8_keys_len, 128);
+                    }
+                    if int8_attention && workspace.packed_key_scales.len() < packed_key_panels {
+                        workspace.packed_key_scales.resize(packed_key_panels, 0.0);
                     }
                     if workspace.packed_values.len() < values_len {
                         workspace.packed_values.resize(values_len, 0.0);
@@ -481,23 +493,53 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                     if workspace.scratch.len() < scratch_len {
                         workspace.scratch.resize(scratch_len, 0.0);
                     }
-                    let packed_keys = &mut workspace.packed_keys[..keys_len];
+                    let packed_keys = if int8_attention {
+                        &mut workspace.packed_keys[..0]
+                    } else {
+                        &mut workspace.packed_keys[..keys_len]
+                    };
+                    let packed_keys_u8 = if int8_attention {
+                        &mut workspace.packed_keys_u8[..u8_keys_len]
+                    } else {
+                        &mut workspace.packed_keys_u8[..0]
+                    };
+                    let packed_key_scales = if int8_attention {
+                        &mut workspace.packed_key_scales[..packed_key_panels]
+                    } else {
+                        &mut workspace.packed_key_scales[..0]
+                    };
                     let packed_values = &mut workspace.packed_values[..values_len];
                     let scratch = &mut workspace.scratch[..scratch_len];
+                    let int8_scratch = &mut workspace.int8;
                     for b in 0..batch {
                         let valid_base = b * max_patches;
                         let k_batch = &k[valid_base * hidden..(valid_base + max_patches) * hidden];
                         let v_batch = &v[valid_base * hidden..(valid_base + max_patches) * hidden];
                         let q_batch = &q[valid_base * hidden..(valid_base + max_patches) * hidden];
-                        pack_attention_keys(
-                            k_batch,
-                            hidden,
-                            head_offset,
-                            head_dim,
-                            max_patches,
-                            packed_key_cols,
-                            packed_keys,
-                        );
+                        let valid = &valid_bytes[valid_base..valid_base + max_patches];
+                        if int8_attention {
+                            pack_attention_keys_u8(
+                                k_batch,
+                                hidden,
+                                head_offset,
+                                head_dim,
+                                max_patches,
+                                Some(valid),
+                                packed_key_panels,
+                                packed_keys_u8,
+                                packed_key_scales,
+                            );
+                        } else {
+                            pack_attention_keys(
+                                k_batch,
+                                hidden,
+                                head_offset,
+                                head_dim,
+                                max_patches,
+                                packed_key_cols,
+                                packed_keys,
+                            );
+                        }
                         pack_attention_values(
                             v_batch,
                             hidden,
@@ -506,6 +548,18 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                             max_patches,
                             packed_values,
                         );
+                        let prepacked = if int8_attention {
+                            PrepackedKeys::Int8(Int8PackedKeys {
+                                data: packed_keys_u8,
+                                scales: packed_key_scales,
+                                panels: packed_key_panels,
+                            })
+                        } else {
+                            PrepackedKeys::Fp32 {
+                                data: packed_keys,
+                                stride: packed_key_cols,
+                            }
+                        };
                         let mut qb = 0usize;
                         while qb < max_patches {
                             let qcount = (max_patches - qb).min(QUERY_BLOCK);
@@ -516,8 +570,7 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                                 k_batch,
                                 hidden,
                                 head_offset,
-                                packed_keys,
-                                packed_key_cols,
+                                prepacked,
                                 packed_values,
                                 head_dim,
                                 0,
@@ -526,16 +579,18 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                                 max_patches,
                                 1.0,
                                 AttentionMask {
-                                    valid: Some(&valid_bytes[valid_base..valid_base + max_patches]),
+                                    valid: Some(valid),
                                     q_positions: None,
                                     k_positions: None,
                                     window: None,
+                                    int8_qk: int8_attention,
                                 },
                                 &mut head_out[(valid_base + qb) * head_dim
                                     ..(valid_base + max_patches) * head_dim],
                                 head_dim,
                                 0,
                                 scratch,
+                                int8_scratch,
                             );
                             qb += qcount;
                         }

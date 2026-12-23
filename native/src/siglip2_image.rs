@@ -5,9 +5,10 @@ use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::image::{SIGLIP_PATCH, resize_f32_bilinear_aa_hwc};
 use crate::ops::{
-    AttentionMask, LinearPart, LinearWeight, add_in_place, attention_online,
-    attention_online_packed, attention_scratch_len, gelu_tanh_in_place, layer_norm, linear,
-    linear_fused, pack_attention_keys, pack_attention_values, padded_attention_keys,
+    AttentionMask, Int8PackedKeys, LinearPart, LinearWeight, PrepackedKeys, add_in_place,
+    attention_key_panels, attention_online, attention_online_packed, attention_scratch_len,
+    avx512_vnni_supported, gelu_tanh_in_place, layer_norm, linear, linear_fused,
+    pack_attention_keys, pack_attention_keys_u8, pack_attention_values, padded_attention_keys,
     scatter_heads_row_major, with_attention_workspace,
 };
 use crate::siglip2::Siglip2TextModel;
@@ -68,6 +69,7 @@ pub struct Siglip2VisionModel<'a> {
     pool_fc1_bias: &'a [f32],
     pool_fc2_weight: LinearWeight<'a>,
     pool_fc2_bias: &'a [f32],
+    int8_attention: bool,
 }
 
 fn shape2(rows: usize, cols: usize) -> [usize; 2] {
@@ -208,6 +210,7 @@ impl<'a> Siglip2VisionModel<'a> {
             pool_fc1_bias,
             pool_fc2_weight,
             pool_fc2_bias,
+            int8_attention: blob.is_w8a8_quantized() && avx512_vnni_supported(),
         })
     }
 
@@ -335,6 +338,8 @@ impl<'a> Siglip2VisionModel<'a> {
         let mut mlp_hidden = ScratchVec::zeroed(m * mlp);
         const QUERY_BLOCK: usize = 32;
         let packed_key_cols = padded_attention_keys(seq_len);
+        let packed_key_panels = attention_key_panels(seq_len);
+        let int8_attention = self.int8_attention;
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
         let mut attn_head_out = Vec::new();
 
@@ -376,9 +381,16 @@ impl<'a> Siglip2VisionModel<'a> {
                 with_attention_workspace(|workspace| {
                     let keys_len = head_dim * packed_key_cols;
                     let values_len = seq_len * head_dim;
+                    let u8_keys_len = packed_key_panels * head_dim * 16;
                     let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
-                    if workspace.packed_keys.len() < keys_len {
+                    if !int8_attention && workspace.packed_keys.len() < keys_len {
                         workspace.packed_keys.resize(keys_len, 0.0);
+                    }
+                    if int8_attention && workspace.packed_keys_u8.len() < u8_keys_len {
+                        workspace.packed_keys_u8.resize(u8_keys_len, 128);
+                    }
+                    if int8_attention && workspace.packed_key_scales.len() < packed_key_panels {
+                        workspace.packed_key_scales.resize(packed_key_panels, 0.0);
                     }
                     if workspace.packed_values.len() < values_len {
                         workspace.packed_values.resize(values_len, 0.0);
@@ -386,23 +398,53 @@ impl<'a> Siglip2VisionModel<'a> {
                     if workspace.scratch.len() < scratch_len {
                         workspace.scratch.resize(scratch_len, 0.0);
                     }
-                    let packed_keys = &mut workspace.packed_keys[..keys_len];
+                    let packed_keys = if int8_attention {
+                        &mut workspace.packed_keys[..0]
+                    } else {
+                        &mut workspace.packed_keys[..keys_len]
+                    };
+                    let packed_keys_u8 = if int8_attention {
+                        &mut workspace.packed_keys_u8[..u8_keys_len]
+                    } else {
+                        &mut workspace.packed_keys_u8[..0]
+                    };
+                    let packed_key_scales = if int8_attention {
+                        &mut workspace.packed_key_scales[..packed_key_panels]
+                    } else {
+                        &mut workspace.packed_key_scales[..0]
+                    };
                     let packed_values = &mut workspace.packed_values[..values_len];
                     let scratch = &mut workspace.scratch[..scratch_len];
+                    let int8_scratch = &mut workspace.int8;
                     for b in 0..batch {
                         let base = b * seq_len;
                         let q_batch = &q[base * hidden..(base + seq_len) * hidden];
                         let k_batch = &k[base * hidden..(base + seq_len) * hidden];
                         let v_batch = &v[base * hidden..(base + seq_len) * hidden];
-                        pack_attention_keys(
-                            k_batch,
-                            hidden,
-                            head_offset,
-                            head_dim,
-                            seq_len,
-                            packed_key_cols,
-                            packed_keys,
-                        );
+                        let valid = &patch_valid[base..base + seq_len];
+                        if int8_attention {
+                            pack_attention_keys_u8(
+                                k_batch,
+                                hidden,
+                                head_offset,
+                                head_dim,
+                                seq_len,
+                                Some(valid),
+                                packed_key_panels,
+                                packed_keys_u8,
+                                packed_key_scales,
+                            );
+                        } else {
+                            pack_attention_keys(
+                                k_batch,
+                                hidden,
+                                head_offset,
+                                head_dim,
+                                seq_len,
+                                packed_key_cols,
+                                packed_keys,
+                            );
+                        }
                         pack_attention_values(
                             v_batch,
                             hidden,
@@ -411,6 +453,18 @@ impl<'a> Siglip2VisionModel<'a> {
                             seq_len,
                             packed_values,
                         );
+                        let prepacked = if int8_attention {
+                            PrepackedKeys::Int8(Int8PackedKeys {
+                                data: packed_keys_u8,
+                                scales: packed_key_scales,
+                                panels: packed_key_panels,
+                            })
+                        } else {
+                            PrepackedKeys::Fp32 {
+                                data: packed_keys,
+                                stride: packed_key_cols,
+                            }
+                        };
                         let mut qb = 0usize;
                         while qb < seq_len {
                             let qcount = (seq_len - qb).min(QUERY_BLOCK);
@@ -421,8 +475,7 @@ impl<'a> Siglip2VisionModel<'a> {
                                 k_batch,
                                 hidden,
                                 head_offset,
-                                packed_keys,
-                                packed_key_cols,
+                                prepacked,
                                 packed_values,
                                 head_dim,
                                 0,
@@ -431,15 +484,17 @@ impl<'a> Siglip2VisionModel<'a> {
                                 seq_len,
                                 attn_scale,
                                 AttentionMask {
-                                    valid: Some(&patch_valid[base..base + seq_len]),
+                                    valid: Some(valid),
                                     q_positions: None,
                                     k_positions: None,
                                     window: None,
+                                    int8_qk: int8_attention,
                                 },
                                 &mut head_out[(base + qb) * head_dim..(base + seq_len) * head_dim],
                                 head_dim,
                                 0,
                                 scratch,
+                                int8_scratch,
                             );
                             qb += qcount;
                         }
@@ -561,6 +616,7 @@ impl<'a> Siglip2VisionModel<'a> {
                         q_positions: None,
                         k_positions: None,
                         window: None,
+                        int8_qk: false,
                     };
                     let kv_batch = &pool_kv[base * hidden * 2..];
                     attention_online(
@@ -582,6 +638,7 @@ impl<'a> Siglip2VisionModel<'a> {
                         head_dim,
                         0,
                         scratch,
+                        &mut workspace.int8,
                     );
                 }
             });
