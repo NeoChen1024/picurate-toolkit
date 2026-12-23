@@ -1,11 +1,11 @@
-use crate::blob::Blob;
 use crate::error::{Error, Result};
+use crate::model_dir::ModelDir;
 use tokenizers::Tokenizer;
 
-fn tokenizer_from_blob(blob: &Blob) -> Result<Tokenizer> {
-    let bytes = blob.attachment("tokenizer.json")?;
-    let mut tokenizer = Tokenizer::from_bytes(bytes)
-        .map_err(|error| Error::new(format!("parse tokenizer.json from blob: {error}")))?;
+fn tokenizer_from_dir(dir: &ModelDir) -> Result<Tokenizer> {
+    let path = dir.tokenizer_path();
+    let mut tokenizer = Tokenizer::from_file(&path)
+        .map_err(|error| Error::new(format!("load {}: {error}", path.display())))?;
     tokenizer
         .with_truncation(None)
         .map_err(|error| Error::new(format!("disable tokenizer truncation: {error}")))?;
@@ -13,9 +13,8 @@ fn tokenizer_from_blob(blob: &Blob) -> Result<Tokenizer> {
     Ok(tokenizer)
 }
 
-/// SigLIP2 NaFlex text tokenizer: lowercase, encode without special tokens, truncate to `context - 1`, append
-/// `<eos>`, pad with `<pad>` to exactly `context` tokens. No attention mask is produced; the reference path keeps all
-/// positions.
+/// SigLIP2 NaFlex text tokenizer: lowercase, encode without special tokens, truncate to `context - 1`,
+/// append `<eos>`, pad with `<pad>` to `context`.
 pub struct Siglip2Tokenizer {
     tokenizer: Tokenizer,
     context: usize,
@@ -24,13 +23,11 @@ pub struct Siglip2Tokenizer {
 }
 
 impl Siglip2Tokenizer {
-    pub fn from_blob(blob: &Blob, context: usize) -> Result<Self> {
+    pub fn from_dir(dir: &ModelDir, context: usize) -> Result<Self> {
         if context == 0 {
             return Err(Error::new("tokenizer context must be positive"));
         }
-        // tokenizer_from_blob clears the checkpoint's Fixed(64) padding and truncation; the official SigLIP2 text
-        // path pads only after appending `<eos>`.
-        let tokenizer = tokenizer_from_blob(blob)?;
+        let tokenizer = tokenizer_from_dir(dir)?;
         let eos = tokenizer
             .token_to_id("<eos>")
             .ok_or_else(|| Error::new("tokenizer is missing <eos>"))?;
@@ -49,7 +46,6 @@ impl Siglip2Tokenizer {
         self.context
     }
 
-    /// Encode a batch into a flat `[texts.len() * context]` array of token IDs.
     pub fn encode_batch(&self, texts: &[String]) -> Result<Vec<u32>> {
         let mut flat = Vec::with_capacity(texts.len() * self.context);
         for text in texts {
@@ -75,7 +71,6 @@ pub struct GemmaTokenBatch {
     pub attention_mask: Vec<u8>,
     pub batch: usize,
     pub seq_len: usize,
-    /// Number of real (non-padding) tokens across the batch.
     pub token_count: usize,
 }
 
@@ -88,8 +83,7 @@ pub struct PackedGemmaTokenBatch {
     pub token_count: usize,
 }
 
-/// EmbeddingGemma 2 tokenizer: encode with the tokenizer's `<bos>`/`<eos>` post-processor and right-pad a batch
-/// with `<pad>` while producing an attention mask. No lowercasing or task prefixing is done here.
+/// EmbeddingGemma 2 tokenizer.
 pub struct EmbeddingGemma2Tokenizer {
     tokenizer: Tokenizer,
     pad: u32,
@@ -99,8 +93,8 @@ pub struct EmbeddingGemma2Tokenizer {
 }
 
 impl EmbeddingGemma2Tokenizer {
-    pub fn from_blob(blob: &Blob) -> Result<Self> {
-        let tokenizer = tokenizer_from_blob(blob)?;
+    pub fn from_dir(dir: &ModelDir) -> Result<Self> {
+        let tokenizer = tokenizer_from_dir(dir)?;
         let pad = tokenizer
             .token_to_id("<pad>")
             .ok_or_else(|| Error::new("tokenizer is missing <pad>"))?;
@@ -138,7 +132,6 @@ impl EmbeddingGemma2Tokenizer {
         self.pad
     }
 
-    /// Tokenize a single string with the model's special tokens, without padding or truncation.
     pub fn encode_text_ids(&self, text: &str) -> Result<Vec<u32>> {
         let encoding = self
             .tokenizer
@@ -179,7 +172,6 @@ impl EmbeddingGemma2Tokenizer {
         })
     }
 
-    /// Encode a batch without padding: concatenate tokens and record sequence offsets in `cu_seqlens`.
     pub fn encode_batch_packed(&self, texts: &[String]) -> Result<PackedGemmaTokenBatch> {
         if texts.is_empty() {
             return Err(Error::new("tokenizer input batch is empty"));

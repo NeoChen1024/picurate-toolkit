@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from _common import EG2_LONG_TEXT, EG2_QUERY_TEXT, make_image
-from benchmark import BIN, DEFAULT_BLOBS, MODEL_GEMMA, MODEL_SIGLIP2, NativeServer
+from benchmark import BIN, DEFAULT_MODELS, MODEL_GEMMA, MODEL_SIGLIP2, NativeServer
 
 
 def _image_data_url() -> str:
@@ -222,10 +222,11 @@ def _mixed_workload(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BIN)
-    parser.add_argument("--embeddinggemma-blob", type=Path, default=DEFAULT_BLOBS / "embeddinggemma2.bin")
-    parser.add_argument("--siglip2-blob", type=Path, default=DEFAULT_BLOBS / "siglip2.bin")
+    parser.add_argument("--embeddinggemma-dir", type=Path, default=DEFAULT_MODELS / "embeddinggemma2")
+    parser.add_argument("--siglip2-dir", type=Path, default=DEFAULT_MODELS / "siglip2")
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "golden" / "server_benchmark.json")
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
     parser.add_argument("--max-batch-size", type=int, default=None)
     parser.add_argument("--batch-window-ms", type=int, default=None)
     parser.add_argument("--single-repeats", type=int, default=10)
@@ -259,11 +260,12 @@ def main() -> None:
         started = time.perf_counter()
         server = NativeServer(
             args.binary,
-            args.embeddinggemma_blob,
-            args.siglip2_blob,
+            args.embeddinggemma_dir,
+            args.siglip2_dir,
             1024,
             Path(temp_dir),
             threads=args.threads,
+            isa=args.isa,
             max_batch_size=args.max_batch_size,
             batch_window_ms=args.batch_window_ms,
         )
@@ -277,6 +279,7 @@ def main() -> None:
                 "memory": memory,
                 "config": {
                     "threads": server.threads,
+                    "isa": server.isa,
                     "max_batch_size": server.max_batch_size,
                     "batch_window_ms": server.batch_window_ms,
                     "siglip_seq_len": server.siglip_seq_len,

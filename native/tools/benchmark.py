@@ -31,7 +31,7 @@ from _common import (
 MODEL_GEMMA = "embeddinggemma-2"
 MODEL_SIGLIP2 = "siglip2-so400m-patch16-naflex"
 BIN = Path(__file__).resolve().parents[1] / "target" / "release" / "picurate-cpu"
-DEFAULT_BLOBS = Path(__file__).resolve().parents[1] / "blobs"
+DEFAULT_MODELS = Path(__file__).resolve().parents[1] / "models"
 
 
 @dataclass(frozen=True)
@@ -152,11 +152,12 @@ class NativeServer:
     def __init__(
         self,
         binary: Path,
-        gemma_blob: Path,
-        siglip_blob: Path,
+        gemma_dir: Path,
+        siglip_dir: Path,
         siglip_seq_len: int,
         log_dir: Path,
         threads: int = 0,
+        isa: str = "auto",
         max_batch_size: int | None = None,
         batch_window_ms: int | None = None,
     ) -> None:
@@ -166,10 +167,10 @@ class NativeServer:
         command = [
             str(binary),
             "serve",
-            "--embeddinggemma-blob",
-            str(gemma_blob),
-            "--siglip2-blob",
-            str(siglip_blob),
+            "--embeddinggemma-dir",
+            str(gemma_dir),
+            "--siglip2-dir",
+            str(siglip_dir),
             "--host",
             "127.0.0.1",
             "--port",
@@ -178,6 +179,8 @@ class NativeServer:
             str(siglip_seq_len),
             "--threads",
             str(threads),
+            "--isa",
+            isa,
         ]
         if max_batch_size is not None:
             command.extend(["--max-batch-size", str(max_batch_size)])
@@ -197,6 +200,7 @@ class NativeServer:
         self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=1800)
         self.siglip_seq_len = siglip_seq_len
         self.threads = int(health.get("threads", 0) or 0)
+        self.isa = str(health.get("isa", isa))
         self.max_batch_size = int(health.get("max_batch_size", 0) or 0)
         self.batch_window_ms = int(health.get("batch_window_ms", 0) or 0)
 
@@ -335,11 +339,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BIN)
     parser.add_argument(
-        "--embeddinggemma-blob",
+        "--embeddinggemma-dir",
         type=Path,
-        default=DEFAULT_BLOBS / "embeddinggemma2.bin",
+        default=DEFAULT_MODELS / "embeddinggemma2",
     )
-    parser.add_argument("--siglip2-blob", type=Path, default=DEFAULT_BLOBS / "siglip2.bin")
+    parser.add_argument("--siglip2-dir", type=Path, default=DEFAULT_MODELS / "siglip2")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
     parser.add_argument(
         "--threads",
         type=int,
@@ -364,9 +369,9 @@ def main() -> None:
         parser.error("--warmup must be >= 0 and --repeats >= 1")
     if args.threads < 0:
         parser.error("--threads must be >= 0")
-    for path in (args.binary, args.embeddinggemma_blob, args.siglip2_blob):
+    for path in (args.binary, args.embeddinggemma_dir, args.siglip2_dir):
         if not path.exists():
-            parser.error(f"required file does not exist: {path}")
+            parser.error(f"required path does not exist: {path}")
     baseline_json = args.baseline_json
     if baseline_json is None:
         baseline_json = root / "golden" / ("baseline_threads1.json" if args.threads == 1 else "baseline.json")
@@ -394,19 +399,22 @@ def main() -> None:
         groups.setdefault(case.server_seq_len, []).append(case)
 
     results: list[dict[str, Any]] = []
+    active_isa = args.isa
     with tempfile.TemporaryDirectory(prefix="picurate-benchmark-") as temp:
         log_dir = Path(temp)
         for seq_len, group in groups.items():
-            print(f"Starting native server (SigLIP2 patch budget {seq_len})...", flush=True)
+            print(f"Starting native server (SigLIP2 patch budget {seq_len}, isa={args.isa})...", flush=True)
             server = NativeServer(
                 args.binary,
-                args.embeddinggemma_blob,
-                args.siglip2_blob,
+                args.embeddinggemma_dir,
+                args.siglip2_dir,
                 seq_len,
                 log_dir,
                 args.threads,
+                isa=args.isa,
             )
             native_threads = server.threads or native_threads
+            active_isa = server.isa
             try:
                 for case in group:
                     print(f"  {case.model:16} {case.name:20}", end="", flush=True)
@@ -427,6 +435,7 @@ def main() -> None:
             "version": version,
             "configured_threads": args.threads,
             "compute_threads": native_threads,
+            "isa": active_isa,
             "siglip_patch_budgets": sorted(groups),
         },
         "baseline": {

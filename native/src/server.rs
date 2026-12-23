@@ -1,13 +1,14 @@
 use crate::ENGINE_NAME;
-use crate::blob::Blob;
-use crate::embeddinggemma2::{EmbeddingGemma2TextConfig, EmbeddingGemma2TextModel};
+use crate::embeddinggemma2::EmbeddingGemma2TextModel;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
 use crate::error::{Error, Result};
 use crate::image::GEMMA_SOFT_TOKEN_BUDGETS;
+use crate::model_dir::ModelDir;
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
-use crate::siglip2::{Siglip2TextConfig, Siglip2TextModel};
+use crate::siglip2::Siglip2TextModel;
 use crate::siglip2_image::Siglip2Model;
+use crate::simd::{IsaChoice, active_isa, init_isa};
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -38,26 +39,26 @@ const TASK_NAMES: [&str; 8] = [
 ];
 
 pub struct ServerConfig {
-    pub embeddinggemma_blob: PathBuf,
-    pub siglip2_blob: PathBuf,
+    pub embeddinggemma_dir: PathBuf,
+    pub siglip2_dir: PathBuf,
     pub host: String,
     pub port: u16,
     pub siglip_seq_len: usize,
     pub threads: usize,
-    /// Maximum samples coalesced into one CPU text micro-batch (1..=16).
+    pub isa: IsaChoice,
     pub max_batch_size: usize,
-    /// Time to wait for peer text requests before dispatching a micro-batch.
     pub batch_window_ms: u64,
 }
 
 struct ModelSet {
-    embeddinggemma_blob: Blob,
-    embeddinggemma_tokenizer: EmbeddingGemma2Tokenizer,
-    embeddinggemma_config: EmbeddingGemma2TextConfig,
-    embeddinggemma_full: bool,
-    siglip2_blob: Blob,
-    siglip2_tokenizer: Siglip2Tokenizer,
-    siglip2_full: bool,
+    gemma_dir: ModelDir,
+    gemma_tokenizer: EmbeddingGemma2Tokenizer,
+    gemma_text: EmbeddingGemma2TextModel,
+    gemma_full: Option<EmbeddingGemma2Model>,
+    siglip_dir: ModelDir,
+    siglip_tokenizer: Siglip2Tokenizer,
+    siglip_text: Siglip2TextModel,
+    siglip_full: Option<Siglip2Model>,
     siglip_seq_len: usize,
 }
 
@@ -115,9 +116,10 @@ impl Task {
         let normalized = raw
             .trim()
             .to_lowercase()
-            .replace('_', " ")
-            .replace('-', " ");
-        let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+            .replace(['_', '-'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         match normalized.as_str() {
             "query" | "search query" => Some(Self::Query),
             "document" => Some(Self::Document),
@@ -259,8 +261,7 @@ fn parse_data_url(url: &str) -> std::result::Result<Vec<u8>, ApiError> {
         let comma = rest.find(',').ok_or_else(|| {
             ApiError::bad_request("image data URL is missing a comma separator", Some("input"))
         })?;
-        let meta = rest[..comma].to_ascii_lowercase();
-        if !meta.contains(";base64") {
+        if !rest[..comma].to_ascii_lowercase().contains(";base64") {
             return Err(ApiError::bad_request(
                 "image data URL must be base64 encoded",
                 Some("input"),
@@ -361,8 +362,6 @@ fn parse_input(
                     .collect());
             }
             if items.iter().all(Value::is_object) {
-                // A flat array of content parts is one multimodal sample (the natural representation of an
-                // interleaved sequence, e.g. [{"type":"text",...},{"type":"image_url",...}]).
                 return Ok(vec![parse_parts_sample(items)?]);
             }
             if items.iter().all(|item| item.is_string() || item.is_array()) {
@@ -424,12 +423,6 @@ fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), A
                 format!(
                     "SigLIP2 input entry {index} has multiple images; each entry takes a single image"
                 ),
-                Some("input"),
-            ));
-        }
-        if text_count == 0 && image_count == 0 {
-            return Err(ApiError::bad_request(
-                format!("SigLIP2 input entry {index} has no content"),
                 Some("input"),
             ));
         }
@@ -604,18 +597,22 @@ fn text_only_strings(samples: &[InputSample]) -> Option<Vec<String>> {
 
 fn map_engine_error(error: Error) -> ApiError {
     let message = error.to_string();
-    let is_input_error = message.contains("decode")
-        || message.contains("preprocessing")
-        || message.contains("context limit")
-        || message.contains("placeholder")
-        || message.contains("image")
-        || message.contains("SigLIP2")
-        || message.contains("sample ")
-        || message.contains("input ")
-        || message.contains("must ")
-        || message.contains("exactly")
-        || message.contains("mixes")
-        || message.contains("batch");
+    let is_input_error = [
+        "decode",
+        "preprocessing",
+        "context limit",
+        "placeholder",
+        "image",
+        "SigLIP2",
+        "sample ",
+        "input ",
+        "must ",
+        "exactly",
+        "mixes",
+        "batch",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle));
     if is_input_error {
         ApiError::bad_request(message, Some("input"))
     } else {
@@ -623,62 +620,26 @@ fn map_engine_error(error: Error) -> ApiError {
     }
 }
 
-fn compute_embeddings(
+fn compute_heavy_request(
     models: &ModelSet,
     request: ParsedRequest,
 ) -> std::result::Result<ComputedEmbeddings, ApiError> {
+    if text_only_strings(&request.samples).is_some() {
+        let model_kind = request.model;
+        return compute_text_batch(models, model_kind, std::slice::from_ref(&request))
+            .map(|mut batch| batch.pop().expect("single request"));
+    }
     match request.model {
         ModelKind::EmbeddingGemma2 => {
-            if let Some(texts) = text_only_strings(&request.samples) {
-                let formatted: Vec<String> = match &request.prompt {
-                    Some(prefix) => texts.iter().map(|text| format!("{prefix}{text}")).collect(),
-                    None => texts,
-                };
-                let batch = models
-                    .embeddinggemma_tokenizer
-                    .encode_batch_packed(&formatted)
-                    .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-                if batch.max_seq_len > models.embeddinggemma_config.max_length {
-                    return Err(ApiError::bad_request(
-                        format!(
-                            "input has {} tokens; the EmbeddingGemma 2 context limit is {}",
-                            batch.max_seq_len, models.embeddinggemma_config.max_length
-                        ),
-                        Some("input"),
-                    ));
-                }
-                let model = EmbeddingGemma2TextModel::from_blob(&models.embeddinggemma_blob)
-                    .map_err(|error| {
-                        ApiError::internal(format!("load EmbeddingGemma 2: {error}"))
-                    })?;
-                let raw = model
-                    .encode_packed(&batch.input_ids, &batch.cu_seqlens)
-                    .map_err(|error| {
-                        ApiError::internal(format!("EmbeddingGemma 2 inference: {error}"))
-                    })?;
-                let vectors = l2_normalize_prefix_rows(
-                    &raw,
-                    model.config().embedding_dim,
-                    request.dimensions,
-                );
-                return Ok(ComputedEmbeddings {
-                    model_id: request.model.id(),
-                    vectors,
-                    count: batch.batch,
-                    dimensions: request.dimensions,
-                    prompt_tokens: batch.token_count,
-                    encoding_format: request.encoding_format,
-                });
-            }
-            if !models.embeddinggemma_full {
+            let Some(full) = &models.gemma_full else {
                 return Err(ApiError::bad_request(
-                    "image inputs require a server loaded with a full embeddinggemma2 blob",
+                    "image inputs require a server loaded with a full embeddinggemma2 model",
                     Some("input"),
                 ));
-            }
+            };
             let encoded = encode_gemma_samples(
-                &models.embeddinggemma_blob,
-                &models.embeddinggemma_tokenizer,
+                full,
+                &models.gemma_tokenizer,
                 &request.samples,
                 request.prompt.as_deref(),
                 request.max_soft_tokens,
@@ -687,7 +648,7 @@ fn compute_embeddings(
             .map_err(map_engine_error)?;
             let vectors = l2_normalize_prefix_rows(
                 &encoded.vectors,
-                models.embeddinggemma_config.embedding_dim,
+                full.text.config().embedding_dim,
                 request.dimensions,
             );
             Ok(ComputedEmbeddings {
@@ -700,36 +661,15 @@ fn compute_embeddings(
             })
         }
         ModelKind::Siglip2 => {
-            if let Some(texts) = text_only_strings(&request.samples) {
-                let token_ids = models
-                    .siglip2_tokenizer
-                    .encode_batch(&texts)
-                    .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-                let prompt_tokens = token_ids.iter().filter(|&&id| id != 0).count();
-                let model = Siglip2TextModel::from_blob(&models.siglip2_blob)
-                    .map_err(|error| ApiError::internal(format!("load SigLIP2: {error}")))?;
-                let mut raw = model
-                    .encode_ids(&token_ids, texts.len())
-                    .map_err(|error| ApiError::internal(format!("SigLIP2 inference: {error}")))?;
-                l2_normalize_rows(&mut raw, request.dimensions);
-                return Ok(ComputedEmbeddings {
-                    model_id: request.model.id(),
-                    vectors: raw,
-                    count: texts.len(),
-                    dimensions: request.dimensions,
-                    prompt_tokens,
-                    encoding_format: request.encoding_format,
-                });
-            }
-            if !models.siglip2_full {
+            let Some(full) = &models.siglip_full else {
                 return Err(ApiError::bad_request(
-                    "image inputs require a server loaded with a full siglip2 blob",
+                    "image inputs require a server loaded with a full siglip2 model",
                     Some("input"),
                 ));
-            }
+            };
             let mut encoded = encode_siglip_samples(
-                &models.siglip2_blob,
-                &models.siglip2_tokenizer,
+                full,
+                &models.siglip_tokenizer,
                 &request.samples,
                 models.siglip_seq_len,
                 None,
@@ -765,48 +705,40 @@ fn compute_text_batch(
                     .ok_or_else(|| ApiError::internal("text worker received a non-text request"))?;
                 let start = formatted.len();
                 for text in texts {
-                    let value = match &request.prompt {
+                    formatted.push(match &request.prompt {
                         Some(prefix) => format!("{prefix}{text}"),
                         None => text,
-                    };
-                    formatted.push(value);
+                    });
                 }
                 spans.push((start, formatted.len() - start));
             }
             let batch = models
-                .embeddinggemma_tokenizer
+                .gemma_tokenizer
                 .encode_batch_packed(&formatted)
                 .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-            if batch.max_seq_len > models.embeddinggemma_config.max_length {
+            let max_length = models.gemma_text.config().max_length;
+            if batch.max_seq_len > max_length {
                 return Err(ApiError::bad_request(
                     format!(
-                        "input has {} tokens; the EmbeddingGemma 2 context limit is {}",
-                        batch.max_seq_len, models.embeddinggemma_config.max_length
+                        "input has {} tokens; the EmbeddingGemma 2 context limit is {max_length}",
+                        batch.max_seq_len
                     ),
                     Some("input"),
                 ));
             }
-            let model = EmbeddingGemma2TextModel::from_blob(&models.embeddinggemma_blob)
-                .map_err(|error| ApiError::internal(format!("load EmbeddingGemma 2: {error}")))?;
-            let raw = model
+            let raw = models
+                .gemma_text
                 .encode_packed(&batch.input_ids, &batch.cu_seqlens)
                 .map_err(|error| {
                     ApiError::internal(format!("EmbeddingGemma 2 inference: {error}"))
                 })?;
-            let full_dim = model.config().embedding_dim;
-            if raw.len() != formatted.len() * full_dim {
-                return Err(ApiError::internal(format!(
-                    "EmbeddingGemma 2 returned {} floats for {} samples",
-                    raw.len(),
-                    formatted.len()
-                )));
-            }
+            let full_dim = models.gemma_text.config().embedding_dim;
             let mut results = Vec::with_capacity(requests.len());
             for (request, &(start, count)) in requests.iter().zip(&spans) {
                 let rows = &raw[start * full_dim..(start + count) * full_dim];
                 let vectors = l2_normalize_prefix_rows(rows, full_dim, request.dimensions);
                 let prompt_tokens = (start..start + count)
-                    .map(|index| batch.cu_seqlens[index + 1] - batch.cu_seqlens[index])
+                    .map(|idx| batch.cu_seqlens[idx + 1] - batch.cu_seqlens[idx])
                     .sum();
                 results.push(ComputedEmbeddings {
                     model_id: request.model.id(),
@@ -823,30 +755,23 @@ fn compute_text_batch(
             let mut texts = Vec::new();
             let mut spans = Vec::with_capacity(requests.len());
             for request in requests {
-                let request_texts = text_only_strings(&request.samples)
+                let req_texts = text_only_strings(&request.samples)
                     .ok_or_else(|| ApiError::internal("text worker received a non-text request"))?;
                 let start = texts.len();
-                texts.extend(request_texts);
+                texts.extend(req_texts);
                 spans.push((start, texts.len() - start));
             }
             let token_ids = models
-                .siglip2_tokenizer
+                .siglip_tokenizer
                 .encode_batch(&texts)
                 .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-            let model = Siglip2TextModel::from_blob(&models.siglip2_blob)
-                .map_err(|error| ApiError::internal(format!("load SigLIP2: {error}")))?;
-            let dimensions = model.config().projection_size;
-            if requests
-                .iter()
-                .any(|request| request.dimensions != dimensions)
-            {
-                return Err(ApiError::internal("SigLIP2 dimensions mismatch"));
-            }
-            let mut raw = model
+            let dimensions = models.siglip_text.config().projection_size;
+            let mut raw = models
+                .siglip_text
                 .encode_ids(&token_ids, texts.len())
                 .map_err(|error| ApiError::internal(format!("SigLIP2 inference: {error}")))?;
             l2_normalize_rows(&mut raw, dimensions);
-            let context = models.siglip2_tokenizer.context();
+            let context = models.siglip_tokenizer.context();
             let mut results = Vec::with_capacity(requests.len());
             for (request, &(start, count)) in requests.iter().zip(&spans) {
                 let vectors = raw[start * dimensions..(start + count) * dimensions].to_vec();
@@ -877,14 +802,9 @@ fn compute_text_batch_with_fallback(
         Ok(results) => results.into_iter().map(Ok).collect(),
         Err(_) => requests
             .iter()
-            .map(|request| {
-                compute_text_batch(models, model_kind, std::slice::from_ref(request)).map(
-                    |mut results| {
-                        results
-                            .pop()
-                            .expect("single-request batch returns one result")
-                    },
-                )
+            .map(|req| {
+                compute_text_batch(models, model_kind, std::slice::from_ref(req))
+                    .map(|mut r| r.pop().expect("single request"))
             })
             .collect(),
     }
@@ -905,7 +825,7 @@ fn embeddings_response(computed: ComputedEmbeddings) -> Response {
         let embedding = &computed.vectors[start..start + computed.dimensions];
         let value = match computed.encoding_format {
             EncodingFormat::Float => match serde_json::to_value(embedding) {
-                Ok(value) => value,
+                Ok(v) => v,
                 Err(_) => {
                     return ApiError::internal("failed to serialize embedding").into_response();
                 }
@@ -932,14 +852,14 @@ fn embeddings_response(computed: ComputedEmbeddings) -> Response {
 
 async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let value: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
+        Ok(v) => v,
         Err(error) => {
             return ApiError::bad_request(format!("invalid JSON body: {error}"), None)
                 .into_response();
         }
     };
     let request = match parse_embeddings_request(value) {
-        Ok(request) => request,
+        Ok(r) => r,
         Err(error) => return error.into_response(),
     };
     let text_only = text_only_strings(&request.samples).is_some();
@@ -972,6 +892,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "status": "ok",
         "models": ["embeddinggemma-2", "siglip2-so400m-patch16-naflex"],
         "threads": crate::runtime::threads(),
+        "isa": active_isa().as_str(),
         "max_batch_size": state.max_batch_size,
         "batch_window_ms": state.batch_window_ms,
     }))
@@ -979,18 +900,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     let models = &state.models;
-    let gemma_meta = models.embeddinggemma_blob.metadata();
-    let siglip_meta = models.siglip2_blob.metadata();
-    let logit_scale = siglip_meta
-        .extra
-        .get("logit_scale")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let logit_bias = siglip_meta
-        .extra
-        .get("logit_bias")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let gemma_meta = models.gemma_dir.metadata();
+    let siglip_meta = models.siglip_dir.metadata();
     let data = vec![
         json!({
             "id": "embeddinggemma-2",
@@ -999,11 +910,12 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "owned_by": "picurate",
             "repo": gemma_meta.repo.as_deref(),
             "revision": gemma_meta.revision.as_deref(),
+            "precision": gemma_meta.precision,
             "database_model_id": Value::Null,
             "dimensions": GEMMA_DIMENSIONS,
             "default_dimensions": 768,
-            "context_length": models.embeddinggemma_config.max_length,
-            "image_supported": models.embeddinggemma_full,
+            "context_length": models.gemma_text.config().max_length,
+            "image_supported": models.gemma_full.is_some(),
             "tasks": TASK_NAMES,
         }),
         json!({
@@ -1013,13 +925,14 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "owned_by": "picurate",
             "repo": siglip_meta.repo.as_deref(),
             "revision": siglip_meta.revision.as_deref(),
+            "precision": siglip_meta.precision,
             "database_model_id": SIGLIP_DATABASE_MODEL_ID,
             "dimensions": SIGLIP_DIMENSIONS,
             "default_dimensions": 1152,
             "patch_budget": models.siglip_seq_len,
-            "image_supported": models.siglip2_full,
-            "logit_scale": logit_scale,
-            "logit_bias": logit_bias,
+            "image_supported": models.siglip_full.is_some(),
+            "logit_scale": models.siglip_text.logit_scale() as f64,
+            "logit_bias": models.siglip_text.logit_bias() as f64,
         }),
     ];
     Json(json!({ "object": "list", "data": data }))
@@ -1033,72 +946,60 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
     if config.siglip_seq_len == 0 {
         return Err(Error::new("SigLIP2 patch budget must be positive"));
     }
-    let embeddinggemma_blob = Blob::load_ram(&config.embeddinggemma_blob)?;
-    let embeddinggemma_full = match embeddinggemma_blob.metadata().model.as_str() {
+    let gemma_dir = ModelDir::load_ram(&config.embeddinggemma_dir)?;
+    let is_gemma_full = match gemma_dir.metadata().model.as_str() {
         "embeddinggemma2_text" => false,
         "embeddinggemma2" => true,
         other => {
             return Err(Error::new(format!(
-                "{} is not an EmbeddingGemma 2 text/full blob (model {other:?})",
-                config.embeddinggemma_blob.display()
+                "{} is not an EmbeddingGemma 2 model directory (model {other:?})",
+                config.embeddinggemma_dir.display()
             )));
         }
     };
-    let embeddinggemma_config_value = if embeddinggemma_full {
-        embeddinggemma_blob
-            .metadata()
-            .config
-            .get("text")
-            .cloned()
-            .ok_or_else(|| Error::new("EmbeddingGemma2 full config is missing `text`"))?
+    let gemma_full = if is_gemma_full {
+        Some(EmbeddingGemma2Model::from_dir(&gemma_dir)?)
     } else {
-        embeddinggemma_blob.metadata().config.clone()
+        None
     };
-    let embeddinggemma_config: EmbeddingGemma2TextConfig =
-        serde_json::from_value(embeddinggemma_config_value)?;
-    let _ = EmbeddingGemma2TextModel::from_blob(&embeddinggemma_blob)?;
-    if embeddinggemma_full {
-        let _ = EmbeddingGemma2Model::from_blob(&embeddinggemma_blob)?;
-    }
-    let embeddinggemma_tokenizer = EmbeddingGemma2Tokenizer::from_blob(&embeddinggemma_blob)?;
+    let gemma_text = match &gemma_full {
+        Some(full) => full.text.clone(),
+        None => EmbeddingGemma2TextModel::from_dir(&gemma_dir)?,
+    };
+    let gemma_tokenizer = EmbeddingGemma2Tokenizer::from_dir(&gemma_dir)?;
 
-    let siglip2_blob = Blob::load_ram(&config.siglip2_blob)?;
-    let siglip2_full = match siglip2_blob.metadata().model.as_str() {
+    let siglip_dir = ModelDir::load_ram(&config.siglip2_dir)?;
+    let is_siglip_full = match siglip_dir.metadata().model.as_str() {
         "siglip2_text" => false,
         "siglip2" => true,
         other => {
             return Err(Error::new(format!(
-                "{} is not a SigLIP2 text/full blob (model {other:?})",
-                config.siglip2_blob.display()
+                "{} is not a SigLIP2 model directory (model {other:?})",
+                config.siglip2_dir.display()
             )));
         }
     };
-    let siglip2_config_value = if siglip2_full {
-        siglip2_blob
-            .metadata()
-            .config
-            .get("text")
-            .cloned()
-            .ok_or_else(|| Error::new("SigLIP2 full config is missing `text`"))?
+    let siglip_full = if is_siglip_full {
+        Some(Siglip2Model::from_dir(&siglip_dir)?)
     } else {
-        siglip2_blob.metadata().config.clone()
+        None
     };
-    let siglip2_config: Siglip2TextConfig = serde_json::from_value(siglip2_config_value)?;
-    let _ = Siglip2TextModel::from_blob(&siglip2_blob)?;
-    if siglip2_full {
-        let _ = Siglip2Model::from_blob(&siglip2_blob)?;
-    }
-    let siglip2_tokenizer =
-        Siglip2Tokenizer::from_blob(&siglip2_blob, siglip2_config.max_position_embeddings)?;
+    let siglip_text = match &siglip_full {
+        Some(full) => full.text.clone(),
+        None => Siglip2TextModel::from_dir(&siglip_dir)?,
+    };
+    let siglip_tokenizer =
+        Siglip2Tokenizer::from_dir(&siglip_dir, siglip_text.config().max_position_embeddings)?;
 
     Ok(ModelSet {
-        embeddinggemma_blob,
-        embeddinggemma_tokenizer,
-        embeddinggemma_config,
-        embeddinggemma_full,
-        siglip2_blob,
-        siglip2_tokenizer,
-        siglip2_full,
+        gemma_dir,
+        gemma_tokenizer,
+        gemma_text,
+        gemma_full,
+        siglip_dir,
+        siglip_tokenizer,
+        siglip_text,
+        siglip_full,
         siglip_seq_len: config.siglip_seq_len,
     })
 }
@@ -1143,47 +1044,37 @@ async fn text_worker(
                 }
             }
         }
-        process_text_batch(model_kind, &models, batch).await;
-    }
-}
-
-async fn process_text_batch(
-    model_kind: ModelKind,
-    models: &Arc<ModelSet>,
-    batch: Vec<PendingRequest>,
-) {
-    let (requests, senders): (Vec<_>, Vec<_>) = batch
-        .into_iter()
-        .map(|pending| (pending.request, pending.response))
-        .unzip();
-    let worker_models = models.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        compute_text_batch_with_fallback(&worker_models, model_kind, &requests)
-    })
-    .await;
-    match result {
-        Ok(results) => {
-            for (sender, result) in senders.into_iter().zip(results) {
-                let _ = sender.send(result);
+        let (requests, senders): (Vec<_>, Vec<_>) =
+            batch.into_iter().map(|p| (p.request, p.response)).unzip();
+        let worker_models = models.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            compute_text_batch_with_fallback(&worker_models, model_kind, &requests)
+        })
+        .await;
+        match result {
+            Ok(results) => {
+                for (sender, res) in senders.into_iter().zip(results) {
+                    let _ = sender.send(res);
+                }
             }
-        }
-        Err(error) => {
-            let message = format!("inference worker failed: {error}");
-            for sender in senders {
-                let _ = sender.send(Err(ApiError::internal(message.clone())));
+            Err(error) => {
+                let msg = format!("inference worker failed: {error}");
+                for sender in senders {
+                    let _ = sender.send(Err(ApiError::internal(msg.clone())));
+                }
             }
         }
     }
 }
 
 async fn heavy_worker(mut receiver: mpsc::Receiver<PendingRequest>, models: Arc<ModelSet>) {
-    while let Some(pending) = receiver.recv().await {
-        let PendingRequest { request, response } = pending;
+    while let Some(PendingRequest { request, response }) = receiver.recv().await {
         let worker_models = models.clone();
         let result =
-            tokio::task::spawn_blocking(move || compute_embeddings(&worker_models, request)).await;
+            tokio::task::spawn_blocking(move || compute_heavy_request(&worker_models, request))
+                .await;
         let result = match result {
-            Ok(result) => result,
+            Ok(res) => res,
             Err(error) => Err(ApiError::internal(format!(
                 "inference worker failed: {error}"
             ))),
@@ -1198,6 +1089,7 @@ pub fn serve(config: ServerConfig) -> Result<()> {
             "--max-batch-size must be between 1 and 16 on CPU",
         ));
     }
+    init_isa(config.isa)?;
     crate::runtime::init(config.threads)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1209,26 +1101,28 @@ pub fn serve(config: ServerConfig) -> Result<()> {
 async fn serve_async(config: ServerConfig) -> Result<()> {
     let models = Arc::new(load_models(&config)?);
     const QUEUE_CAPACITY: usize = 256;
-    let (embeddinggemma_text, embeddinggemma_text_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let (siglip2_text, siglip2_text_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let (embeddinggemma_heavy, embeddinggemma_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
-    let (siglip2_heavy, siglip2_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (embeddinggemma_text, gemma_text_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (siglip2_text, siglip_text_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (embeddinggemma_heavy, gemma_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (siglip2_heavy, siglip_heavy_rx) = mpsc::channel(QUEUE_CAPACITY);
+
     tokio::spawn(text_worker(
         ModelKind::EmbeddingGemma2,
-        embeddinggemma_text_rx,
+        gemma_text_rx,
         models.clone(),
         config.max_batch_size,
         config.batch_window_ms,
     ));
     tokio::spawn(text_worker(
         ModelKind::Siglip2,
-        siglip2_text_rx,
+        siglip_text_rx,
         models.clone(),
         config.max_batch_size,
         config.batch_window_ms,
     ));
-    tokio::spawn(heavy_worker(embeddinggemma_heavy_rx, models.clone()));
-    tokio::spawn(heavy_worker(siglip2_heavy_rx, models.clone()));
+    tokio::spawn(heavy_worker(gemma_heavy_rx, models.clone()));
+    tokio::spawn(heavy_worker(siglip_heavy_rx, models.clone()));
+
     let state = Arc::new(AppState {
         models,
         embeddinggemma_text,
@@ -1246,7 +1140,10 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         .with_state(state);
     let address = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&address).await?;
-    eprintln!("{ENGINE_NAME} listening on http://{address}");
+    eprintln!(
+        "{ENGINE_NAME} listening on http://{address} (isa={})",
+        active_isa().as_str()
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

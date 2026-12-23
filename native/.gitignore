@@ -1,3 +1,4 @@
 /target/
 /golden/
-/blobs/
+/models/
+/quant/

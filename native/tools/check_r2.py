@@ -21,8 +21,12 @@ from _common import (
     EMBEDDINGGEMMA2_REVISION,
     SIGLIP2_REVISION,
     SIGLIP2_TEXTS,
-    mixed_corpus,
 )
+from _common import compare_tensor as _compare
+from _common import free_port as _free_port
+from _common import mixed_corpus
+from _common import read_raw_f32 as _read_raw_f32
+from _common import resolve_golden_file as _resolve_golden_file
 from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer as HFTokenizer
 
@@ -41,31 +45,6 @@ GEMMA_TASKS = [
     "sentence similarity",
 ]
 SIGLIP_DATABASE_MODEL_ID = "naflexvit_so400m_patch16_siglip.v2_webli"
-
-
-def _resolve_golden_file(golden_root: Path, relative: str) -> Path:
-    for base in (golden_root, golden_root.parent):
-        candidate = base / relative
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError(f"golden file {relative!r} not found under {golden_root} or its parent")
-
-
-def _read_raw_f32(path: Path, shape: list[int] | tuple[int, ...]) -> np.ndarray:
-    expected = int(np.prod(shape))
-    values = np.fromfile(path, dtype="<f4")
-    if values.size != expected:
-        raise AssertionError(f"{path}: expected {expected} f32 values for shape {shape}, got {values.size}")
-    return values.reshape(shape)
-
-
-def _compare(got: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
-    if got.shape != reference.shape:
-        raise AssertionError(f"shape {got.shape} != golden {reference.shape}")
-    difference = np.abs(got.astype(np.float64) - reference.astype(np.float64))
-    max_abs = float(difference.max()) if difference.size else 0.0
-    scale = float(np.abs(reference.astype(np.float64)).max()) if reference.size else 0.0
-    return max_abs, max_abs / max(scale, 1e-12)
 
 
 def _cosine(left: np.ndarray, right: np.ndarray) -> float:
@@ -96,12 +75,6 @@ def _http_json(method: str, url: str, payload: dict | None = None, timeout: floa
         except Exception:
             parsed = {"raw": raw.decode("utf-8", errors="replace")}
         return int(error.code), parsed
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _validate_embedding_response(
@@ -209,28 +182,29 @@ def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=root / "target" / "release" / "picurate-cpu")
-    parser.add_argument("--embeddinggemma-blob", type=Path, default=root / "blobs" / "embeddinggemma2-text.bin")
-    parser.add_argument("--siglip2-blob", type=Path, default=root / "blobs" / "siglip2-text.bin")
+    parser.add_argument("--embeddinggemma-dir", type=Path, default=root / "models" / "embeddinggemma2-text")
+    parser.add_argument("--siglip2-dir", type=Path, default=root / "models" / "siglip2-text")
     parser.add_argument(
         "--embeddinggemma-tokenizer",
         type=Path,
         default=None,
-        help="reference tokenizer.json for the Python parity check (binary uses the blob attachment)",
+        help="reference tokenizer.json for the Python parity check",
     )
     parser.add_argument("--tokenizer-strings", type=int, default=10000)
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
     parser.add_argument("--skip-api", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
     binary = args.binary.resolve()
-    gemma_blob = args.embeddinggemma_blob.resolve()
-    siglip_blob = args.siglip2_blob.resolve()
+    gemma_blob = args.embeddinggemma_dir.resolve()
+    siglip_blob = args.siglip2_dir.resolve()
     if not binary.exists():
         parser.error(f"binary {binary} not found; build release first")
     if not gemma_blob.exists():
-        parser.error(f"blob {gemma_blob} not found; run native/tools/pack_model.py --model embeddinggemma2-text")
+        parser.error(f"model directory {gemma_blob} not found; run native/tools/pack_model.py --model embeddinggemma2-text")
     if not args.skip_api and not siglip_blob.exists():
-        parser.error(f"blob {siglip_blob} not found; run native/tools/pack_model.py --model siglip2-text")
+        parser.error(f"model directory {siglip_blob} not found; run native/tools/pack_model.py --model siglip2-text")
     gemma_tokenizer = (
         args.embeddinggemma_tokenizer.resolve()
         if args.embeddinggemma_tokenizer
@@ -288,7 +262,7 @@ def main() -> None:
                 [
                     str(binary),
                     "tokenize",
-                    "--blob",
+                    "--model-dir",
                     str(gemma_blob),
                     "--input-file",
                     str(input_file),
@@ -314,8 +288,10 @@ def main() -> None:
                 [
                     str(binary),
                     "encode",
-                    "--blob",
+                    "--model-dir",
                     str(gemma_blob),
+                    "--isa",
+                    args.isa,
                     "--input-file",
                     str(input_file),
                     "--output",
@@ -357,8 +333,10 @@ def main() -> None:
             [
                 str(binary),
                 "encode",
-                "--blob",
+                "--model-dir",
                 str(gemma_blob),
+                "--isa",
+                args.isa,
                 "--input-file",
                 str(temp / "text_raw" / "texts.json"),
                 "--output",
@@ -376,7 +354,7 @@ def main() -> None:
             [
                 str(binary),
                 "tokenize",
-                "--blob",
+                "--model-dir",
                 str(gemma_blob),
                 "--input-file",
                 str(corpus_file),
@@ -415,10 +393,12 @@ def main() -> None:
                 [
                     str(binary),
                     "serve",
-                    "--embeddinggemma-blob",
+                    "--embeddinggemma-dir",
                     str(gemma_blob),
-                    "--siglip2-blob",
+                    "--siglip2-dir",
                     str(siglip_blob),
+                    "--isa",
+                    args.isa,
                     "--host",
                     "127.0.0.1",
                     "--port",

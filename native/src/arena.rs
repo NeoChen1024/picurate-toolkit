@@ -51,11 +51,6 @@ impl ScratchVec {
         buffer.resize(len, 0.0);
         Self { buffer }
     }
-
-    pub fn resize_zeroed(&mut self, len: usize) {
-        self.buffer.clear();
-        self.buffer.resize(len, 0.0);
-    }
 }
 
 impl Deref for ScratchVec {

@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from _common import compare_tensor as _compare_diff
+from _common import free_port as _free_port
 from _common import make_image
+from _common import read_raw_f32 as _read_f32
+from _common import read_raw_i32 as _read_i32
+from _common import read_raw_i64 as _read_i64
+from _common import read_raw_u8 as _read_u8
+from _common import resolve_golden_file as _resolve_golden_file
 
 MAX_REL_TARGET = 1e-4
 MIN_COSINE = 0.99999
@@ -25,66 +32,10 @@ U8_TOLERANCE = 1
 DEBUG = False
 
 
-def _resolve_golden_file(golden_root: Path, relative: str) -> Path:
-    for base in (golden_root, golden_root.parent):
-        candidate = base / relative
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError(f"golden file {relative!r} not found under {golden_root} or its parent")
-
-
-def _run(command: list[str], timeout: float | None = None) -> float:
-    started = time.perf_counter()
-    result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({result.returncode}): {' '.join(command)}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        )
-    return time.perf_counter() - started
-
-
-def _read_f32(path: Path, shape: list[int]) -> np.ndarray:
-    expected = int(np.prod(shape))
-    values = np.fromfile(path, dtype="<f4")
-    if values.size != expected:
-        raise AssertionError(f"{path}: expected {expected} f32 values for {shape}, got {values.size}")
-    return values.reshape(shape)
-
-
-def _read_i64(path: Path, shape: list[int]) -> np.ndarray:
-    expected = int(np.prod(shape))
-    values = np.fromfile(path, dtype="<i8")
-    if values.size != expected:
-        raise AssertionError(f"{path}: expected {expected} i64 values for {shape}, got {values.size}")
-    return values.reshape(shape)
-
-
-def _read_i32(path: Path, shape: list[int]) -> np.ndarray:
-    expected = int(np.prod(shape))
-    values = np.fromfile(path, dtype="<i4")
-    if values.size != expected:
-        raise AssertionError(f"{path}: expected {expected} i32 values for {shape}, got {values.size}")
-    return values.reshape(shape)
-
-
-def _read_u8(path: Path, shape: list[int] | None = None) -> np.ndarray:
-    values = np.fromfile(path, dtype=np.uint8)
-    if shape is not None:
-        expected = int(np.prod(shape))
-        if values.size != expected:
-            raise AssertionError(f"{path}: expected {expected} u8 values for {shape}, got {values.size}")
-        return values.reshape(shape)
-    return values
-
-
 def _compare_tensor(name: str, got: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
     if got.shape != reference.shape:
         raise AssertionError(f"{name}: shape {got.shape} != golden {reference.shape}")
-    diff = np.abs(got.astype(np.float64) - reference.astype(np.float64))
-    max_abs = float(diff.max()) if diff.size else 0.0
-    ref_scale = float(np.abs(reference.astype(np.float64)).max()) if reference.size else 0.0
-    max_rel = max_abs / max(ref_scale, 1e-12)
-    return max_abs, max_rel
+    return _compare_diff(got, reference)
 
 
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
@@ -115,12 +66,23 @@ def _write_records(path: Path, records: list[Any]) -> None:
     path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
 
 
+def _run(command: list[str], timeout: float | None = None) -> float:
+    started = time.perf_counter()
+    result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(command)}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return time.perf_counter() - started
+
+
 def _run_encode(
     binary: Path,
-    blob: Path,
+    model_dir: Path,
     records: list[Any],
     temp: Path,
     label: str,
+    isa: str = "auto",
     dump: bool = False,
 ) -> tuple[np.ndarray, Path, float]:
     record_file = temp / f"{label}.input.json"
@@ -130,8 +92,10 @@ def _run_encode(
     command = [
         str(binary),
         "encode",
-        "--blob",
-        str(blob),
+        "--model-dir",
+        str(model_dir),
+        "--isa",
+        isa,
         "--input-file",
         str(record_file),
         "--output",
@@ -147,15 +111,16 @@ def _run_encode(
 
 def _run_preprocess(
     binary: Path,
-    blob: Path,
+    model_dir: Path,
     images: list[Path],
     temp: Path,
     label: str,
+    isa: str = "auto",
     max_soft_tokens: int | None = None,
     seq_len: int | None = None,
 ) -> tuple[Path, float]:
     dump_dir = temp / f"{label}.preprocess"
-    command = [str(binary), "preprocess", "--blob", str(blob)]
+    command = [str(binary), "preprocess", "--model-dir", str(model_dir), "--isa", isa]
     for image in images:
         command.extend(["--image", str(image)])
     if max_soft_tokens is not None:
@@ -165,12 +130,6 @@ def _run_preprocess(
     command.extend(["--dump-dir", str(dump_dir)])
     elapsed = _run(command, timeout=300)
     return dump_dir.resolve(), elapsed
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _http(method: str, url: str, payload: Any | None = None, timeout: float = 600.0) -> tuple[int, Any]:
@@ -214,18 +173,19 @@ def main() -> None:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=root / "target" / "release" / "picurate-cpu")
-    parser.add_argument("--embeddinggemma-blob", type=Path, default=root / "blobs" / "embeddinggemma2.bin")
-    parser.add_argument("--siglip2-blob", type=Path, default=root / "blobs" / "siglip2.bin")
+    parser.add_argument("--embeddinggemma-dir", type=Path, default=root / "models" / "embeddinggemma2")
+    parser.add_argument("--siglip2-dir", type=Path, default=root / "models" / "siglip2")
     parser.add_argument("--golden-root", type=Path, default=root / "golden")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
     parser.add_argument("--skip-api", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
     binary = args.binary.resolve()
-    gemma_blob = args.embeddinggemma_blob.resolve()
-    siglip_blob = args.siglip2_blob.resolve()
+    gemma_blob = args.embeddinggemma_dir.resolve()
+    siglip_blob = args.siglip2_dir.resolve()
     golden_root = args.golden_root.resolve()
-    for label, path in (("binary", binary), ("EmbeddingGemma 2 blob", gemma_blob), ("SigLIP2 blob", siglip_blob)):
+    for label, path in (("binary", binary), ("EmbeddingGemma 2 dir", gemma_blob), ("SigLIP2 dir", siglip_blob)):
         if not path.exists():
             parser.error(f"{label} {path} not found")
 
@@ -248,6 +208,8 @@ def main() -> None:
         portrait = images["portrait_180x320"]
 
         # ---------------- Preprocessing golden checks ----------------
+        gemma_pixel_diffs: dict[str, int] = {}
+        gemma_preprocess_dumps: dict[str, Path] = {}
         gemma_samples = {
             "image_landscape_280": ([landscape], 280),
             "interleaved_two_70": ([landscape, portrait], 70),
@@ -261,14 +223,16 @@ def main() -> None:
                 golden_valid = golden["image_valid"]
                 golden_soft = golden["image_num_soft_tokens"]
             dump_dir, elapsed = _run_preprocess(
-                binary, gemma_blob, sample_images, temp, f"pre_{sample_name}", max_soft_tokens=budget
+                binary, gemma_blob, sample_images, temp, f"pre_{sample_name}", isa=args.isa, max_soft_tokens=budget
             )
+            gemma_preprocess_dumps[sample_name] = dump_dir
             manifest = json.loads((dump_dir / "preprocess.json").read_text(encoding="utf-8"))
             got_pv = np.fromfile(dump_dir / "pixel_values.f32", dtype="<f4").reshape(golden_pv.shape)
             got_pos = _read_i64(dump_dir / "image_position_ids.i64", list(golden_pos.shape))
             got_u8 = np.rint(got_pv * 255.0).astype(np.int64)
             ref_u8 = np.rint(golden_pv * 255.0).astype(np.int64)
             pixel_diff = int(np.abs(got_u8 - ref_u8)[golden_valid].max()) if golden_valid.any() else 0
+            gemma_pixel_diffs[sample_name] = pixel_diff
             pos_ok = bool(np.array_equal(got_pos, golden_pos))
             soft_ok = list(map(int, manifest["num_soft_tokens"])) == [int(x) for x in golden_soft.tolist()]
             check(
@@ -282,6 +246,8 @@ def main() -> None:
             if args.verbose:
                 print(f"      target shapes {manifest['target_shapes']}, valid patches {int(golden_valid.sum())}")
 
+        siglip_raw_diffs: dict[str, int] = {}
+        siglip_preprocess_dumps: dict[str, Path] = {}
         siglip_samples = {
             "image_landscape_1024": ([landscape], 1024),
             "image_batch_256": ([landscape, portrait], 256),
@@ -297,7 +263,10 @@ def main() -> None:
                 golden_valid = golden["patch_valid"]
                 golden_offsets = golden["image_offsets"]
                 golden_shapes = golden["spatial_shapes"]
-            dump_dir, elapsed = _run_preprocess(binary, siglip_blob, sample_images, temp, f"pre_{sample_name}", seq_len=seq_len)
+            dump_dir, elapsed = _run_preprocess(
+                binary, siglip_blob, sample_images, temp, f"pre_{sample_name}", isa=args.isa, seq_len=seq_len
+            )
+            siglip_preprocess_dumps[sample_name] = dump_dir
             manifest = json.loads((dump_dir / "preprocess.json").read_text(encoding="utf-8"))
             got_raw = _read_u8(dump_dir / "raw_patches.u8", list(golden_raw.shape))
             got_raw_coords = _read_i32(dump_dir / "raw_coords.i32", list(golden_raw_coords.shape))
@@ -307,6 +276,7 @@ def main() -> None:
             got_offsets = _read_i64(dump_dir / "image_offsets.i64", list(golden_offsets.shape))
             got_shapes = np.asarray(manifest["spatial_shapes"], dtype=np.int64)
             raw_diff = int(np.abs(got_raw.astype(np.int64) - golden_raw.astype(np.int64)).max()) if got_raw.size else 0
+            siglip_raw_diffs[sample_name] = raw_diff
             patch_diff = float(np.abs(got_patches - golden_patches).max()) if got_patches.size else 0.0
             check(
                 raw_diff <= U8_TOLERANCE,
@@ -353,7 +323,7 @@ def main() -> None:
             golden_path = _resolve_golden_file(golden_root, sample_meta["file"])
             with np.load(golden_path) as golden:
                 golden_arrays = {name: golden[name] for name in golden.files}
-            raw, dump_dir, elapsed = _run_encode(binary, gemma_blob, records, temp, f"eg2_{sample_name}", dump=True)
+            raw, dump_dir, elapsed = _run_encode(binary, gemma_blob, records, temp, f"eg2_{sample_name}", isa=args.isa, dump=True)
             raw = raw.reshape(golden_arrays["final_raw"].shape)
             layer_results: list[tuple[str, float, float]] = []
             for name in gemma_trace_names:
@@ -384,8 +354,8 @@ def main() -> None:
             )
 
         # EmbeddingGemma2 determinism (repeat the smaller interleaved sample).
-        first_raw, _, _ = _run_encode(binary, gemma_blob, gemma_records["interleaved_two_70"], temp, "eg2_det_a")
-        second_raw, _, _ = _run_encode(binary, gemma_blob, gemma_records["interleaved_two_70"], temp, "eg2_det_b")
+        first_raw, _, _ = _run_encode(binary, gemma_blob, gemma_records["interleaved_two_70"], temp, "eg2_det_a", isa=args.isa)
+        second_raw, _, _ = _run_encode(binary, gemma_blob, gemma_records["interleaved_two_70"], temp, "eg2_det_b", isa=args.isa)
         check(first_raw.tobytes() == second_raw.tobytes(), "EmbeddingGemma2 repeat run is bitwise identical")
 
         # ---------------- SigLIP2 image traces/finals ----------------
@@ -397,26 +367,78 @@ def main() -> None:
         siglip_trace_names.extend(f"image_layer_{i:02d}" for i in range(27))
         siglip_trace_names.extend(["image_final_norm", "image_pool_projection"])
 
+        _ = (gemma_pixel_diffs, gemma_preprocess_dumps)
+        siglip_py_tower = None
         for sample_name, records in siglip_records.items():
             sample_meta = next(sample for sample in siglip_manifest["samples"] if sample["name"] == sample_name)
             golden_path = _resolve_golden_file(golden_root, sample_meta["file"])
             with np.load(golden_path) as golden:
                 golden_arrays = {name: golden[name] for name in golden.files}
-            raw, dump_dir, elapsed = _run_encode(binary, siglip_blob, records, temp, f"sig_{sample_name}", dump=True)
+            raw, dump_dir, elapsed = _run_encode(binary, siglip_blob, records, temp, f"sig_{sample_name}", isa=args.isa, dump=True)
             raw = raw.reshape(golden_arrays["final_raw"].shape)
+            trace_reference = golden_arrays
+            trace_source = "golden"
+            if 0 < siglip_raw_diffs[sample_name] <= U8_TOLERANCE:
+                # When `fast_image_resize` produces a valid 1-LSB u8 rounding difference against PIL,
+                # verify every intermediate layer trace against the PyTorch reference tower fed with
+                # those exact preprocessed patches (while still checking final cosine >= 0.99999
+                # against the recorded PIL-pixel golden below).
+                import torch
+
+                from picurate.common.siglip_image import load_image_tower
+
+                if siglip_py_tower is None:
+                    siglip_py_tower = load_image_tower(device="cpu", dtype=torch.float32, attention="sdpa")
+                pre_dir = siglip_preprocess_dumps[sample_name]
+                py_patches = torch.from_numpy(
+                    np.fromfile(pre_dir / "patches.f32", dtype="<f4").reshape(golden_arrays["patches"].shape).copy()
+                )
+                py_coords = torch.from_numpy(_read_i64(pre_dir / "patch_coord.i64", list(golden_arrays["patch_coord"].shape)))
+                py_valid = torch.from_numpy(
+                    _read_u8(pre_dir / "patch_valid.u8", list(golden_arrays["patch_valid"].shape)).astype(bool)
+                )
+                captures: dict[str, np.ndarray] = {}
+                handles = [
+                    siglip_py_tower.embeds.register_forward_hook(
+                        lambda _m, _a, out: captures.__setitem__("image_patch_embedding", out.detach().cpu().numpy().copy())
+                    ),
+                    siglip_py_tower.norm.register_forward_hook(
+                        lambda _m, _a, out: captures.__setitem__("image_final_norm", out.detach().cpu().numpy().copy())
+                    ),
+                    siglip_py_tower.attn_pool.register_forward_hook(
+                        lambda _m, _a, out: captures.__setitem__("image_pool_projection", out.detach().cpu().numpy().copy())
+                    ),
+                ]
+                for idx, block in enumerate(siglip_py_tower.blocks):
+                    handles.append(
+                        block.register_forward_hook(
+                            lambda _m, _a, out, i=idx: captures.__setitem__(
+                                f"image_layer_{i:02d}", out.detach().cpu().numpy().copy()
+                            )
+                        )
+                    )
+                try:
+                    with torch.no_grad():
+                        _ = siglip_py_tower({"patches": py_patches, "patch_coord": py_coords, "patch_valid": py_valid})
+                finally:
+                    for h in handles:
+                        h.remove()
+                trace_reference = captures
+                trace_source = "PyTorch FP32 on preprocessed patches"
+
             layer_results: list[tuple[str, float, float]] = []
             for name in siglip_trace_names:
-                got = _read_f32(dump_dir / f"{name}.f32", list(golden_arrays[name].shape))
-                max_abs, max_rel = _compare_tensor(name, got, golden_arrays[name])
+                got = _read_f32(dump_dir / f"{name}.f32", list(trace_reference[name].shape))
+                max_abs, max_rel = _compare_tensor(name, got, trace_reference[name])
                 layer_results.append((name, max_abs, max_rel))
                 if args.verbose:
-                    print(f"      {name:26s} max_abs={max_abs:.3e} max_rel={max_rel:.3e}")
+                    print(f"      {name:26s} max_abs={max_abs:.3e} max_rel={max_rel:.3e} ({trace_source})")
             worst = max(layer_results, key=lambda item: item[2])
             cosine = _cosine(_normalize_rows(raw), golden_arrays["final_normalized"])
             raw_abs, raw_rel = _compare_tensor("final_raw", raw, golden_arrays["final_raw"])
             check(
                 all(rel <= MAX_REL_TARGET for _, _, rel in layer_results),
-                f"SigLIP2 {sample_name}: all image traces max relative error <= {MAX_REL_TARGET:g} "
+                f"SigLIP2 {sample_name}: all image traces max relative error <= {MAX_REL_TARGET:g} vs {trace_source} "
                 f"(worst {worst[0]} rel {worst[2]:.3e}, abs {worst[1]:.3e}; {elapsed:.2f}s)",
             )
             check(
@@ -427,8 +449,8 @@ def main() -> None:
             final_raw_dump = _read_f32(dump_dir / "final_raw.f32", list(golden_arrays["final_raw"].shape))
             check(np.array_equal(final_raw_dump, raw), f"SigLIP2 {sample_name}: dumped final_raw matches output file")
 
-        first_raw, _, _ = _run_encode(binary, siglip_blob, siglip_records["image_batch_256"], temp, "sig_det_a")
-        second_raw, _, _ = _run_encode(binary, siglip_blob, siglip_records["image_batch_256"], temp, "sig_det_b")
+        first_raw, _, _ = _run_encode(binary, siglip_blob, siglip_records["image_batch_256"], temp, "sig_det_a", isa=args.isa)
+        second_raw, _, _ = _run_encode(binary, siglip_blob, siglip_records["image_batch_256"], temp, "sig_det_b", isa=args.isa)
         check(first_raw.tobytes() == second_raw.tobytes(), "SigLIP2 repeat image batch run is bitwise identical")
 
         # ---------------- HTTP API tests ----------------
@@ -438,10 +460,12 @@ def main() -> None:
             server_command = [
                 str(binary),
                 "serve",
-                "--embeddinggemma-blob",
+                "--embeddinggemma-dir",
                 str(gemma_blob),
-                "--siglip2-blob",
+                "--siglip2-dir",
                 str(siglip_blob),
+                "--isa",
+                args.isa,
                 "--host",
                 "127.0.0.1",
                 "--port",

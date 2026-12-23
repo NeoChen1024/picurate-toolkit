@@ -19,11 +19,13 @@ MIN_COSINE_TARGET = 0.98
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=benchmark.BIN)
-    parser.add_argument("--fp32-embeddinggemma-blob", type=Path, default=ROOT / "blobs" / "embeddinggemma2.bin")
-    parser.add_argument("--fp32-siglip2-blob", type=Path, default=ROOT / "blobs" / "siglip2.bin")
-    parser.add_argument("--int8-embeddinggemma-blob", type=Path, default=ROOT / "blobs" / "embeddinggemma2.int8.bin")
-    parser.add_argument("--int8-siglip2-blob", type=Path, default=ROOT / "blobs" / "siglip2.int8.bin")
+    parser.add_argument("--fp32-embeddinggemma-dir", type=Path, default=ROOT / "models" / "embeddinggemma2")
+    parser.add_argument("--fp32-siglip2-dir", type=Path, default=ROOT / "models" / "siglip2")
+    parser.add_argument("--int8-embeddinggemma-dir", type=Path, default=ROOT / "models" / "embeddinggemma2-int8")
+    parser.add_argument("--int8-siglip2-dir", type=Path, default=ROOT / "models" / "siglip2-int8")
     parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx512"), default="auto")
+    parser.add_argument("--fp32-isa", choices=("auto", "avx2", "avx512"), default=None)
     parser.add_argument("--log-dir", type=Path, default=None)
     return parser.parse_args()
 
@@ -41,15 +43,16 @@ def main() -> None:
     args = _parse_args()
     for path in (
         args.binary,
-        args.fp32_embeddinggemma_blob,
-        args.fp32_siglip2_blob,
-        args.int8_embeddinggemma_blob,
-        args.int8_siglip2_blob,
+        args.fp32_embeddinggemma_dir,
+        args.fp32_siglip2_dir,
+        args.int8_embeddinggemma_dir,
+        args.int8_siglip2_dir,
     ):
         if not path.exists():
-            raise SystemExit(f"missing required file: {path}")
+            raise SystemExit(f"missing required path: {path}")
     log_dir = args.log_dir or Path("/tmp/picurate-int8-check-logs")
     log_dir.mkdir(parents=True, exist_ok=True)
+    fp32_isa = args.fp32_isa or args.isa
 
     cases = {case.name: case for case in benchmark.build_cases()}
     sets = {
@@ -67,21 +70,23 @@ def main() -> None:
     for seq_len, seq_cases in sets.items():
         fp32 = benchmark.NativeServer(
             args.binary,
-            args.fp32_embeddinggemma_blob,
-            args.fp32_siglip2_blob,
+            args.fp32_embeddinggemma_dir,
+            args.fp32_siglip2_dir,
             seq_len,
             log_dir,
             threads=args.threads,
+            isa=fp32_isa,
             max_batch_size=1,
             batch_window_ms=0,
         )
         int8 = benchmark.NativeServer(
             args.binary,
-            args.int8_embeddinggemma_blob,
-            args.int8_siglip2_blob,
+            args.int8_embeddinggemma_dir,
+            args.int8_siglip2_dir,
             seq_len,
             log_dir,
             threads=args.threads,
+            isa=args.isa,
             max_batch_size=1,
             batch_window_ms=0,
         )
@@ -93,7 +98,7 @@ def main() -> None:
                 cosines.append(cosine)
                 check(
                     cosine >= MIN_COSINE_TARGET,
-                    f"{case.name}: INT8 cosine {cosine:.6f} >= {MIN_COSINE_TARGET}",
+                    f"{case.name} (int8 isa={int8.isa} vs fp32 isa={fp32.isa}): cosine {cosine:.6f} >= {MIN_COSINE_TARGET}",
                 )
                 usage = response.get("usage")
                 check(

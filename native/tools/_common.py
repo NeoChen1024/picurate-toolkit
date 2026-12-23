@@ -131,3 +131,63 @@ def save_sample(path: Path, arrays: dict[str, np.ndarray]) -> dict[str, dict]:
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(path, **arrays)  # pyright: ignore[reportArgumentType]
     return {name: array_info(value) for name, value in arrays.items()}
+
+
+def resolve_golden_file(golden_root: Path, relative: str) -> Path:
+    """Locate a golden `.npz` relative to `golden_root` or its parent directory."""
+    for base in (golden_root, golden_root.parent):
+        candidate = base / relative
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"golden file {relative!r} not found under {golden_root} or its parent")
+
+
+def read_raw_f32(path: Path, shape: list[int] | tuple[int, ...]) -> np.ndarray:
+    expected = int(np.prod(shape))
+    values = np.fromfile(path, dtype="<f4")
+    if values.size != expected:
+        raise AssertionError(f"{path}: expected {expected} f32 values for shape {shape}, got {values.size}")
+    return values.reshape(shape)
+
+
+def read_raw_i64(path: Path, shape: list[int] | tuple[int, ...]) -> np.ndarray:
+    expected = int(np.prod(shape))
+    values = np.fromfile(path, dtype="<i8")
+    if values.size != expected:
+        raise AssertionError(f"{path}: expected {expected} i64 values for shape {shape}, got {values.size}")
+    return values.reshape(shape)
+
+
+def read_raw_i32(path: Path, shape: list[int] | tuple[int, ...]) -> np.ndarray:
+    expected = int(np.prod(shape))
+    values = np.fromfile(path, dtype="<i4")
+    if values.size != expected:
+        raise AssertionError(f"{path}: expected {expected} i32 values for shape {shape}, got {values.size}")
+    return values.reshape(shape)
+
+
+def read_raw_u8(path: Path, shape: list[int] | tuple[int, ...] | None = None) -> np.ndarray:
+    values = np.fromfile(path, dtype=np.uint8)
+    if shape is not None:
+        expected = int(np.prod(shape))
+        if values.size != expected:
+            raise AssertionError(f"{path}: expected {expected} u8 values for shape {shape}, got {values.size}")
+        return values.reshape(shape)
+    return values
+
+
+def compare_tensor(got: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
+    if got.shape != reference.shape:
+        raise AssertionError(f"shape {got.shape} != golden {reference.shape}")
+    diff = np.abs(got.astype(np.float64) - reference.astype(np.float64))
+    max_abs = float(diff.max()) if diff.size else 0.0
+    scale = float(np.abs(reference.astype(np.float64)).max()) if reference.size else 0.0
+    return max_abs, max_abs / max(scale, 1e-12)
+
+
+def free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])

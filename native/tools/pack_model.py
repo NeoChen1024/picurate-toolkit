@@ -1,4 +1,4 @@
-"""Convert an official checkpoint into the packed FP32 mmap blob read by the native engine."""
+"""Convert an official checkpoint into a packed safetensors model directory."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import base64
 import json
 import math
 import os
+import shutil
 import struct
 from pathlib import Path
 from typing import Any
@@ -22,15 +23,19 @@ from _common import (
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
 
-MAGIC = b"PICRCPU1"
-VERSION = 2
-HEADER = struct.Struct("<8sIIQQQQQQQQ")
+PACKED_FORMAT = "picurate-packed-v1"
 ALIGNMENT = 64
 CHUNK_BYTES = 16 * 1024 * 1024
 
-
-def _align(value: int) -> int:
-    return (value + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+# 2-D lookup/position tables that are gathered by row rather than used in linear GEMM.
+_NON_LINEAR_2D = frozenset(
+    {
+        "language_model.embed_tokens.weight",
+        "text_model.embeddings.token_embedding.weight",
+        "text_model.embeddings.position_embedding.weight",
+        "vision_model.embeddings.position_embedding.weight",
+    }
+)
 
 
 def _load_quant_map(path: Path, model_name: str) -> dict[str, np.ndarray]:
@@ -39,7 +44,8 @@ def _load_quant_map(path: Path, model_name: str) -> dict[str, np.ndarray]:
     if config.get("format") != 1 or config.get("scheme") != "w8a8_smooth_vnni":
         raise SystemExit(f"{path}: unsupported quantization config format/scheme")
     config_model = config.get("model")
-    if config_model not in (None, model_name):
+    base_model = model_name.removesuffix("_text")
+    if config_model not in (None, model_name, base_model):
         raise SystemExit(f"{path}: config is for {config_model!r}, not {model_name!r}")
     result: dict[str, np.ndarray] = {}
     for group in config.get("groups", []):
@@ -65,13 +71,25 @@ def _load_quant_map(path: Path, model_name: str) -> dict[str, np.ndarray]:
     return result
 
 
+def _pack_fp32_weight(tensor: torch.Tensor) -> np.ndarray:
+    if tensor.ndim != 2:
+        raise SystemExit("packed FP32 linear weights must be 2-D")
+    weight = tensor.detach().to(device="cpu", dtype=torch.float32)
+    out_dim, in_dim = weight.shape
+    if out_dim % 16 != 0:
+        raise SystemExit(f"FP32 panel shape {list(weight.shape)} must have out%16==0")
+    # Packed panel layout: [out/16, in, 16].
+    panels = weight.reshape(out_dim // 16, 16, in_dim).permute(0, 2, 1).contiguous()
+    return panels.numpy().astype("<f4", copy=False)
+
+
 def _quantize_weight(tensor: torch.Tensor, smooth_inv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if tensor.ndim != 2:
         raise SystemExit("quantized linear weights must be 2-D")
     weight = tensor.detach().to(device="cpu", dtype=torch.float32)
     out_dim, in_dim = weight.shape
     if out_dim % 16 != 0 or in_dim % 4 != 0:
-        raise SystemExit(f"INT8 VNNI shape {list(weight.shape)} must have out%16==0 and in%4==0")
+        raise SystemExit(f"INT8 packed shape {list(weight.shape)} must have out%16==0 and in%4==0")
     if smooth_inv.shape != (in_dim,):
         raise SystemExit(f"smooth_inv length {smooth_inv.shape} does not match in_dim {in_dim}")
     smooth_inv_t = torch.from_numpy(smooth_inv.astype(np.float32, copy=False))
@@ -79,14 +97,14 @@ def _quantize_weight(tensor: torch.Tensor, smooth_inv: np.ndarray) -> tuple[np.n
     scale_w = scaled.abs().amax(dim=1).clamp_min(1e-8) / 127.0
     q_w = torch.clamp(torch.round(scaled / scale_w[:, None]), -127, 127).to(torch.int8)
     colsum = q_w.to(torch.int32).sum(dim=1).to(torch.float32)
-    # Packed panel layout: [out/16][in/4][16 output cols][4 k bytes].
+    # Packed panel layout: [out/16, in/4, 16 output cols, 4 k bytes], shared by AVX2 and AVX512-VNNI.
     panels = q_w.reshape(out_dim // 16, 16, in_dim // 4, 4)
     packed = panels.permute(0, 2, 1, 3).contiguous().numpy().astype(np.int8, copy=False)
     return (
-        packed.reshape(-1),
-        scale_w.numpy().astype(np.float32, copy=False),
-        colsum.numpy().astype(np.float32, copy=False),
-        smooth_inv.astype(np.float32, copy=False),
+        packed,
+        scale_w.numpy().astype("<f4", copy=False),
+        colsum.numpy().astype("<f4", copy=False),
+        smooth_inv.astype("<f4", copy=False),
     )
 
 
@@ -176,8 +194,8 @@ def _siglip2_vision_config(raw: dict) -> dict:
     }
 
 
-def _write_blob(
-    out: Path,
+def _write_model_dir(
+    out_dir: Path,
     *,
     model_name: str,
     repo: str,
@@ -186,295 +204,252 @@ def _write_blob(
     extra: dict,
     checkpoint: Any,
     keys: list[str],
-    attachments: dict[str, bytes],
+    tokenizer_path: Path,
     quant_map: dict[str, np.ndarray] | None = None,
 ) -> None:
     quant_map = quant_map or {}
-    entries: list[dict[str, Any]] = []
-    records: list[dict[str, Any]] = []
-    offset = 0
+    has_quant = any(name in quant_map for name in keys)
+    precision = "w8a8" if has_quant else "fp32"
+
+    raw_specs: list[dict[str, Any]] = []
     for name in keys:
         view = checkpoint.get_slice(name)
         dtype = str(view.get_dtype())
         if dtype not in ("F32", "BF16"):
             raise SystemExit(f"{name}: unsupported checkpoint dtype {dtype}")
         shape = list(view.get_shape())
-        if name in quant_map:
-            if len(shape) != 2:
-                raise SystemExit(f"{name}: quantized weight is not 2-D")
+        is_linear = len(shape) == 2 and name not in _NON_LINEAR_2D
+        if is_linear and name in quant_map:
             out_dim, in_dim = shape
             if out_dim % 16 != 0 or in_dim % 4 != 0:
-                raise SystemExit(f"{name}: INT8 VNNI shape must have out%16==0 and in%4==0")
+                raise SystemExit(f"{name}: INT8 packed shape must have out%16==0 and in%4==0")
             if quant_map[name].shape != (in_dim,):
                 raise SystemExit(f"{name}: smooth_inv length does not match in_dim {in_dim}")
-            derived = [
-                (f"{name}.int8_packed", shape, "i8", out_dim * in_dim),
-                (f"{name}.weight_scale", [out_dim], "f32", out_dim * 4),
-                (f"{name}.weight_colsum", [out_dim], "f32", out_dim * 4),
-                (f"{name}.smooth_inv", [in_dim], "f32", in_dim * 4),
-            ]
-            for entry_name, entry_shape, entry_dtype, size in derived:
-                offset = _align(offset)
-                entries.append(
+            raw_specs.extend(
+                [
                     {
-                        "name": entry_name,
-                        "shape": entry_shape,
-                        "dtype": entry_dtype,
-                        "offset": offset,
-                        "bytes": size,
-                    }
-                )
-                records.append({"source": name, "name": entry_name, "dtype": entry_dtype})
-                offset += size
+                        "name": f"{name}.int8_packed",
+                        "source": name,
+                        "kind": "int8_packed",
+                        "shape": [out_dim // 16, in_dim // 4, 16, 4],
+                        "dtype": "I8",
+                        "bytes": out_dim * in_dim,
+                    },
+                    {
+                        "name": f"{name}.weight_scale",
+                        "source": name,
+                        "kind": "weight_scale",
+                        "shape": [out_dim],
+                        "dtype": "F32",
+                        "bytes": out_dim * 4,
+                    },
+                    {
+                        "name": f"{name}.weight_colsum",
+                        "source": name,
+                        "kind": "weight_colsum",
+                        "shape": [out_dim],
+                        "dtype": "F32",
+                        "bytes": out_dim * 4,
+                    },
+                    {
+                        "name": f"{name}.smooth_inv",
+                        "source": name,
+                        "kind": "smooth_inv",
+                        "shape": [in_dim],
+                        "dtype": "F32",
+                        "bytes": in_dim * 4,
+                    },
+                ]
+            )
+        elif is_linear:
+            out_dim, in_dim = shape
+            if out_dim % 16 != 0:
+                raise SystemExit(f"{name}: packed FP32 linear weight must have out%16==0")
+            raw_specs.append(
+                {
+                    "name": f"{name}.fp32_packed",
+                    "source": name,
+                    "kind": "fp32_packed",
+                    "shape": [out_dim // 16, in_dim, 16],
+                    "dtype": "F32",
+                    "bytes": out_dim * in_dim * 4,
+                }
+            )
         else:
             elements = math.prod(shape)
-            size = elements * 4
-            offset = _align(offset)
-            entries.append({"name": name, "shape": shape, "dtype": "f32", "offset": offset, "bytes": size})
-            records.append({"source": name, "name": name, "dtype": "f32"})
-            offset += size
+            raw_specs.append(
+                {
+                    "name": name,
+                    "source": name,
+                    "kind": "raw_f32",
+                    "shape": shape,
+                    "dtype": "F32",
+                    "bytes": elements * 4,
+                }
+            )
 
-    attachment_entries: list[dict[str, Any]] = []
-    for name in sorted(attachments):
-        offset = _align(offset)
-        data = attachments[name]
-        attachment_entries.append({"name": name, "offset": offset, "bytes": len(data)})
-        offset += len(data)
-    data_bytes = offset
+    # Place 64-byte-divisible tensors first so every packed matrix and vector lands on a 64-byte
+    # cache-line boundary while keeping contiguous safetensors `data_offsets` (no gaps).
+    raw_specs.sort(key=lambda item: (0 if item["bytes"] % ALIGNMENT == 0 else 1, item["source"], item["name"]))
 
-    metadata = {
+    st_header: dict[str, Any] = {
+        "__metadata__": {
+            "format": PACKED_FORMAT,
+            "model": model_name,
+            "precision": precision,
+            "repo": repo,
+            "revision": revision,
+        }
+    }
+    offset = 0
+    for spec in raw_specs:
+        end = offset + spec["bytes"]
+        st_header[spec["name"]] = {
+            "dtype": spec["dtype"],
+            "shape": spec["shape"],
+            "data_offsets": [offset, end],
+        }
+        spec["offset"] = offset
+        offset = end
+    total_data_bytes = offset
+
+    header_bytes = json.dumps(st_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad = (ALIGNMENT - ((8 + len(header_bytes)) % ALIGNMENT)) % ALIGNMENT
+    header_bytes += b" " * pad
+    data_start = 8 + len(header_bytes)
+    assert data_start % ALIGNMENT == 0
+
+    config_doc = {
         "format": 1,
         "model": model_name,
+        "precision": precision,
         "repo": repo,
         "revision": revision,
         "config": config,
         "extra": extra,
     }
-    meta_bytes = json.dumps(metadata, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
-    dir_bytes = json.dumps(entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    attachment_dir_bytes = json.dumps(attachment_entries, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    meta_offset = HEADER.size
-    dir_offset = meta_offset + len(meta_bytes)
-    attachment_dir_offset = dir_offset + len(dir_bytes)
-    data_offset = _align(attachment_dir_offset + len(attachment_dir_bytes))
-    file_size = data_offset + data_bytes
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    temp = out.with_name(out.name + ".tmp")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_dir.with_name(f".{out_dir.name}.tmp-{os.getpid()}")
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True)
     try:
-        with open(temp, "wb") as stream:
-            header = HEADER.pack(
-                MAGIC,
-                VERSION,
-                0,
-                meta_offset,
-                len(meta_bytes),
-                dir_offset,
-                len(dir_bytes),
-                attachment_dir_offset,
-                len(attachment_dir_bytes),
-                data_offset,
-                file_size,
-            )
-            stream.write(header)
-            stream.write(meta_bytes)
-            stream.write(dir_bytes)
-            stream.write(attachment_dir_bytes)
-            stream.write(b"\0" * (data_offset - stream.tell()))
-            quant_cache: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-            for entry, record in zip(entries, records, strict=True):
-                target = data_offset + entry["offset"]
-                if stream.tell() > target:
-                    raise AssertionError(f"overlapping tensor data at {entry['name']}")
-                if stream.tell() < target:
-                    stream.write(b"\0" * (target - stream.tell()))
-                source = record["source"]
-                if source in quant_map:
-                    if source not in quant_cache:
-                        quant_cache[source] = _quantize_weight(checkpoint.get_tensor(source), quant_map[source])
-                    packed, scale_w, colsum, smooth_inv = quant_cache[source]
-                    kind = record["name"].rsplit(".", 1)[-1]
-                    if kind == "int8_packed":
-                        array = packed
-                    elif kind == "weight_scale":
-                        array = scale_w
-                    elif kind == "weight_colsum":
-                        array = colsum
-                    else:
-                        array = smooth_inv
-                    if array.dtype == np.int8:
-                        view = memoryview(array).cast("B")
-                    else:
-                        view = memoryview(np.ascontiguousarray(array, dtype=np.float32)).cast("B")
-                    if len(view) != entry["bytes"]:
-                        raise AssertionError(f"{entry['name']}: quantized content does not match directory entry")
-                    for start in range(0, len(view), CHUNK_BYTES):
-                        stream.write(view[start : start + CHUNK_BYTES])
-                    continue
-                tensor = checkpoint.get_tensor(entry["name"])
-                if tensor.dtype != torch.float32:
-                    tensor = tensor.to(dtype=torch.float32)
-                array = np.ascontiguousarray(tensor.detach().cpu().numpy())
-                if list(array.shape) != entry["shape"] or array.nbytes != entry["bytes"]:
-                    raise AssertionError(f"{entry['name']}: tensor content does not match directory entry")
-                view = memoryview(array).cast("B")
+        (stage_dir / "config.json").write_text(
+            json.dumps(config_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        shutil.copyfile(tokenizer_path, stage_dir / "tokenizer.json")
+        weights_file = stage_dir / "model.safetensors"
+        with open(weights_file, "wb") as stream:
+            stream.write(struct.pack("<Q", len(header_bytes)))
+            stream.write(header_bytes)
+            cached_source: str | None = None
+            cached_quant: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+            for spec in raw_specs:
+                assert stream.tell() == data_start + spec["offset"]
+                source = spec["source"]
+                kind = spec["kind"]
+                if kind in ("int8_packed", "weight_scale", "weight_colsum", "smooth_inv"):
+                    if cached_source != source or cached_quant is None:
+                        cached_quant = _quantize_weight(checkpoint.get_tensor(source), quant_map[source])
+                        cached_source = source
+                    packed, scale_w, colsum, smooth_inv = cached_quant
+                    array = {
+                        "int8_packed": packed,
+                        "weight_scale": scale_w,
+                        "weight_colsum": colsum,
+                        "smooth_inv": smooth_inv,
+                    }[kind]
+                elif kind == "fp32_packed":
+                    array = _pack_fp32_weight(checkpoint.get_tensor(source))
+                else:
+                    tensor = checkpoint.get_tensor(source)
+                    if tensor.dtype != torch.float32:
+                        tensor = tensor.to(dtype=torch.float32)
+                    array = np.ascontiguousarray(tensor.detach().cpu().numpy(), dtype="<f4")
+                view = memoryview(np.ascontiguousarray(array)).cast("B")
+                if len(view) != spec["bytes"]:
+                    raise AssertionError(f"{spec['name']}: byte length {len(view)} != {spec['bytes']}")
                 for start in range(0, len(view), CHUNK_BYTES):
                     stream.write(view[start : start + CHUNK_BYTES])
-            for entry in attachment_entries:
-                target = data_offset + entry["offset"]
-                if stream.tell() > target:
-                    raise AssertionError(f"overlapping attachment data at {entry['name']}")
-                if stream.tell() < target:
-                    stream.write(b"\0" * (target - stream.tell()))
-                view = memoryview(attachments[entry["name"]]).cast("B")
-                for start in range(0, len(view), CHUNK_BYTES):
-                    stream.write(view[start : start + CHUNK_BYTES])
-            if stream.tell() != file_size:
-                raise AssertionError(f"blob size {stream.tell()} != expected {file_size}")
-        os.replace(temp, out)
+            if stream.tell() != data_start + total_data_bytes:
+                raise AssertionError("safetensors file length mismatch")
+
+        if out_dir.exists():
+            backup_dir = out_dir.with_name(f".{out_dir.name}.old-{os.getpid()}")
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            os.replace(out_dir, backup_dir)
+            os.replace(stage_dir, out_dir)
+            shutil.rmtree(backup_dir)
+        else:
+            os.replace(stage_dir, out_dir)
     finally:
-        if temp.exists():
-            temp.unlink()
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
 
     print(
-        f"Wrote {out} ({file_size} bytes, {len(entries)} tensors, "
-        f"{len(attachment_entries)} attachments, {data_bytes} data bytes)"
+        f"Wrote {out_dir} ({data_start + total_data_bytes} bytes in model.safetensors, "
+        f"{len(raw_specs)} tensors, precision={precision})"
     )
     print(f"repo={repo} revision={revision} model={model_name}")
 
 
-def pack_siglip2_text(
-    out: Path,
-    repo: str = SIGLIP2_REPO,
-    revision: str = SIGLIP2_REVISION,
-    quant_config: Path | None = None,
+def _pack_common(
+    model_choice: str,
+    out_dir: Path,
+    repo: str,
+    revision: str,
+    quant_config: Path | None,
 ) -> None:
-    config_path = hf_hub_download(repo, "config.json", revision=revision)
-    model_path = hf_hub_download(repo, "model.safetensors", revision=revision)
-    tokenizer_path = hf_hub_download(repo, "tokenizer.json", revision=revision)
-    with open(config_path, encoding="utf-8") as stream:
-        config = _siglip2_text_config(json.load(stream))
+    config_path = Path(hf_hub_download(repo, "config.json", revision=revision))
+    model_path = Path(hf_hub_download(repo, "model.safetensors", revision=revision))
+    tokenizer_path = Path(hf_hub_download(repo, "tokenizer.json", revision=revision))
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+
+    if model_choice == "siglip2-text":
+        model_name = "siglip2_text"
+        config = _siglip2_text_config(raw)
+        prefixes: tuple[str, ...] = ("text_model.",)
+        has_logit_extra = True
+    elif model_choice == "siglip2":
+        model_name = "siglip2"
+        config = {"text": _siglip2_text_config(raw), "vision": _siglip2_vision_config(raw)}
+        prefixes = ("text_model.", "vision_model.")
+        has_logit_extra = True
+    elif model_choice == "embeddinggemma2-text":
+        model_name = "embeddinggemma2_text"
+        config = _embeddinggemma2_text_config(raw)
+        prefixes = ("language_model.",)
+        has_logit_extra = False
+    else:
+        model_name = "embeddinggemma2"
+        config = {"text": _embeddinggemma2_text_config(raw), "vision": _embeddinggemma2_vision_config(raw)}
+        prefixes = ("language_model.", "vision_tower.", "embed_vision.")
+        has_logit_extra = False
+
     with safe_open(model_path, framework="pt") as checkpoint:
-        keys = sorted(name for name in checkpoint.keys() if name.startswith("text_model."))
+        keys = sorted(name for name in checkpoint.keys() if name.startswith(prefixes))
         if not keys:
-            raise SystemExit(f"{model_path}: no text_model.* tensors found")
-        extra = {name: float(checkpoint.get_tensor(name).reshape(-1)[0].item()) for name in ("logit_scale", "logit_bias")}
-        quant_map = _load_quant_map(quant_config, "siglip2_text") if quant_config else None
+            raise SystemExit(f"{model_path}: no matching tensors found for {model_choice}")
+        extra: dict[str, Any] = {}
+        if has_logit_extra:
+            for field in ("logit_scale", "logit_bias"):
+                extra[field] = float(checkpoint.get_tensor(field).reshape(-1)[0].item())
+        quant_map = _load_quant_map(quant_config, model_name) if quant_config else None
         if quant_map:
-            extra["quantization"] = {"scheme": "w8a8_smooth_vnni"}
-        _write_blob(
-            out,
-            model_name="siglip2_text",
+            extra["quantization"] = {"scheme": "w8a8_smooth"}
+        _write_model_dir(
+            out_dir,
+            model_name=model_name,
             repo=repo,
             revision=revision,
             config=config,
             extra=extra,
             checkpoint=checkpoint,
             keys=keys,
-            attachments={"tokenizer.json": Path(tokenizer_path).read_bytes()},
-            quant_map=quant_map,
-        )
-
-
-def pack_embeddinggemma2(
-    out: Path,
-    repo: str = EMBEDDINGGEMMA2_REPO,
-    revision: str = EMBEDDINGGEMMA2_REVISION,
-    quant_config: Path | None = None,
-) -> None:
-    config_path = hf_hub_download(repo, "config.json", revision=revision)
-    model_path = hf_hub_download(repo, "model.safetensors", revision=revision)
-    tokenizer_path = hf_hub_download(repo, "tokenizer.json", revision=revision)
-    with open(config_path, encoding="utf-8") as stream:
-        raw = json.load(stream)
-    config = {
-        "text": _embeddinggemma2_text_config(raw),
-        "vision": _embeddinggemma2_vision_config(raw),
-    }
-    with safe_open(model_path, framework="pt") as checkpoint:
-        keys = sorted(name for name in checkpoint.keys() if name.startswith(("language_model.", "vision_tower.", "embed_vision.")))
-        if not keys:
-            raise SystemExit(f"{model_path}: no EmbeddingGemma 2 tensors found")
-        quant_map = _load_quant_map(quant_config, "embeddinggemma2") if quant_config else None
-        extra = {"quantization": {"scheme": "w8a8_smooth_vnni"}} if quant_map else {}
-        _write_blob(
-            out,
-            model_name="embeddinggemma2",
-            repo=repo,
-            revision=revision,
-            config=config,
-            extra=extra,
-            checkpoint=checkpoint,
-            keys=keys,
-            attachments={"tokenizer.json": Path(tokenizer_path).read_bytes()},
-            quant_map=quant_map,
-        )
-
-
-def pack_siglip2(
-    out: Path,
-    repo: str = SIGLIP2_REPO,
-    revision: str = SIGLIP2_REVISION,
-    quant_config: Path | None = None,
-) -> None:
-    config_path = hf_hub_download(repo, "config.json", revision=revision)
-    model_path = hf_hub_download(repo, "model.safetensors", revision=revision)
-    tokenizer_path = hf_hub_download(repo, "tokenizer.json", revision=revision)
-    with open(config_path, encoding="utf-8") as stream:
-        raw = json.load(stream)
-    config = {
-        "text": _siglip2_text_config(raw),
-        "vision": _siglip2_vision_config(raw),
-    }
-    with safe_open(model_path, framework="pt") as checkpoint:
-        keys = sorted(name for name in checkpoint.keys() if name.startswith(("text_model.", "vision_model.")))
-        if not keys:
-            raise SystemExit(f"{model_path}: no SigLIP2 tensors found")
-        extra = {name: float(checkpoint.get_tensor(name).reshape(-1)[0].item()) for name in ("logit_scale", "logit_bias")}
-        quant_map = _load_quant_map(quant_config, "siglip2") if quant_config else None
-        if quant_map:
-            extra["quantization"] = {"scheme": "w8a8_smooth_vnni"}
-        _write_blob(
-            out,
-            model_name="siglip2",
-            repo=repo,
-            revision=revision,
-            config=config,
-            extra=extra,
-            checkpoint=checkpoint,
-            keys=keys,
-            attachments={"tokenizer.json": Path(tokenizer_path).read_bytes()},
-            quant_map=quant_map,
-        )
-
-
-def pack_embeddinggemma2_text(
-    out: Path,
-    repo: str = EMBEDDINGGEMMA2_REPO,
-    revision: str = EMBEDDINGGEMMA2_REVISION,
-    quant_config: Path | None = None,
-) -> None:
-    config_path = hf_hub_download(repo, "config.json", revision=revision)
-    model_path = hf_hub_download(repo, "model.safetensors", revision=revision)
-    tokenizer_path = hf_hub_download(repo, "tokenizer.json", revision=revision)
-    with open(config_path, encoding="utf-8") as stream:
-        config = _embeddinggemma2_text_config(json.load(stream))
-    with safe_open(model_path, framework="pt") as checkpoint:
-        keys = sorted(name for name in checkpoint.keys() if name.startswith("language_model."))
-        if not keys:
-            raise SystemExit(f"{model_path}: no language_model.* tensors found")
-        quant_map = _load_quant_map(quant_config, "embeddinggemma2_text") if quant_config else None
-        extra = {"quantization": {"scheme": "w8a8_smooth_vnni"}} if quant_map else {}
-        _write_blob(
-            out,
-            model_name="embeddinggemma2_text",
-            repo=repo,
-            revision=revision,
-            config=config,
-            extra=extra,
-            checkpoint=checkpoint,
-            keys=keys,
-            attachments={"tokenizer.json": Path(tokenizer_path).read_bytes()},
+            tokenizer_path=tokenizer_path,
             quant_map=quant_map,
         )
 
@@ -492,17 +467,12 @@ def main() -> None:
     parser.add_argument("--revision", default=None)
     parser.add_argument("--quant-config", type=Path, default=None)
     args = parser.parse_args()
-    out = args.out or (root / "blobs" / f"{args.model}.bin")
-    if args.model == "siglip2-text":
-        pack_siglip2_text(out, args.repo or SIGLIP2_REPO, args.revision or SIGLIP2_REVISION, args.quant_config)
-    elif args.model == "embeddinggemma2-text":
-        pack_embeddinggemma2_text(
-            out, args.repo or EMBEDDINGGEMMA2_REPO, args.revision or EMBEDDINGGEMMA2_REVISION, args.quant_config
-        )
-    elif args.model == "siglip2":
-        pack_siglip2(out, args.repo or SIGLIP2_REPO, args.revision or SIGLIP2_REVISION, args.quant_config)
-    else:
-        pack_embeddinggemma2(out, args.repo or EMBEDDINGGEMMA2_REPO, args.revision or EMBEDDINGGEMMA2_REVISION, args.quant_config)
+    suffix = "-int8" if args.quant_config else ""
+    out = args.out or (root / "models" / f"{args.model}{suffix}")
+    is_siglip = args.model.startswith("siglip2")
+    repo = args.repo or (SIGLIP2_REPO if is_siglip else EMBEDDINGGEMMA2_REPO)
+    revision = args.revision or (SIGLIP2_REVISION if is_siglip else EMBEDDINGGEMMA2_REVISION)
+    _pack_common(args.model, out, repo, revision, args.quant_config)
 
 
 if __name__ == "__main__":

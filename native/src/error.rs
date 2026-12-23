@@ -30,4 +30,10 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+impl From<safetensors::SafeTensorError> for Error {
+    fn from(error: safetensors::SafeTensorError) -> Self {
+        Self(format!("safetensors: {error}"))
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;

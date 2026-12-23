@@ -1,14 +1,12 @@
-//! High-level text/image encoding for the two full models.
+//! High-level text/image encoding orchestration for the two full models.
 
-use crate::blob::Blob;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::error::{Error, Result};
 use crate::image::{
-    GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, decode_image, preprocess_gemma_image,
+    GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, decode_image, preprocess_gemma_image,
     preprocess_siglip_image,
 };
-use crate::siglip2::Siglip2TextModel;
-use crate::siglip2_image::Siglip2VisionModel;
+use crate::siglip2_image::Siglip2Model;
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use rayon::prelude::*;
 
@@ -61,10 +59,37 @@ fn call_trace(
     Ok(())
 }
 
-/// Encode text and/or interleaved image samples with full EmbeddingGemma 2. `prompt` is prepended to every sample
-/// (matching the text tower's task prompt behavior). `max_soft_tokens` is one of 70/140/280/560/1120.
+fn decode_and_preprocess_parallel<T, F>(images: &[Vec<u8>], f: F) -> Result<Vec<T>>
+where
+    T: Send,
+    F: Fn(&RgbImage) -> Result<T> + Sync,
+{
+    let one = |index: usize, bytes: &[u8]| -> Result<T> {
+        let img = decode_image(bytes, MAX_IMAGE_PIXELS)
+            .map_err(|error| Error::new(format!("image {index} decode failed: {error}")))?;
+        f(&img).map_err(|error| Error::new(format!("image {index} preprocessing failed: {error}")))
+    };
+    if images.len() > 1 && crate::runtime::threads() > 1 {
+        let results = crate::runtime::install(|| {
+            images
+                .par_iter()
+                .enumerate()
+                .map(|(idx, bytes)| one(idx, bytes))
+                .collect::<Vec<_>>()
+        });
+        results.into_iter().collect()
+    } else {
+        images
+            .iter()
+            .enumerate()
+            .map(|(idx, bytes)| one(idx, bytes))
+            .collect()
+    }
+}
+
+/// Encode text and/or interleaved image samples with a pre-loaded full [`EmbeddingGemma2Model`].
 pub fn encode_gemma_samples(
-    blob: &Blob,
+    model: &EmbeddingGemma2Model,
     tokenizer: &EmbeddingGemma2Tokenizer,
     samples: &[InputSample],
     prompt: Option<&str>,
@@ -136,29 +161,9 @@ pub fn encode_gemma_samples(
         });
     }
 
-    let preprocess_one = |image_index: usize, bytes: &[u8]| -> Result<_> {
-        let image = decode_image(bytes, MAX_IMAGE_PIXELS)
-            .map_err(|error| Error::new(format!("image {image_index} decode failed: {error}")))?;
-        preprocess_gemma_image(&image, max_soft_tokens).map_err(|error| {
-            Error::new(format!("image {image_index} preprocessing failed: {error}"))
-        })
-    };
-    let preprocessed: Vec<_> = if images.len() > 1 && crate::runtime::threads() > 1 {
-        let results = crate::runtime::install(|| {
-            images
-                .par_iter()
-                .enumerate()
-                .map(|(image_index, bytes)| preprocess_one(image_index, bytes))
-                .collect::<Vec<_>>()
-        });
-        results.into_iter().collect::<Result<Vec<_>>>()?
-    } else {
-        images
-            .iter()
-            .enumerate()
-            .map(|(image_index, bytes)| preprocess_one(image_index, bytes))
-            .collect::<Result<Vec<_>>>()?
-    };
+    let preprocessed = decode_and_preprocess_parallel(&images, |img| {
+        preprocess_gemma_image(img, max_soft_tokens)
+    })?;
     let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
     let mut pixel_values = Vec::new();
     let mut position_ids = Vec::new();
@@ -166,7 +171,7 @@ pub fn encode_gemma_samples(
         pixel_values.extend_from_slice(&image.pixel_values);
         position_ids.extend_from_slice(&image.position_ids);
     }
-    let model = EmbeddingGemma2Model::from_blob(blob)?;
+
     let soft_tokens = if preprocessed.is_empty() {
         Vec::new()
     } else {
@@ -259,11 +264,9 @@ pub fn encode_gemma_samples(
     })
 }
 
-/// Encode a batch of SigLIP2 text and image samples. A sample is either text-only (one or more text parts) or
-/// exactly one image part; mixed or multi-image samples are rejected. Text and image items are returned in input
-/// order.
+/// Encode a batch of SigLIP2 text and/or single-image samples with a pre-loaded full [`Siglip2Model`].
 pub fn encode_siglip_samples(
-    blob: &Blob,
+    model: &Siglip2Model,
     tokenizer: &Siglip2Tokenizer,
     samples: &[InputSample],
     seq_len: usize,
@@ -299,78 +302,44 @@ pub fn encode_siglip_samples(
             )));
         }
         if has_image {
-            let mut image_count = 0usize;
-            let mut only_image = None;
-            for part in &sample.parts {
-                if let InputPart::Image(bytes) = part {
-                    image_count += 1;
-                    only_image = Some(bytes.clone());
-                }
-            }
-            if image_count != 1 {
+            if sample.parts.len() != 1 {
                 return Err(Error::new(format!(
                     "SigLIP2 sample {sample_index} must contain exactly one image part"
                 )));
             }
-            let image_index = images.len();
-            images.push(only_image.expect("checked image"));
-            kinds.push(Kind::Image(image_index));
+            let InputPart::Image(bytes) = &sample.parts[0] else {
+                unreachable!();
+            };
+            let idx = images.len();
+            images.push(bytes.clone());
+            kinds.push(Kind::Image(idx));
         } else {
             let mut text = String::new();
             for part in &sample.parts {
-                if let InputPart::Text(segment) = part {
-                    text.push_str(segment);
+                if let InputPart::Text(seg) = part {
+                    text.push_str(seg);
                 }
             }
-            let text_index = texts.len();
+            let idx = texts.len();
             texts.push(text);
-            kinds.push(Kind::Text(text_index));
+            kinds.push(Kind::Text(idx));
         }
     }
-    let model_path = blob.metadata();
-    if model_path.model != "siglip2" {
-        return Err(Error::new(format!(
-            "blob model {:?} is not a full siglip2 model",
-            model_path.model
-        )));
-    }
-    let text_model = Siglip2TextModel::from_blob(blob)?;
-    let image_model = Siglip2VisionModel::from_blob(blob)?;
-    let dimensions = text_model.config().projection_size;
+
+    let dimensions = model.text.config().projection_size;
     let mut text_vectors = Vec::new();
     let mut text_token_count = 0usize;
     if !texts.is_empty() {
         let token_ids = tokenizer.encode_batch(&texts)?;
         text_token_count = token_ids.iter().filter(|&&id| id != 0).count();
-        text_vectors = text_model.encode_ids(&token_ids, texts.len())?;
+        text_vectors = model.text.encode_ids(&token_ids, texts.len())?;
     }
+
     let mut image_vectors = Vec::new();
     let mut image_token_count = 0usize;
     if !images.is_empty() {
-        let preprocess_one = |image_index: usize, bytes: &[u8]| -> Result<_> {
-            let image = decode_image(bytes, MAX_IMAGE_PIXELS).map_err(|error| {
-                Error::new(format!("image {image_index} decode failed: {error}"))
-            })?;
-            preprocess_siglip_image(&image, seq_len).map_err(|error| {
-                Error::new(format!("image {image_index} preprocessing failed: {error}"))
-            })
-        };
-        let preprocessed: Vec<_> = if images.len() > 1 && crate::runtime::threads() > 1 {
-            let results = crate::runtime::install(|| {
-                images
-                    .par_iter()
-                    .enumerate()
-                    .map(|(image_index, bytes)| preprocess_one(image_index, bytes))
-                    .collect::<Vec<_>>()
-            });
-            results.into_iter().collect::<Result<Vec<_>>>()?
-        } else {
-            images
-                .iter()
-                .enumerate()
-                .map(|(image_index, bytes)| preprocess_one(image_index, bytes))
-                .collect::<Result<Vec<_>>>()?
-        };
+        let preprocessed =
+            decode_and_preprocess_parallel(&images, |img| preprocess_siglip_image(img, seq_len))?;
         let mut patches = Vec::with_capacity(images.len() * seq_len * 768);
         let mut coords = Vec::with_capacity(images.len() * seq_len * 2);
         let mut valid = Vec::with_capacity(images.len() * seq_len);
@@ -380,7 +349,7 @@ pub fn encode_siglip_samples(
             coords.extend_from_slice(&pre.patch_coord);
             valid.extend_from_slice(&pre.patch_valid);
         }
-        image_vectors = image_model.encode_with_trace(
+        image_vectors = model.image.encode_with_trace(
             &patches,
             &coords,
             &valid,
@@ -389,26 +358,13 @@ pub fn encode_siglip_samples(
             |name, values, shape| call_trace(&mut trace, name, values, shape),
         )?;
     }
+
     let count = samples.len();
     let mut vectors = vec![0.0f32; count * dimensions];
-    let mut text_cursor = 0usize;
-    let mut image_cursor = 0usize;
     for (sample_index, kind) in kinds.iter().enumerate() {
         let source = match kind {
-            Kind::Text(index) => {
-                if *index != text_cursor {
-                    return Err(Error::new("internal SigLIP2 text ordering mismatch"));
-                }
-                text_cursor += 1;
-                &text_vectors[*index * dimensions..(*index + 1) * dimensions]
-            }
-            Kind::Image(index) => {
-                if *index != image_cursor {
-                    return Err(Error::new("internal SigLIP2 image ordering mismatch"));
-                }
-                image_cursor += 1;
-                &image_vectors[*index * dimensions..(*index + 1) * dimensions]
-            }
+            Kind::Text(idx) => &text_vectors[*idx * dimensions..(*idx + 1) * dimensions],
+            Kind::Image(idx) => &image_vectors[*idx * dimensions..(*idx + 1) * dimensions],
         };
         vectors[sample_index * dimensions..(sample_index + 1) * dimensions].copy_from_slice(source);
     }

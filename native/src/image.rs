@@ -1,19 +1,22 @@
-//! Image decoding and the two models' official preprocessing paths.
+//! Image decoding (with strict pre-allocation dimension limits) and official model preprocessing.
 //!
-//! EmbeddingGemma 2 preprocessing matches the Torchvision v2 uint8 resize used by the official processor:
-//! bicubic antialiasing with PyTorch's 16-bit fixed-point weights, two passes with uint8 intermediate values.
-//! SigLIP2 NaFlex preprocessing matches the repository's PIL path: bilinear antialiasing with Pillow's 22-bit
-//! fixed-point weights and Pillow's pass ordering.
+//! Uint8 RGB resizing uses `fast_image_resize` (`CatmullRom` antialiased convolution for
+//! EmbeddingGemma 2, `Bilinear` antialiased convolution for SigLIP2 NaFlex). Arbitrary-channel
+//! `f32` bilinear antialias resampling is kept for SigLIP2's 1152-channel position-embedding grid.
 
 use crate::error::{Error, Result};
+use crate::simd::{ActiveIsa, active_isa};
+use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
+use fast_image_resize::{CpuExtensions, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::{ImageReader, Limits};
 use rayon::prelude::*;
+use std::io::Cursor;
 
 pub const GEMMA_PATCH: usize = 16;
 pub const GEMMA_POOLING: usize = 3;
 pub const GEMMA_SOFT_TOKEN_BUDGETS: [usize; 5] = [70, 140, 280, 560, 1120];
 pub const SIGLIP_PATCH: usize = 16;
 pub const DEFAULT_SIGLIP_SEQ_LEN: usize = 1024;
-const PILLOW_PRECISION_BITS: u32 = 22;
 
 #[derive(Debug, Clone)]
 pub struct RgbImage {
@@ -34,16 +37,20 @@ impl RgbImage {
     }
 }
 
-/// Decode an encoded image into RGB8 with a defensive pixel-count cap.
+/// Decode an encoded JPEG/PNG image into RGB8, enforcing `max_pixels` before pixel allocation.
 pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
     let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if bytes.is_empty() {
         return Err(Error::new("image data is empty"));
     }
-    let decoded = image::load_from_memory(bytes)
-        .map_err(|error| Error::new(format!("decode image: {error}")))?;
-    let width = decoded.width() as usize;
-    let height = decoded.height() as usize;
+    let header_reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| Error::new(format!("detect image format: {error}")))?;
+    let (raw_w, raw_h) = header_reader
+        .into_dimensions()
+        .map_err(|error| Error::new(format!("read image dimensions: {error}")))?;
+    let width = raw_w as usize;
+    let height = raw_h as usize;
     if width == 0 || height == 0 {
         return Err(Error::new("decoded image has zero dimension"));
     }
@@ -55,409 +62,88 @@ pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
             "decoded image has {pixels} pixels, exceeding limit {max_pixels}"
         )));
     }
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(raw_w);
+    limits.max_image_height = Some(raw_h);
+    limits.max_alloc = Some(((pixels as u64).saturating_mul(4)).max(64 * 1024 * 1024));
+
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| Error::new(format!("detect image format: {error}")))?;
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|error| Error::new(format!("decode image: {error}")))?;
     let rgb = decoded.to_rgb8().into_raw();
     RgbImage::new(width, height, rgb)
 }
 
-fn pillow_bilinear_filter(x: f64) -> f64 {
-    let x = x.abs();
-    if x < 1.0 { 1.0 - x } else { 0.0 }
-}
-
-struct PillowAxisPlan {
-    ksize: usize,
-    xmin: Vec<usize>,
-    xsize: Vec<usize>,
-    coeffs: Vec<i64>,
-}
-
-fn pillow_axis_plan(in_size: usize, out_size: usize) -> Result<PillowAxisPlan> {
-    if in_size == 0 || out_size == 0 {
-        return Err(Error::new("image resize dimension must be positive"));
-    }
-    let scale = in_size as f64 / out_size as f64;
-    let filterscale = scale.max(1.0);
-    let support = filterscale;
-    let ksize = (support.ceil() as usize) * 2 + 1;
-    let inv_filterscale = 1.0 / filterscale;
-    let mut xmin_vec = Vec::with_capacity(out_size);
-    let mut xsize_vec = Vec::with_capacity(out_size);
-    let mut coeffs = vec![0i64; out_size * ksize];
-    for i in 0..out_size {
-        let center = (i as f64 + 0.5) * scale;
-        let raw_xmin = (center - support + 0.5) as i64;
-        let xmin = raw_xmin.max(0).min(in_size as i64) as usize;
-        let raw_xmax = (center + support + 0.5) as i64;
-        let xmax = raw_xmax.max(0).min(in_size as i64) as usize;
-        let xsize = xmax.saturating_sub(xmin).min(ksize);
-        let mut weights = vec![0.0f64; xsize];
-        let mut total = 0.0f64;
-        for (j, weight) in weights.iter_mut().enumerate() {
-            let w =
-                pillow_bilinear_filter((j as f64 + xmin as f64 - center + 0.5) * inv_filterscale);
-            *weight = w;
-            total += w;
-        }
-        if total != 0.0 {
-            for weight in &mut weights {
-                *weight /= total;
-            }
-        }
-        for (j, &weight) in weights.iter().enumerate() {
-            let scaled = weight * f64::from(1u32 << PILLOW_PRECISION_BITS);
-            let quantized = if scaled < 0.0 {
-                (-0.5 + scaled) as i64
-            } else {
-                (0.5 + scaled) as i64
-            };
-            coeffs[i * ksize + j] = quantized;
-        }
-        xmin_vec.push(xmin);
-        xsize_vec.push(xsize);
-    }
-    Ok(PillowAxisPlan {
-        ksize,
-        xmin: xmin_vec,
-        xsize: xsize_vec,
-        coeffs,
-    })
-}
-
-fn pillow_horizontal_row(src_row: &[u8], dst_row: &mut [u8], out_w: usize, plan: &PillowAxisPlan) {
-    let round = 1i64 << (PILLOW_PRECISION_BITS - 1);
-    for x in 0..out_w {
-        let coeff_row = &plan.coeffs[x * plan.ksize..(x + 1) * plan.ksize];
-        let xmin = plan.xmin[x];
-        let xsize = plan.xsize[x];
-        let mut sums = [round; 3];
-        for j in 0..xsize {
-            let weight = coeff_row[j];
-            let pixel = &src_row[(xmin + j) * 3..(xmin + j) * 3 + 3];
-            for c in 0..3 {
-                sums[c] += i64::from(pixel[c]) * weight;
-            }
-        }
-        for c in 0..3 {
-            dst_row[x * 3 + c] = (sums[c] >> PILLOW_PRECISION_BITS).clamp(0, 255) as u8;
-        }
-    }
-}
-
-fn pillow_vertical_row(
-    src: &[u8],
-    width: usize,
-    y: usize,
-    dst_row: &mut [u8],
-    plan: &PillowAxisPlan,
-) {
-    let round = 1i64 << (PILLOW_PRECISION_BITS - 1);
-    let coeff_row = &plan.coeffs[y * plan.ksize..(y + 1) * plan.ksize];
-    let ymin = plan.xmin[y];
-    let ysize = plan.xsize[y];
-    for x in 0..width {
-        let mut sums = [round; 3];
-        for j in 0..ysize {
-            let weight = coeff_row[j];
-            let start = ((ymin + j) * width + x) * 3;
-            for c in 0..3 {
-                sums[c] += i64::from(src[start + c]) * weight;
-            }
-        }
-        let out_start = x * 3;
-        for c in 0..3 {
-            dst_row[out_start + c] = (sums[c] >> PILLOW_PRECISION_BITS).clamp(0, 255) as u8;
-        }
-    }
-}
-
-fn pillow_pass_horizontal(
-    src: &[u8],
-    in_w: usize,
-    in_h: usize,
+fn resize_u8_rgb(
+    image: &RgbImage,
     out_w: usize,
-    plan: &PillowAxisPlan,
-) -> Vec<u8> {
-    let mut dst = vec![0u8; out_w * in_h * 3];
-    let row_bytes = out_w * 3;
-    if crate::runtime::threads() > 1 && in_h * row_bytes >= 65_536 && in_h >= 4 {
-        crate::runtime::install(|| {
-            dst.par_chunks_mut(row_bytes)
-                .enumerate()
-                .for_each(|(y, dst_row)| {
-                    let src_row = &src[y * in_w * 3..(y + 1) * in_w * 3];
-                    pillow_horizontal_row(src_row, dst_row, out_w, plan);
-                });
-        });
-    } else {
-        for (y, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
-            let src_row = &src[y * in_w * 3..(y + 1) * in_w * 3];
-            pillow_horizontal_row(src_row, dst_row, out_w, plan);
-        }
-    }
-    dst
-}
-
-fn pillow_pass_vertical(src: &[u8], width: usize, out_h: usize, plan: &PillowAxisPlan) -> Vec<u8> {
-    let mut dst = vec![0u8; width * out_h * 3];
-    let row_bytes = width * 3;
-    if crate::runtime::threads() > 1 && out_h * row_bytes >= 65_536 && out_h >= 4 {
-        crate::runtime::install(|| {
-            dst.par_chunks_mut(row_bytes)
-                .enumerate()
-                .for_each(|(y, dst_row)| {
-                    pillow_vertical_row(src, width, y, dst_row, plan);
-                });
-        });
-    } else {
-        for (y, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
-            pillow_vertical_row(src, width, y, dst_row, plan);
-        }
-    }
-    dst
-}
-
-fn resize_u8_pillow(image: &RgbImage, out_w: usize, out_h: usize) -> Result<RgbImage> {
+    out_h: usize,
+    filter: FilterType,
+    pillow_pass_order: bool,
+) -> Result<RgbImage> {
     if out_w == 0 || out_h == 0 {
         return Err(Error::new("target image dimension must be positive"));
     }
-    let in_w = image.width;
-    let in_h = image.height;
-    let need_h = out_w != in_w;
-    let need_v = out_h != in_h;
-    if !need_h && !need_v {
+    if out_w == image.width && out_h == image.height {
         return Ok(image.clone());
     }
-    // Pillow runs the vertical pass first when height is downscaled by more than twice the width reduction.
-    let horizontal_first = !((in_h as i64 - out_h as i64) > 0
-        && (in_h as i64 - out_h as i64) > (in_w as i64 - out_w as i64) * 2);
-    let mut current = image.rgb.clone();
-    let mut current_w = in_w;
-    let mut current_h = in_h;
-    if horizontal_first {
-        if need_h {
-            let plan = pillow_axis_plan(current_w, out_w)?;
-            current = pillow_pass_horizontal(&current, current_w, current_h, out_w, &plan);
-            current_w = out_w;
-        }
-        if need_v {
-            let plan = pillow_axis_plan(current_h, out_h)?;
-            current = pillow_pass_vertical(&current, current_w, out_h, &plan);
-            current_h = out_h;
-        }
-    } else {
-        if need_v {
-            let plan = pillow_axis_plan(current_h, out_h)?;
-            current = pillow_pass_vertical(&current, current_w, out_h, &plan);
-            current_h = out_h;
-        }
-        if need_h {
-            let plan = pillow_axis_plan(current_w, out_w)?;
-            current = pillow_pass_horizontal(&current, current_w, current_h, out_w, &plan);
-            current_w = out_w;
-        }
-    }
-    RgbImage::new(current_w, current_h, current)
-}
+    let in_w = u32::try_from(image.width).map_err(|_| Error::new("source width overflows u32"))?;
+    let in_h =
+        u32::try_from(image.height).map_err(|_| Error::new("source height overflows u32"))?;
+    let dst_w = u32::try_from(out_w).map_err(|_| Error::new("target width overflows u32"))?;
+    let dst_h = u32::try_from(out_h).map_err(|_| Error::new("target height overflows u32"))?;
 
-fn torch_bicubic_filter(x: f64) -> f64 {
-    let x = x.abs();
-    let a = -0.5;
-    if x < 1.0 {
-        ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
-    } else if x < 2.0 {
-        ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
-    } else {
-        0.0
-    }
-}
-
-struct TorchAxisPlan {
-    xmin: Vec<usize>,
-    xsize: Vec<usize>,
-    weights: Vec<i64>,
-    max_size: usize,
-    precision: u32,
-}
-
-fn torch_axis_plan(in_size: usize, out_size: usize) -> Result<TorchAxisPlan> {
-    if in_size == 0 || out_size == 0 {
-        return Err(Error::new("image resize dimension must be positive"));
-    }
-    let scale = in_size as f64 / out_size as f64;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
-    let max_size = (support.ceil() as usize) * 2 + 1;
-    let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
-    let mut xmin_vec = Vec::with_capacity(out_size);
-    let mut xsize_vec = Vec::with_capacity(out_size);
-    let mut weights = vec![0.0f64; out_size * max_size];
-    let mut wt_max = 0.0f64;
-    for i in 0..out_size {
-        let center = scale * (i as f64 + 0.5);
-        let xmin_raw = (center - support + 0.5) as i64;
-        let xmin = xmin_raw.max(0).min(in_size as i64) as usize;
-        let xmax_raw = (center + support + 0.5) as i64;
-        let xmax = xmax_raw.max(0).min(in_size as i64) as usize;
-        let xsize = xmax.saturating_sub(xmin).min(max_size);
-        let row = &mut weights[i * max_size..(i + 1) * max_size];
-        let mut total = 0.0f64;
-        for (j, weight) in row.iter_mut().take(xsize).enumerate() {
-            let w = torch_bicubic_filter((j as f64 + xmin as f64 - center + 0.5) * invscale);
-            *weight = w;
-            total += w;
-        }
-        if total != 0.0 {
-            for weight in row.iter_mut().take(xsize) {
-                *weight /= total;
-                wt_max = wt_max.max(*weight);
+    let mut resizer = Resizer::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `fast_image_resize` supports up to AVX2 on x86_64; pin to AVX2 so both `--isa avx2` and
+        // `--isa avx512` produce deterministic SIMD output.
+        let _ = active_isa() == ActiveIsa::Avx2;
+        if CpuExtensions::Avx2.is_supported() {
+            unsafe {
+                resizer.set_cpu_extensions(CpuExtensions::Avx2);
             }
         }
-        xmin_vec.push(xmin);
-        xsize_vec.push(xsize);
     }
-    let mut precision = 0u32;
-    while precision < 22 {
-        let next = (0.5 + wt_max * f64::from(1u32 << (precision + 1))) as i64;
-        if next >= (1 << 15) {
-            break;
-        }
-        precision += 1;
-    }
-    let precision = precision.max(1);
-    let scale_int = 1i64 << precision;
-    let mut int_weights = vec![0i64; weights.len()];
-    for (dst, &w) in int_weights.iter_mut().zip(weights.iter()) {
-        let v = w * scale_int as f64;
-        *dst = if v < 0.0 {
-            (-0.5 + v) as i64
-        } else {
-            (0.5 + v) as i64
-        };
-    }
-    Ok(TorchAxisPlan {
-        xmin: xmin_vec,
-        xsize: xsize_vec,
-        weights: int_weights,
-        max_size,
-        precision,
-    })
-}
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(false);
 
-fn torch_horizontal_row(src_row: &[u8], dst_row: &mut [u8], out_w: usize, plan: &TorchAxisPlan) {
-    let round = 1i64 << (plan.precision - 1);
-    for x in 0..out_w {
-        let coeffs = &plan.weights[x * plan.max_size..(x + 1) * plan.max_size];
-        let xmin = plan.xmin[x];
-        let xsize = plan.xsize[x];
-        let mut sums = [round; 3];
-        for j in 0..xsize {
-            let weight = coeffs[j];
-            let pixel = &src_row[(xmin + j) * 3..(xmin + j) * 3 + 3];
-            for c in 0..3 {
-                sums[c] += i64::from(pixel[c]) * weight;
-            }
-        }
-        for c in 0..3 {
-            dst_row[x * 3 + c] = (sums[c] >> plan.precision).clamp(0, 255) as u8;
-        }
-    }
-}
-
-fn torch_vertical_row(
-    src: &[u8],
-    width: usize,
-    y: usize,
-    dst_row: &mut [u8],
-    plan: &TorchAxisPlan,
-) {
-    let round = 1i64 << (plan.precision - 1);
-    let coeffs = &plan.weights[y * plan.max_size..(y + 1) * plan.max_size];
-    let ymin = plan.xmin[y];
-    let ysize = plan.xsize[y];
-    for x in 0..width {
-        let mut sums = [round; 3];
-        for j in 0..ysize {
-            let weight = coeffs[j];
-            let start = ((ymin + j) * width + x) * 3;
-            for c in 0..3 {
-                sums[c] += i64::from(src[start + c]) * weight;
-            }
-        }
-        let out_start = x * 3;
-        for c in 0..3 {
-            dst_row[out_start + c] = (sums[c] >> plan.precision).clamp(0, 255) as u8;
-        }
-    }
-}
-
-fn torch_pass_horizontal(
-    src: &[u8],
-    in_w: usize,
-    in_h: usize,
-    out_w: usize,
-    plan: &TorchAxisPlan,
-) -> Vec<u8> {
-    let mut dst = vec![0u8; out_w * in_h * 3];
-    let row_bytes = out_w * 3;
-    if crate::runtime::threads() > 1 && in_h * row_bytes >= 65_536 && in_h >= 4 {
-        crate::runtime::install(|| {
-            dst.par_chunks_mut(row_bytes)
-                .enumerate()
-                .for_each(|(y, dst_row)| {
-                    let src_row = &src[y * in_w * 3..(y + 1) * in_w * 3];
-                    torch_horizontal_row(src_row, dst_row, out_w, plan);
-                });
-        });
+    // `fast_image_resize` defaults to vertical-first for 2-D `u8` resizes, whereas Torchvision
+    // always runs horizontal-first and Pillow runs horizontal-first unless height shrinks by more
+    // than twice the width reduction. For bicubic filters with negative lobes, intermediate `u8`
+    // clamping makes pass order significant (up to 16/255 at sharp corners), so invoke the two 1-D
+    // passes explicitly in the reference order.
+    let horizontal_first = if pillow_pass_order {
+        !((image.height as i64 - out_h as i64) > 0
+            && (image.height as i64 - out_h as i64) > (image.width as i64 - out_w as i64) * 2)
     } else {
-        for (y, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
-            let src_row = &src[y * in_w * 3..(y + 1) * in_w * 3];
-            torch_horizontal_row(src_row, dst_row, out_w, plan);
-        }
-    }
-    dst
-}
+        true
+    };
 
-fn torch_pass_vertical(src: &[u8], width: usize, out_h: usize, plan: &TorchAxisPlan) -> Vec<u8> {
-    let mut dst = vec![0u8; width * out_h * 3];
-    let row_bytes = width * 3;
-    if crate::runtime::threads() > 1 && out_h * row_bytes >= 65_536 && out_h >= 4 {
-        crate::runtime::install(|| {
-            dst.par_chunks_mut(row_bytes)
-                .enumerate()
-                .for_each(|(y, dst_row)| {
-                    torch_vertical_row(src, width, y, dst_row, plan);
-                });
-        });
+    let src_view = FirImageRef::new(in_w, in_h, &image.rgb, PixelType::U8x3)
+        .map_err(|error| Error::new(format!("wrap source image: {error}")))?;
+    let mut dst_image = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+
+    if in_w != dst_w && in_h != dst_h && horizontal_first {
+        let mut mid_image = FirImage::new(dst_w, in_h, PixelType::U8x3);
+        resizer
+            .resize(&src_view, &mut mid_image, &options)
+            .map_err(|error| Error::new(format!("resize image horizontally: {error}")))?;
+        resizer
+            .resize(&mid_image, &mut dst_image, &options)
+            .map_err(|error| Error::new(format!("resize image vertically: {error}")))?;
     } else {
-        for (y, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
-            torch_vertical_row(src, width, y, dst_row, plan);
-        }
+        resizer
+            .resize(&src_view, &mut dst_image, &options)
+            .map_err(|error| Error::new(format!("resize image: {error}")))?;
     }
-    dst
-}
-
-fn resize_u8_torch_bicubic(image: &RgbImage, out_w: usize, out_h: usize) -> Result<RgbImage> {
-    if out_w == 0 || out_h == 0 {
-        return Err(Error::new("target image dimension must be positive"));
-    }
-    let in_w = image.width;
-    let in_h = image.height;
-    if out_w == in_w && out_h == in_h {
-        return Ok(image.clone());
-    }
-    let mut current = image.rgb.clone();
-    let mut current_w = in_w;
-    let mut current_h = in_h;
-    if out_w != in_w {
-        let plan = torch_axis_plan(current_w, out_w)?;
-        current = torch_pass_horizontal(&current, current_w, current_h, out_w, &plan);
-        current_w = out_w;
-    }
-    if out_h != in_h {
-        let plan = torch_axis_plan(current_h, out_h)?;
-        current = torch_pass_vertical(&current, current_w, out_h, &plan);
-        current_h = out_h;
-    }
-    RgbImage::new(current_w, current_h, current)
+    RgbImage::new(out_w, out_h, dst_image.into_vec())
 }
 
 struct FloatAxisPlan {
@@ -472,16 +158,16 @@ fn float_bilinear_axis_plan(in_size: usize, out_size: usize) -> Result<FloatAxis
         return Err(Error::new("position resize dimension must be positive"));
     }
     let scale = in_size as f32 / out_size as f32;
-    let support = if scale >= 1.0 { scale } else { 1.0 };
+    let support = scale.max(1.0);
     let max_size = (support.ceil() as usize) * 2 + 1;
-    let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
+    let invscale = 1.0 / support;
     let mut xmin_vec = Vec::with_capacity(out_size);
     let mut xsize_vec = Vec::with_capacity(out_size);
     let mut weights = vec![0.0f32; out_size * max_size];
     for i in 0..out_size {
         let center = scale * (i as f32 + 0.5);
-        let xmin = ((center - support + 0.5) as i64).max(0).min(in_size as i64) as usize;
-        let xmax = ((center + support + 0.5) as i64).max(0).min(in_size as i64) as usize;
+        let xmin = ((center - support + 0.5) as i64).clamp(0, in_size as i64) as usize;
+        let xmax = ((center + support + 0.5) as i64).clamp(0, in_size as i64) as usize;
         let xsize = xmax.saturating_sub(xmin).min(max_size);
         let row = &mut weights[i * max_size..(i + 1) * max_size];
         let mut total = 0.0f32;
@@ -507,8 +193,9 @@ fn float_bilinear_axis_plan(in_size: usize, out_size: usize) -> Result<FloatAxis
     })
 }
 
-/// Bilinear antialias resize for a float HWC tensor, matching `F.interpolate(..., mode="bilinear",
-/// align_corners=False, antialias=True)` used by SigLIP2's learned position embedding.
+/// Bilinear antialias resize for an arbitrary-channel `f32` HWC tensor, matching
+/// `F.interpolate(..., mode="bilinear", align_corners=False, antialias=True)` for SigLIP2's
+/// 16x16x1152 learned position embedding grid.
 pub fn resize_f32_bilinear_aa_hwc(
     input: &[f32],
     in_h: usize,
@@ -528,10 +215,9 @@ pub fn resize_f32_bilinear_aa_hwc(
     }
     let mut current = input.to_vec();
     let mut current_w = in_w;
-    let current_h = in_h;
     if out_w != in_w {
         let plan = float_bilinear_axis_plan(current_w, out_w)?;
-        let mut next = vec![0.0f32; current_h * out_w * channels];
+        let mut next = vec![0.0f32; in_h * out_w * channels];
         let row_len = out_w * channels;
         let process_row = |y: usize, dst_row: &mut [f32]| {
             let src_row = &current[y * current_w * channels..(y + 1) * current_w * channels];
@@ -540,20 +226,17 @@ pub fn resize_f32_bilinear_aa_hwc(
                 let xmin = plan.xmin[x];
                 let xsize = plan.xsize[x];
                 let dst = &mut dst_row[x * channels..(x + 1) * channels];
-                for c in 0..channels {
-                    let mut acc = if xsize > 0 {
-                        src_row[xmin * channels + c] * weights[0]
-                    } else {
-                        0.0
-                    };
-                    for j in 1..xsize {
-                        acc += src_row[(xmin + j) * channels + c] * weights[j];
-                    }
-                    dst[c] = acc;
+                dst.fill(0.0);
+                for (j, &w) in weights[..xsize].iter().enumerate() {
+                    crate::ops::axpy_scaled(
+                        dst,
+                        &src_row[(xmin + j) * channels..(xmin + j + 1) * channels],
+                        w,
+                    );
                 }
             }
         };
-        if crate::runtime::threads() > 1 && current_h * row_len >= 16_384 && current_h >= 4 {
+        if crate::runtime::threads() > 1 && in_h * row_len >= 16_384 && in_h >= 4 {
             crate::runtime::install(|| {
                 next.par_chunks_mut(row_len)
                     .enumerate()
@@ -568,7 +251,7 @@ pub fn resize_f32_bilinear_aa_hwc(
         current_w = out_w;
     }
     if out_h != in_h {
-        let plan = float_bilinear_axis_plan(current_h, out_h)?;
+        let plan = float_bilinear_axis_plan(in_h, out_h)?;
         let mut next = vec![0.0f32; out_h * current_w * channels];
         let row_len = current_w * channels;
         let process_row = |y: usize, dst_row: &mut [f32]| {
@@ -577,16 +260,10 @@ pub fn resize_f32_bilinear_aa_hwc(
             let ysize = plan.xsize[y];
             for x in 0..current_w {
                 let dst = &mut dst_row[x * channels..(x + 1) * channels];
-                for c in 0..channels {
-                    let mut acc = if ysize > 0 {
-                        current[(ymin * current_w + x) * channels + c] * weights[0]
-                    } else {
-                        0.0
-                    };
-                    for j in 1..ysize {
-                        acc += current[((ymin + j) * current_w + x) * channels + c] * weights[j];
-                    }
-                    dst[c] = acc;
+                dst.fill(0.0);
+                for (j, &w) in weights[..ysize].iter().enumerate() {
+                    let src_start = ((ymin + j) * current_w + x) * channels;
+                    crate::ops::axpy_scaled(dst, &current[src_start..src_start + channels], w);
                 }
             }
         };
@@ -714,7 +391,13 @@ pub fn preprocess_gemma_image(
     let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
     let (target_height, target_width) =
         gemma_aspect_ratio_preserving_size(image.height, image.width, max_patches)?;
-    let resized = resize_u8_torch_bicubic(image, target_width, target_height)?;
+    let resized = resize_u8_rgb(
+        image,
+        target_width,
+        target_height,
+        FilterType::CatmullRom,
+        false,
+    )?;
     let patch_rows = target_height / GEMMA_PATCH;
     let patch_cols = target_width / GEMMA_PATCH;
     if patch_rows == 0 || patch_cols == 0 || patch_rows * patch_cols > max_patches {
@@ -739,10 +422,8 @@ pub fn preprocess_gemma_image(
         }
     };
     let fill_position = |index: usize, position: &mut [i64]| {
-        let row = (index / patch_cols) as i64;
-        let col = (index % patch_cols) as i64;
-        position[0] = col;
-        position[1] = row;
+        position[0] = (index % patch_cols) as i64;
+        position[1] = (index / patch_cols) as i64;
     };
     if crate::runtime::threads() > 1 && valid_patches >= 64 {
         crate::runtime::install(|| {
@@ -801,7 +482,13 @@ pub fn preprocess_siglip_image(
     }
     let (target_height, target_width) =
         siglip_image_size_for_seq(image.height, image.width, seq_len)?;
-    let resized = resize_u8_pillow(image, target_width, target_height)?;
+    let resized = resize_u8_rgb(
+        image,
+        target_width,
+        target_height,
+        FilterType::Bilinear,
+        true,
+    )?;
     let rows = target_height / SIGLIP_PATCH;
     let cols = target_width / SIGLIP_PATCH;
     let valid_patches = rows * cols;

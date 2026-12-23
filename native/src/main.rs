@@ -6,12 +6,12 @@ use picurate_cpu::image::{
 };
 use picurate_cpu::ops::l2_normalize_rows;
 use picurate_cpu::{
-    Blob, ENGINE_NAME, EmbeddingGemma2TextModel, EmbeddingGemma2Tokenizer, Error, Result,
-    ServerConfig, Siglip2TextConfig, Siglip2TextModel, Siglip2Tokenizer, VERSION, serve,
+    ENGINE_NAME, EmbeddingGemma2Model, EmbeddingGemma2TextModel, EmbeddingGemma2Tokenizer, Error,
+    IsaChoice, ModelDir, Result, ServerConfig, Siglip2Model, Siglip2TextConfig, Siglip2TextModel,
+    Siglip2Tokenizer, VERSION, init_isa, serve,
 };
 use serde_json::{Value, json};
-use std::fs;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,19 +29,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Tokenize text with the model blob's embedded tokenizer and print input IDs (and attention mask if used)
+    /// Tokenize text with the model directory's tokenizer.json
     Tokenize {
         #[arg(long)]
-        blob: PathBuf,
+        model_dir: PathBuf,
         #[arg(long)]
         input_file: PathBuf,
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Encode text or image inputs with the model blob's embedded weights and tokenizer
+    /// Encode text or image inputs with a packed safetensors model directory
     Encode {
         #[arg(long)]
-        blob: PathBuf,
+        model_dir: PathBuf,
         #[arg(long, conflicts_with = "text")]
         input_file: Option<PathBuf>,
         #[arg(long = "text", allow_hyphen_values = true)]
@@ -52,17 +52,20 @@ enum Command {
         dump_dir: Option<PathBuf>,
         #[arg(long)]
         normalize: bool,
-        /// Load the blob into RAM and repack linear weights once (server memory layout)
+        /// Load model.safetensors into 2 MiB THP RAM instead of file-backed mmap
         #[arg(long)]
         ram: bool,
         /// Worker threads for the process pool; 0 selects one per physical core
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        /// SIMD instruction set selection: auto, avx2, or avx512
+        #[arg(long, default_value_t = IsaChoice::Auto)]
+        isa: IsaChoice,
     },
-    /// Run official image preprocessing and dump the processed tensors for golden checks
+    /// Run image preprocessing and dump processed tensors for golden checks
     Preprocess {
         #[arg(long)]
-        blob: PathBuf,
+        model_dir: PathBuf,
         #[arg(long = "image", required = true)]
         images: Vec<PathBuf>,
         #[arg(long)]
@@ -71,13 +74,15 @@ enum Command {
         seq_len: Option<usize>,
         #[arg(long)]
         dump_dir: PathBuf,
+        #[arg(long, default_value_t = IsaChoice::Auto)]
+        isa: IsaChoice,
     },
-    /// Serve the OpenAI-compatible embeddings API for the loaded model blobs
+    /// Serve the OpenAI-compatible embeddings API for the loaded model directories
     Serve {
         #[arg(long)]
-        embeddinggemma_blob: PathBuf,
+        embeddinggemma_dir: PathBuf,
         #[arg(long)]
-        siglip2_blob: PathBuf,
+        siglip2_dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8000)]
@@ -88,6 +93,9 @@ enum Command {
         /// Worker threads for the process pool; 0 selects one per physical core
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        /// SIMD instruction set selection: auto, avx2, or avx512
+        #[arg(long, default_value_t = IsaChoice::Auto)]
+        isa: IsaChoice,
         /// Maximum text samples coalesced into one CPU micro-batch (1-16)
         #[arg(long, default_value_t = 8, value_parser = parse_max_batch_size)]
         max_batch_size: usize,
@@ -120,11 +128,6 @@ fn write_raw_f32(path: &Path, values: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn write_raw_u8(path: &Path, values: &[u8]) -> Result<()> {
-    fs::write(path, values)?;
-    Ok(())
-}
-
 fn write_raw_i64(path: &Path, values: &[i64]) -> Result<()> {
     let mut writer = BufWriter::new(File::create(path)?);
     for value in values {
@@ -144,7 +147,7 @@ fn write_raw_i32(path: &Path, values: &[i32]) -> Result<()> {
 }
 
 fn write_trace_file(dir: &Path, name: &str, values: &[f32], shape: &[usize]) -> Result<()> {
-    let expected = shape.iter().product::<usize>();
+    let expected: usize = shape.iter().product();
     if values.len() != expected {
         return Err(Error::new(format!(
             "trace {name}: {} values do not match shape {shape:?}",
@@ -155,8 +158,7 @@ fn write_trace_file(dir: &Path, name: &str, values: &[f32], shape: &[usize]) -> 
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    let bytes = fs::read(path)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn read_texts(path: &Path) -> Result<Vec<String>> {
@@ -164,14 +166,14 @@ fn read_texts(path: &Path) -> Result<Vec<String>> {
     let array = value
         .as_array()
         .ok_or_else(|| Error::new("input file must contain a JSON array of strings"))?;
-    let mut texts = Vec::with_capacity(array.len());
-    for item in array {
-        let text = item
-            .as_str()
-            .ok_or_else(|| Error::new("text input array must contain only strings"))?;
-        texts.push(text.to_owned());
-    }
-    Ok(texts)
+    array
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::new("text input array must contain only strings"))
+        })
+        .collect()
 }
 
 fn write_json(path: Option<&Path>, value: &Value) -> Result<()> {
@@ -209,28 +211,27 @@ fn parse_records(path: &Path) -> Result<Vec<CliRecord>> {
             Value::Object(object) => {
                 let text = match object.get("text") {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(Value::String(t)) => Some(t.clone()),
                     Some(_) => return Err(Error::new("record `text` must be a string")),
                 };
                 let mut images = Vec::new();
                 match object.get("images") {
                     None | Some(Value::Null) => {}
-                    Some(Value::String(path)) => images.push(PathBuf::from(path)),
+                    Some(Value::String(p)) => images.push(PathBuf::from(p)),
                     Some(Value::Array(items)) => {
-                        for image in items {
-                            let path = image
+                        for img in items {
+                            let p = img
                                 .as_str()
                                 .ok_or_else(|| Error::new("record `images` must contain paths"))?;
-                            images.push(PathBuf::from(path));
+                            images.push(PathBuf::from(p));
                         }
                     }
                     Some(_) => return Err(Error::new("record `images` must be a string or array")),
                 }
                 let max_soft_tokens = match object.get("max_soft_tokens") {
                     None | Some(Value::Null) => None,
-                    Some(value) => Some(
-                        value
-                            .as_u64()
+                    Some(v) => Some(
+                        v.as_u64()
                             .and_then(|n| usize::try_from(n).ok())
                             .ok_or_else(|| {
                                 Error::new("record `max_soft_tokens` must be positive")
@@ -239,9 +240,8 @@ fn parse_records(path: &Path) -> Result<Vec<CliRecord>> {
                 };
                 let seq_len = match object.get("seq_len") {
                     None | Some(Value::Null) => None,
-                    Some(value) => Some(
-                        value
-                            .as_u64()
+                    Some(v) => Some(
+                        v.as_u64()
                             .and_then(|n| usize::try_from(n).ok())
                             .ok_or_else(|| Error::new("record `seq_len` must be positive"))?,
                     ),
@@ -299,7 +299,7 @@ fn gemma_samples_from_record(record: &CliRecord) -> Result<(Vec<InputSample>, us
             let budget = max_soft_tokens.unwrap_or(280);
             let image_bytes = images
                 .iter()
-                .map(|path| read_image_bytes(path))
+                .map(|p| read_image_bytes(p))
                 .collect::<Result<Vec<_>>>()?;
             let parts = if let Some(text) = text {
                 split_interleaved_text(text, image_bytes)?
@@ -337,9 +337,9 @@ fn siglip_samples_from_record(
             }
             let samples = images
                 .iter()
-                .map(|path| {
+                .map(|p| {
                     Ok(InputSample {
-                        parts: vec![InputPart::Image(read_image_bytes(path)?)],
+                        parts: vec![InputPart::Image(read_image_bytes(p)?)],
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -348,18 +348,7 @@ fn siglip_samples_from_record(
     }
 }
 
-fn write_preprocess_gemma(
-    blob: &Blob,
-    images: &[PathBuf],
-    budget: usize,
-    dump_dir: &Path,
-) -> Result<()> {
-    if blob.metadata().model != "embeddinggemma2" && blob.metadata().model != "embeddinggemma2_text"
-    {
-        return Err(Error::new(
-            "preprocess for EmbeddingGemma 2 requires an embeddinggemma2 blob",
-        ));
-    }
+fn write_preprocess_gemma(images: &[PathBuf], budget: usize, dump_dir: &Path) -> Result<()> {
     if images.is_empty() {
         return Err(Error::new("preprocess requires at least one --image"));
     }
@@ -371,8 +360,10 @@ fn write_preprocess_gemma(
     let mut soft_counts = Vec::new();
     let mut targets = Vec::new();
     for path in images {
-        let bytes = read_image_bytes(path)?;
-        let image = decode_image(&bytes, picurate_cpu::engine::MAX_IMAGE_PIXELS)?;
+        let image = decode_image(
+            &read_image_bytes(path)?,
+            picurate_cpu::engine::MAX_IMAGE_PIXELS,
+        )?;
         let prep = preprocess_gemma_image(&image, budget)?;
         pixel_values.extend_from_slice(&prep.pixel_values);
         positions.extend_from_slice(&prep.position_ids);
@@ -397,15 +388,7 @@ fn write_preprocess_gemma(
     Ok(())
 }
 
-fn write_preprocess_siglip(
-    blob: &Blob,
-    images: &[PathBuf],
-    seq_len: usize,
-    dump_dir: &Path,
-) -> Result<()> {
-    if blob.metadata().model != "siglip2" && blob.metadata().model != "siglip2_text" {
-        return Err(Error::new("preprocess for SigLIP2 requires a siglip2 blob"));
-    }
+fn write_preprocess_siglip(images: &[PathBuf], seq_len: usize, dump_dir: &Path) -> Result<()> {
     if images.is_empty() {
         return Err(Error::new("preprocess requires at least one --image"));
     }
@@ -420,8 +403,10 @@ fn write_preprocess_siglip(
     let mut spatial_shapes = Vec::new();
     let mut valid_counts = Vec::new();
     for path in images {
-        let bytes = read_image_bytes(path)?;
-        let image = decode_image(&bytes, picurate_cpu::engine::MAX_IMAGE_PIXELS)?;
+        let image = decode_image(
+            &read_image_bytes(path)?,
+            picurate_cpu::engine::MAX_IMAGE_PIXELS,
+        )?;
         let prep = preprocess_siglip_image(&image, seq_len)?;
         patches.extend_from_slice(&prep.patches);
         coords.extend_from_slice(&prep.patch_coord);
@@ -434,8 +419,8 @@ fn write_preprocess_siglip(
     }
     write_raw_f32(&dump_dir.join("patches.f32"), &patches)?;
     write_raw_i64(&dump_dir.join("patch_coord.i64"), &coords)?;
-    write_raw_u8(&dump_dir.join("patch_valid.u8"), &valid)?;
-    write_raw_u8(&dump_dir.join("raw_patches.u8"), &raw_patches)?;
+    fs::write(dump_dir.join("patch_valid.u8"), &valid)?;
+    fs::write(dump_dir.join("raw_patches.u8"), &raw_patches)?;
     write_raw_i32(&dump_dir.join("raw_coords.i32"), &raw_coords)?;
     write_raw_i64(&dump_dir.join("image_offsets.i64"), &offsets)?;
     let manifest = json!({
@@ -454,73 +439,66 @@ fn write_preprocess_siglip(
     Ok(())
 }
 
-fn encode_full_model(
-    blob: &Blob,
-    input_file: &Path,
+fn encode_full_records(
+    dir: &ModelDir,
+    records: &[CliRecord],
     dump_dir: Option<&Path>,
     normalize: bool,
-) -> Result<(String, Vec<f32>, usize, usize)> {
-    let model = blob.metadata().model.clone();
-    if model == "embeddinggemma2" {
-        let records = parse_records(input_file)?;
-        if records.is_empty() {
-            return Err(Error::new("input batch is empty"));
-        }
-        if dump_dir.is_some() && records.len() != 1 {
-            return Err(Error::new("--dump-dir requires exactly one record"));
-        }
-        let tokenizer = EmbeddingGemma2Tokenizer::from_blob(blob)?;
+) -> Result<(String, Vec<f32>, usize)> {
+    if records.is_empty() {
+        return Err(Error::new("input batch is empty"));
+    }
+    if dump_dir.is_some() && records.len() != 1 {
+        return Err(Error::new("--dump-dir requires exactly one record"));
+    }
+    let model_name = dir.metadata().model.clone();
+    if model_name == "embeddinggemma2" {
+        let model = EmbeddingGemma2Model::from_dir(dir)?;
+        let tokenizer = EmbeddingGemma2Tokenizer::from_dir(dir)?;
         let mut vectors = Vec::new();
-        for record in &records {
+        for record in records {
             let (samples, budget) = gemma_samples_from_record(record)?;
-            let encoded = if let Some(dir) = dump_dir {
-                fs::create_dir_all(dir)?;
+            let encoded = if let Some(d) = dump_dir {
+                fs::create_dir_all(d)?;
                 let mut trace = |name: &str, values: &[f32], shape: &[usize]| -> Result<()> {
-                    write_trace_file(dir, name, values, shape)
+                    write_trace_file(d, name, values, shape)
                 };
-                encode_gemma_samples(blob, &tokenizer, &samples, None, budget, Some(&mut trace))?
+                encode_gemma_samples(&model, &tokenizer, &samples, None, budget, Some(&mut trace))?
             } else {
-                encode_gemma_samples(blob, &tokenizer, &samples, None, budget, None)?
+                encode_gemma_samples(&model, &tokenizer, &samples, None, budget, None)?
             };
             vectors.extend_from_slice(&encoded.vectors);
         }
-        let dimensions = 768usize;
+        let dimensions = model.text.config().embedding_dim;
         if normalize {
             l2_normalize_rows(&mut vectors, dimensions);
         }
-        Ok((model, vectors, records.len(), dimensions))
-    } else if model == "siglip2" {
-        let records = parse_records(input_file)?;
-        if records.is_empty() {
-            return Err(Error::new("input batch is empty"));
-        }
-        if dump_dir.is_some() && records.len() != 1 {
-            return Err(Error::new("--dump-dir requires exactly one record"));
-        }
-        let tokenizer = Siglip2Tokenizer::from_blob(blob, 64)?;
+        Ok((model_name, vectors, dimensions))
+    } else if model_name == "siglip2" {
+        let model = Siglip2Model::from_dir(dir)?;
+        let tokenizer =
+            Siglip2Tokenizer::from_dir(dir, model.text.config().max_position_embeddings)?;
         let mut vectors = Vec::new();
-        let mut count = 0usize;
-        for record in &records {
+        for record in records {
             let (samples, seq_len) = siglip_samples_from_record(record, DEFAULT_SIGLIP_SEQ_LEN)?;
-            let encoded = if let Some(dir) = dump_dir {
-                fs::create_dir_all(dir)?;
+            let encoded = if let Some(d) = dump_dir {
+                fs::create_dir_all(d)?;
                 let mut trace = |name: &str, values: &[f32], shape: &[usize]| -> Result<()> {
-                    write_trace_file(dir, name, values, shape)
+                    write_trace_file(d, name, values, shape)
                 };
-                encode_siglip_samples(blob, &tokenizer, &samples, seq_len, Some(&mut trace))?
+                encode_siglip_samples(&model, &tokenizer, &samples, seq_len, Some(&mut trace))?
             } else {
-                encode_siglip_samples(blob, &tokenizer, &samples, seq_len, None)?
+                encode_siglip_samples(&model, &tokenizer, &samples, seq_len, None)?
             };
-            count += encoded.count;
             vectors.extend_from_slice(&encoded.vectors);
         }
-        let dimensions = 1152usize;
+        let dimensions = model.text.config().projection_size;
         if normalize {
             l2_normalize_rows(&mut vectors, dimensions);
         }
-        Ok((model, vectors, count, dimensions))
+        Ok((model_name, vectors, dimensions))
     } else {
-        Err(Error::new(format!("unsupported full model {model:?}")))
+        Err(Error::new(format!("unsupported full model {model_name:?}")))
     }
 }
 
@@ -528,24 +506,24 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Tokenize {
-            blob,
+            model_dir,
             input_file,
             output,
         } => {
-            let blob = Blob::open(&blob)?;
+            let dir = ModelDir::open(&model_dir)?;
             let texts = read_texts(&input_file)?;
-            let value = match blob.metadata().model.as_str() {
+            let value = match dir.metadata().model.as_str() {
                 "siglip2_text" | "siglip2" => {
-                    let config: Siglip2TextConfig = match blob.metadata().model.as_str() {
-                        "siglip2_text" => serde_json::from_value(blob.metadata().config.clone())?,
+                    let config: Siglip2TextConfig = match dir.metadata().model.as_str() {
+                        "siglip2_text" => serde_json::from_value(dir.metadata().config.clone())?,
                         _ => serde_json::from_value(
-                            blob.metadata().config.get("text").cloned().ok_or_else(|| {
+                            dir.metadata().config.get("text").cloned().ok_or_else(|| {
                                 Error::new("SigLIP2 full config is missing `text`")
                             })?,
                         )?,
                     };
                     let tokenizer =
-                        Siglip2Tokenizer::from_blob(&blob, config.max_position_embeddings)?;
+                        Siglip2Tokenizer::from_dir(&dir, config.max_position_embeddings)?;
                     let ids = tokenizer.encode_batch(&texts)?;
                     let rows: Vec<&[u32]> = ids.chunks_exact(tokenizer.context()).collect();
                     json!({
@@ -556,7 +534,7 @@ fn run() -> Result<()> {
                     })
                 }
                 "embeddinggemma2_text" | "embeddinggemma2" => {
-                    let tokenizer = EmbeddingGemma2Tokenizer::from_blob(&blob)?;
+                    let tokenizer = EmbeddingGemma2Tokenizer::from_dir(&dir)?;
                     let batch = tokenizer.encode_batch(&texts)?;
                     let id_rows: Vec<&[u32]> =
                         batch.input_ids.chunks_exact(batch.seq_len).collect();
@@ -572,14 +550,14 @@ fn run() -> Result<()> {
                 }
                 other => {
                     return Err(Error::new(format!(
-                        "blob model {other:?} has no supported tokenizer"
+                        "model {other:?} has no supported tokenizer"
                     )));
                 }
             };
             write_json(output.as_deref(), &value)?;
         }
         Command::Encode {
-            blob,
+            model_dir,
             input_file,
             text,
             output,
@@ -587,28 +565,20 @@ fn run() -> Result<()> {
             normalize,
             ram,
             threads,
+            isa,
         } => {
+            init_isa(isa)?;
             picurate_cpu::runtime::init(threads)?;
-            let blob = if ram {
-                Blob::load_ram(&blob)?
+            let dir = if ram {
+                ModelDir::load_ram(&model_dir)?
             } else {
-                Blob::open(&blob)?
+                ModelDir::open(&model_dir)?
             };
-            let model = blob.metadata().model.clone();
+            let model = dir.metadata().model.clone();
             if model == "embeddinggemma2" || model == "siglip2" {
-                let mut created_temp = None;
-                let input_file = match (input_file, text.is_empty()) {
-                    (Some(path), true) => path,
-                    (None, false) => {
-                        let temp = std::env::temp_dir().join(format!(
-                            "picurate-cpu-cli-{}-{}.json",
-                            std::process::id(),
-                            text.len()
-                        ));
-                        fs::write(&temp, serde_json::to_vec(&text)?)?;
-                        created_temp = Some(temp.clone());
-                        temp
-                    }
+                let records = match (input_file, text.is_empty()) {
+                    (Some(path), true) => parse_records(&path)?,
+                    (None, false) => text.into_iter().map(CliRecord::Text).collect(),
                     (Some(_), false) => {
                         return Err(Error::new("--input-file and --text cannot be combined"));
                     }
@@ -618,27 +588,25 @@ fn run() -> Result<()> {
                         ));
                     }
                 };
-                let result = encode_full_model(&blob, &input_file, dump_dir.as_deref(), normalize);
-                if let Some(temp) = created_temp {
-                    let _ = fs::remove_file(temp);
-                }
-                let (model_name, embeddings, count, dimensions) = result?;
-                if let Some(dir) = dump_dir.as_deref() {
-                    write_raw_f32(&dir.join("final_raw.f32"), &embeddings)?;
+                let (model_name, embeddings, dimensions) =
+                    encode_full_records(&dir, &records, dump_dir.as_deref(), normalize)?;
+                if let Some(d) = dump_dir.as_deref() {
+                    write_raw_f32(&d.join("final_raw.f32"), &embeddings)?;
                 }
                 if let Some(path) = output {
                     write_raw_f32(&path, &embeddings)?;
                 } else {
                     let rows: Vec<&[f32]> = embeddings.chunks_exact(dimensions).collect();
-                    let response = json!({
-                        "model": model_name,
-                        "dimensions": dimensions,
-                        "normalized": normalize,
-                        "embeddings": rows,
-                    });
-                    write_json(None, &response)?;
+                    write_json(
+                        None,
+                        &json!({
+                            "model": model_name,
+                            "dimensions": dimensions,
+                            "normalized": normalize,
+                            "embeddings": rows,
+                        }),
+                    )?;
                 }
-                let _ = count;
                 return Ok(());
             }
 
@@ -654,18 +622,18 @@ fn run() -> Result<()> {
                     ));
                 }
             };
-            let (model_name, mut embeddings, dimensions) = match blob.metadata().model.as_str() {
+            let (model_name, mut embeddings, dimensions) = match model.as_str() {
                 "siglip2_text" => {
-                    let tower = Siglip2TextModel::from_blob(&blob)?;
+                    let tower = Siglip2TextModel::from_dir(&dir)?;
                     let tokenizer =
-                        Siglip2Tokenizer::from_blob(&blob, tower.config().max_position_embeddings)?;
+                        Siglip2Tokenizer::from_dir(&dir, tower.config().max_position_embeddings)?;
                     let token_ids = tokenizer.encode_batch(&texts)?;
-                    let embeddings = if let Some(dir) = dump_dir.as_deref() {
-                        fs::create_dir_all(dir)?;
+                    let embeddings = if let Some(d) = dump_dir.as_deref() {
+                        fs::create_dir_all(d)?;
                         tower.encode_ids_with_trace(
                             &token_ids,
                             texts.len(),
-                            |name, values, shape| write_trace_file(dir, name, values, shape),
+                            |name, values, shape| write_trace_file(d, name, values, shape),
                         )?
                     } else {
                         tower.encode_ids(&token_ids, texts.len())?
@@ -673,8 +641,8 @@ fn run() -> Result<()> {
                     ("siglip2", embeddings, tower.config().projection_size)
                 }
                 "embeddinggemma2_text" => {
-                    let tower = EmbeddingGemma2TextModel::from_blob(&blob)?;
-                    let tokenizer = EmbeddingGemma2Tokenizer::from_blob(&blob)?;
+                    let tower = EmbeddingGemma2TextModel::from_dir(&dir)?;
+                    let tokenizer = EmbeddingGemma2Tokenizer::from_dir(&dir)?;
                     let batch = tokenizer.encode_batch(&texts)?;
                     if batch.seq_len > tower.config().max_length {
                         return Err(Error::new(format!(
@@ -683,14 +651,14 @@ fn run() -> Result<()> {
                             tower.config().max_length
                         )));
                     }
-                    let embeddings = if let Some(dir) = dump_dir.as_deref() {
-                        fs::create_dir_all(dir)?;
+                    let embeddings = if let Some(d) = dump_dir.as_deref() {
+                        fs::create_dir_all(d)?;
                         tower.encode_ids_with_trace(
                             &batch.input_ids,
                             &batch.attention_mask,
                             batch.batch,
                             batch.seq_len,
-                            |name, values, shape| write_trace_file(dir, name, values, shape),
+                            |name, values, shape| write_trace_file(d, name, values, shape),
                         )?
                     } else {
                         tower.encode_ids(
@@ -702,11 +670,8 @@ fn run() -> Result<()> {
                     };
                     ("embeddinggemma-2", embeddings, tower.config().embedding_dim)
                 }
-                other => {
-                    return Err(Error::new(format!("unsupported blob model {other:?}")));
-                }
+                other => return Err(Error::new(format!("unsupported model {other:?}"))),
             };
-
             if normalize {
                 l2_normalize_rows(&mut embeddings, dimensions);
             }
@@ -714,52 +679,60 @@ fn run() -> Result<()> {
                 write_raw_f32(&path, &embeddings)?;
             } else {
                 let rows: Vec<&[f32]> = embeddings.chunks_exact(dimensions).collect();
-                let response = json!({
-                    "model": model_name,
-                    "dimensions": dimensions,
-                    "normalized": normalize,
-                    "embeddings": rows,
-                });
-                write_json(None, &response)?;
+                write_json(
+                    None,
+                    &json!({
+                        "model": model_name,
+                        "dimensions": dimensions,
+                        "normalized": normalize,
+                        "embeddings": rows,
+                    }),
+                )?;
             }
         }
         Command::Preprocess {
-            blob,
+            model_dir,
             images,
             max_soft_tokens,
             seq_len,
             dump_dir,
+            isa,
         } => {
-            let blob = Blob::open(&blob)?;
-            match blob.metadata().model.as_str() {
+            init_isa(isa)?;
+            let dir = ModelDir::open(&model_dir)?;
+            match dir.metadata().model.as_str() {
                 "embeddinggemma2" | "embeddinggemma2_text" => {
-                    let budget = max_soft_tokens.unwrap_or(280);
-                    write_preprocess_gemma(&blob, &images, budget, &dump_dir)?;
+                    write_preprocess_gemma(&images, max_soft_tokens.unwrap_or(280), &dump_dir)?;
                 }
                 "siglip2" | "siglip2_text" => {
-                    let seq = seq_len.unwrap_or(DEFAULT_SIGLIP_SEQ_LEN);
-                    write_preprocess_siglip(&blob, &images, seq, &dump_dir)?;
+                    write_preprocess_siglip(
+                        &images,
+                        seq_len.unwrap_or(DEFAULT_SIGLIP_SEQ_LEN),
+                        &dump_dir,
+                    )?;
                 }
-                other => return Err(Error::new(format!("unsupported blob model {other:?}"))),
+                other => return Err(Error::new(format!("unsupported model {other:?}"))),
             }
         }
         Command::Serve {
-            embeddinggemma_blob,
-            siglip2_blob,
+            embeddinggemma_dir,
+            siglip2_dir,
             host,
             port,
             siglip_seq_len,
             threads,
+            isa,
             max_batch_size,
             batch_window_ms,
         } => {
             serve(ServerConfig {
-                embeddinggemma_blob,
-                siglip2_blob,
+                embeddinggemma_dir,
+                siglip2_dir,
                 host,
                 port,
                 siglip_seq_len,
                 threads,
+                isa,
                 max_batch_size,
                 batch_window_ms,
             })?;
