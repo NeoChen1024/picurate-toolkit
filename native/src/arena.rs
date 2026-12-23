@@ -7,7 +7,10 @@
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 
-const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
+// Hold up to 512 MiB of pooled activation buffers on the orchestrator thread so batch-4/8
+// SigLIP2 forwards (`~193-387 MiB` total across Q/K/V/norm/attn/proj/MLP) reuse hot pages
+// without glibc `mmap`/`munmap` minor page faults or cross-core TLB shootdowns.
+const MAX_POOL_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Default)]
 struct Pool {
