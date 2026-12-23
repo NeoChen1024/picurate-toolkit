@@ -4,6 +4,8 @@
 
 mod arena;
 pub mod audio;
+pub mod batch_io;
+pub mod distance;
 pub mod embeddinggemma2;
 pub mod embeddinggemma2_audio;
 pub mod embeddinggemma2_model;
@@ -14,8 +16,12 @@ pub mod image;
 pub mod memory;
 pub mod model_dir;
 pub mod ops;
+pub mod pixel_check;
 pub mod profile;
+#[cfg(feature = "python")]
+mod python;
 pub mod runtime;
+#[cfg(feature = "cli")]
 pub mod server;
 pub mod siglip2;
 pub mod siglip2_image;
@@ -36,12 +42,15 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use image::{
-    GemmaPreprocessedImage, RgbImage, SiglipPreprocessedImage, decode_image, downscale_gemma_image,
+    AlphaPolicy, DecodedRgbImage, GemmaPreprocessedImage, RgbImage, SiglipCompactU8,
+    SiglipPreprocessedImage, decode_image, decode_image_with_policy, downscale_gemma_image,
     downscale_siglip_image, patchify_gemma_downscaled, patchify_siglip_downscaled,
     peek_image_dimensions, preprocess_gemma_image, preprocess_siglip_image,
-    resize_f32_bilinear_aa_hwc,
+    preprocess_siglip_u8_compact, preprocess_tagger_u8_chw, resize_f32_bilinear_aa_hwc,
+    resize_u8_rgb_box,
 };
 pub use model_dir::{Int8LinearWeight, LinearWeight, ModelDir, ModelMetadata};
+#[cfg(feature = "cli")]
 pub use server::{ServerConfig, serve};
 pub use siglip2::{Siglip2TextConfig, Siglip2TextModel};
 pub use siglip2_image::{Siglip2Model, Siglip2VisionConfig, Siglip2VisionModel};

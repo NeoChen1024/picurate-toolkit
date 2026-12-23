@@ -45,7 +45,20 @@ def encode_images(
     workers: int | None = None,
     progress: Callable[[int], object] | None = None,
 ) -> int:
-    """Encode ``candidates`` with ``run_pipeline`` and store their embeddings. Returns #stored."""
+    """Encode ``candidates`` and store their embeddings. Uses the encoder's fused Rust prefetcher/streamer when
+    available and falls back to ``run_pipeline``. Returns #stored."""
+    fast = getattr(encoder, "encode_candidates", None)
+    if fast is not None:
+        stored = fast(
+            roots,
+            candidates,
+            lambda records, embeddings: db.upsert(zip(records, embeddings)),
+            batch_size=batch_size,
+            workers=workers,
+            progress=progress,
+        )
+        if stored is not None:
+            return stored
 
     def store(records: list[ImageRecord], pending) -> None:
         db.upsert(zip(records, encoder.collect(pending)))

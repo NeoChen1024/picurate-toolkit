@@ -15,6 +15,7 @@ cannot use its flash kernel. Both compute the same function; the two differ by f
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -104,18 +105,40 @@ class ImageConfig:
         )
 
 
+def _has_aten_varlen_flash() -> bool:
+    return hasattr(torch.ops.aten, "_flash_attention_forward")
+
+
+def _aten_varlen_flash(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_k: torch.Tensor,
+    max_q: int,
+    max_k: int,
+) -> torch.Tensor:
+    scale = q.shape[-1] ** -0.5
+    return torch.ops.aten._flash_attention_forward(
+        q, k, v, cu_q, cu_k, max_q, max_k, 0.0, False, return_debug_mask=False, scale=scale
+    )[0]
+
+
 class _Layout:
     """Where the tokens of a batch are and how they attend. ``sdpa``: ``x`` is ``(B, N, C)`` with a ``(B, N)``
-    validity mask. ``flash``: ``x`` is ``(T, C)``, the valid tokens of all images in order, with flash-attn's
+    validity mask. ``flash`` / ``aten_flash``: ``x`` is ``(T, C)``, the valid tokens of all images in order, with
     cumulative sequence lengths."""
 
-    def __init__(self, kind: str, valid: torch.Tensor):
+    def __init__(self, kind: str, valid: torch.Tensor, cu_seqlens: torch.Tensor | None = None):
         self.kind = kind
         self.valid = valid
         self.batch = valid.shape[0]
-        if kind == "flash":
-            lengths = valid.sum(1, dtype=torch.int32)
-            self.cu_seqlens = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        if kind in ("flash", "aten_flash"):
+            if cu_seqlens is not None:
+                self.cu_seqlens = cu_seqlens
+            else:
+                lengths = valid.sum(1, dtype=torch.int32)
+                self.cu_seqlens = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
             # flash-attn only sizes its launch grid by max_seqlen; the padded length is a bound that costs no host
             # sync and does not change between batches, so compiled blocks are not specialized on it.
             self.max_seqlen = valid.shape[1]
@@ -123,13 +146,19 @@ class _Layout:
         else:
             self.mask = valid[:, None, None, :]  # (B, 1, 1, N): keys that may be attended
 
+    @property
+    def is_varlen(self) -> bool:
+        return self.kind in ("flash", "aten_flash")
+
     def pack(self, x: torch.Tensor) -> torch.Tensor:
-        return x[self.valid] if self.kind == "flash" else x
+        return x[self.valid] if self.is_varlen else x
 
     def attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """Self-attention within each image. ``flash``: ``(T, H, D)`` each; ``sdpa``: ``(B, N, H, D)``."""
+        """Self-attention within each image. ``flash`` / ``aten_flash``: ``(T, H, D)``; ``sdpa``: ``(B, N, H, D)``."""
         if self.kind == "flash":
             return flash_attn_varlen_func(q, k, v, self.cu_seqlens, self.cu_seqlens, self.max_seqlen, self.max_seqlen)
+        if self.kind == "aten_flash":
+            return _aten_varlen_flash(q, k, v, self.cu_seqlens, self.cu_seqlens, self.max_seqlen, self.max_seqlen)
         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=self.mask)
         return out.transpose(1, 2)
 
@@ -137,6 +166,8 @@ class _Layout:
         """One query per image over that image's tokens: ``q`` is ``(B, H, D)``, the result ``(B, H, D)``."""
         if self.kind == "flash":
             return flash_attn_varlen_func(q, k, v, self.cu_one, self.cu_seqlens, 1, self.max_seqlen)
+        if self.kind == "aten_flash":
+            return _aten_varlen_flash(q, k, v, self.cu_one, self.cu_seqlens, 1, self.max_seqlen)
         out = F.scaled_dot_product_attention(q[:, :, None], k.transpose(1, 2), v.transpose(1, 2), attn_mask=self.mask)
         return out[:, :, 0]
 
@@ -151,6 +182,19 @@ class Attention(nn.Module):
     def forward(self, x: torch.Tensor, layout: _Layout) -> torch.Tensor:
         q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, self.head_dim)).unbind(-3)
         return self.proj(layout.attend(q, k, v).flatten(-2))
+
+    def forward_varlen(self, x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, use_flash_pkg: bool) -> torch.Tensor:
+        q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, self.head_dim)).unbind(-3)
+        if use_flash_pkg:
+            attn = flash_attn_varlen_func(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen)
+        else:
+            attn = _aten_varlen_flash(q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen)
+        return self.proj(attn.flatten(-2))
+
+    def forward_sdpa(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        q, k, v = self.qkv(x).unflatten(-1, (3, self.heads, self.head_dim)).unbind(-3)
+        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=mask)
+        return self.proj(out.transpose(1, 2).flatten(-2))
 
 
 class Mlp(nn.Module):
@@ -175,6 +219,14 @@ class Block(nn.Module):
         x = x + self.attn(self.norm1(x), layout)
         return x + self.mlp(self.norm2(x))
 
+    def forward_varlen(self, x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, use_flash_pkg: bool) -> torch.Tensor:
+        x = x + self.attn.forward_varlen(self.norm1(x), cu_seqlens, max_seqlen, use_flash_pkg)
+        return x + self.mlp(self.norm2(x))
+
+    def forward_sdpa(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn.forward_sdpa(self.norm1(x), mask)
+        return x + self.mlp(self.norm2(x))
+
 
 class Embeds(nn.Module):
     """Patch projection plus the learned position embedding, resampled once per distinct patch grid in the batch."""
@@ -183,24 +235,51 @@ class Embeds(nn.Module):
         super().__init__()
         self.proj = nn.Linear(cfg.patch * cfg.patch * 3, cfg.width)
         self.pos_embed = nn.Parameter(torch.zeros(1, cfg.pos_grid, cfg.pos_grid, cfg.width))
+        self._pos_cache: dict[tuple[int, int, torch.device, torch.dtype, int], torch.Tensor] = {}
 
-    def forward(self, patches: torch.Tensor, coord: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        x = self.proj(patches)
-        grids = (coord.masked_fill(~valid[..., None], 0).amax(1) + 1).tolist()  # (rows, columns) per image
-        groups: dict[tuple[int, int], list[int]] = {}
-        for i, grid in enumerate(grids):
-            groups.setdefault(tuple(grid), []).append(i)
+    def _resampled_pos_flat(self, rows: int, columns: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        can_cache = not self.training and not torch.is_grad_enabled()
+        key = (rows, columns, device, dtype, self.pos_embed._version)
+        if can_cache and (cached := self._pos_cache.get(key)) is not None:
+            return cached
         table = self.pos_embed.permute(0, 3, 1, 2)  # (1, C, rows, columns)
+        if (rows, columns) == tuple(table.shape[2:]):
+            resampled = table
+        else:
+            resampled = F.interpolate(table.float(), size=(rows, columns), mode="bilinear", align_corners=False, antialias=True)
+        flat = resampled.flatten(2).transpose(1, 2)[0].to(dtype=dtype, device=device)  # (rows * columns, C)
+        if can_cache:
+            if len(self._pos_cache) >= 512:
+                self._pos_cache.clear()
+            self._pos_cache[key] = flat
+        return flat
+
+    def forward(
+        self,
+        patches: torch.Tensor,
+        coord: torch.Tensor,
+        valid: torch.Tensor,
+        grids: Sequence[tuple[int, int]] | None = None,
+    ) -> torch.Tensor:
+        x = self.proj(patches)
+        if grids is None:
+            raw_grids = (coord.masked_fill(~valid[..., None], 0).amax(1) + 1).tolist()
+            grid_list = [(int(r), int(c)) for r, c in raw_grids]
+        else:
+            grid_list = [(int(r), int(c)) for r, c in grids]
+        groups: dict[tuple[int, int], list[int]] = {}
+        for i, grid in enumerate(grid_list):
+            groups.setdefault(grid, []).append(i)
         for (rows, columns), images in groups.items():
-            if (rows, columns) == tuple(table.shape[2:]):
-                resampled = table
+            flat = self._resampled_pos_flat(rows, columns, x.dtype, x.device)
+            if len(images) == x.shape[0]:
+                where = (coord[:, :, 0] * columns + coord[:, :, 1]).masked_fill(~valid, 0)
+                x = x + flat[where] * valid[:, :, None].to(x.dtype)
             else:
-                resampled = F.interpolate(table.float(), size=(rows, columns), mode="bilinear", align_corners=False, antialias=True)
-            flat = resampled.flatten(2).transpose(1, 2)[0].to(x.dtype)  # (rows * columns, C)
-            index = torch.as_tensor(images, device=x.device)
-            keep = valid[index]
-            where = (coord[index, :, 0] * columns + coord[index, :, 1]).masked_fill(~keep, 0)
-            x = x.index_add(0, index, flat[where] * keep[:, :, None].to(x.dtype))
+                index = torch.as_tensor(images, device=x.device)
+                keep = valid[index]
+                where = (coord[index, :, 0] * columns + coord[index, :, 1]).masked_fill(~keep, 0)
+                x = x.index_add(0, index, flat[where] * keep[:, :, None].to(x.dtype))
         return x
 
 
@@ -239,6 +318,8 @@ class ImageTower(nn.Module):
         self.norm = nn.LayerNorm(cfg.width, eps=cfg.eps)
         self.attn_pool = AttentionPool(cfg)
         self.grad_checkpointing = False
+        self._compiled_varlen = None
+        self._compiled_sdpa = None
 
     def no_weight_decay(self) -> set[str]:
         return {"embeds.pos_embed", "attn_pool.latent"}
@@ -246,27 +327,59 @@ class ImageTower(nn.Module):
     def set_grad_checkpointing(self, enable: bool = True) -> None:
         self.grad_checkpointing = enable
 
-    def compile_blocks(self, **kwargs) -> None:
-        """``torch.compile`` the transformer blocks in place, with dynamic shapes unless ``kwargs`` say otherwise.
-
-        Only the blocks are compiled: the position-embedding resampling groups images by patch grid in Python and
-        the pooling head is small, so compiling the whole tower splits the graph and recompiles for every new mix of
-        grids until Dynamo gives up. The 27 blocks share one code object, so one compilation serves them all, and
-        parameter names stay unchanged (no ``_orig_mod`` prefix)."""
-        kwargs.setdefault("dynamic", True)
+    def _run_blocks_varlen(self, x: torch.Tensor, cu_seqlens: torch.Tensor, max_seqlen: int, use_flash_pkg: bool) -> torch.Tensor:
         for block in self.blocks:
-            block.compile(**kwargs)
+            x = block.forward_varlen(x, cu_seqlens, max_seqlen, use_flash_pkg)
+        return self.norm(x)
+
+    def _run_blocks_sdpa(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block.forward_sdpa(x, mask)
+        return self.norm(x)
+
+    def compile_blocks(self, **kwargs) -> None:
+        """``torch.compile`` the 27-block transformer stack as a single pure-tensor graph, with dynamic shapes unless
+        ``kwargs`` say otherwise.
+
+        Only the blocks (and final LayerNorm) are compiled: the position-embedding resampling groups images by patch
+        grid in Python and the pooling head is small, while compiling all 27 blocks together with pure tensor
+        arguments eliminates per-layer Dynamo frame transitions and keeps parameter names unchanged."""
+        kwargs.setdefault("dynamic", True)
+        self._compiled_varlen = torch.compile(self._run_blocks_varlen, **kwargs)
+        self._compiled_sdpa = torch.compile(self._run_blocks_sdpa, **kwargs)
+
+    def _effective_layout_kind(self, patches: torch.Tensor, valid: torch.Tensor) -> str:
+        if self.attention == "flash":
+            return "flash"
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and valid.is_cuda
+            and patches.dtype in (torch.float16, torch.bfloat16)
+            and _has_aten_varlen_flash()
+        ):
+            return "aten_flash"
+        return "sdpa"
 
     def forward(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        patches = batch["patches"]
         valid = batch["patch_valid"]
-        layout = _Layout(self.attention, valid)
-        x = layout.pack(self.embeds(batch["patches"], batch["patch_coord"], valid))
-        for block in self.blocks:
-            if self.grad_checkpointing and self.training:
+        grids = batch.get("grids")  # optional host list[(rows, cols)] avoiding .tolist() GPU sync
+        cu_seqlens = batch.get("cu_seqlens")  # optional precomputed int32 cu_seqlens
+        kind = self._effective_layout_kind(patches, valid)
+        layout = _Layout(kind, valid, cu_seqlens=cu_seqlens)
+        x = layout.pack(self.embeds(patches, batch["patch_coord"], valid, grids=grids))
+        if self.grad_checkpointing and self.training:
+            for block in self.blocks:
                 x = checkpoint(block, x, layout, use_reentrant=False)
-            else:
-                x = block(x, layout)
-        return self.attn_pool(self.norm(x), layout)
+            x = self.norm(x)
+        elif layout.is_varlen:
+            runner = self._compiled_varlen or self._run_blocks_varlen
+            x = runner(x, layout.cu_seqlens, layout.max_seqlen, kind == "flash")
+        else:
+            runner = self._compiled_sdpa or self._run_blocks_sdpa
+            x = runner(x, layout.mask)
+        return self.attn_pool(x, layout)
 
 
 def _convert(state: dict[str, torch.Tensor], cfg: ImageConfig) -> dict[str, torch.Tensor]:

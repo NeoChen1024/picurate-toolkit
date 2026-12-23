@@ -58,14 +58,17 @@ Criteria, any number, each with its own threshold:
 * **Text query**: cosine similarity between SigLIP2's text embedding of the query (lowercased) and each image's
   stored embedding. Matching images score about 0.10-0.18 and the rest 0.02-0.06; the threshold starts at 0.12.
   Needs embeddings of the default model, `naflexvit_so400m_patch16_siglip.v2_webli` (including `:native-fp32` and
-  `:native-w8a8` databases built through [`picurate-cpu serve`](cpu-engine.md)). Without `--native-endpoint`, the
-  PyTorch text tower (`google/siglip2-so400m-patch16-naflex`, the same checkpoint) loads on first use.
+  `:native-w8a8` databases built through [`picurate_native` or `picurate-cpu serve`](cpu-engine.md)). Without
+  `--native-model-dir` or `--native-endpoint`, the PyTorch text tower (`google/siglip2-so400m-patch16-naflex`, the
+  same checkpoint) loads on first use.
 * **Tag condition**: `tag` or `tag >= probability`, the tag's score in `tags.sqlite`; without a probability, the
   tagger's threshold for the tag's category. Images not tagged yet never match.
 * **Example image**: cosine similarity to the current image's stored embedding (E), or to image files from anywhere,
   encoded with the image model. Two unrelated images already score about 0.7 (99.9th percentile 0.91), so the
-  threshold starts at 0.90. When `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`) is given, external example
-  images and text queries run on `picurate-cpu serve`, checking that native databases match the daemon's precision.
+  threshold starts at 0.90. With `--native-model-dir` (or `$PICURATE_NATIVE_MODEL_DIR`, plus optional `--native-isa`),
+  text queries and external example images run in-process via instant `mmap` without importing PyTorch; with
+  `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`), they run on `picurate-cpu serve`. Both check that native
+  databases match the loaded model's precision.
 
 The selection is the images matching any (or all) of the ticked criteria, plus those put in by hand and minus those
 left out (Space on the selected cells). The grid shows the selection or every image, sorted by the score of the
@@ -78,9 +81,11 @@ of the project's history: the reason is the query (`culling: any of text "monoch
 operation back, as `picurate-project rollback` does. It needs the project's decisions to itself for that moment, so
 it refuses while the [editor](dataset-editor.md) has the project open. Criteria and choices by hand are not saved.
 
-Scores are computed on the CPU from the embeddings held in memory as FP16 (2.3 KiB per image): about 0.1-0.2 s per
-criterion for a million images on an 8-core desktop CPU. Thresholds apply instantly. The GPU, when there is one,
-only encodes query texts and example files.
+Scores are computed on the CPU from the embeddings held in memory as FP16 (2.3 KiB per image). When
+`picurate_native` is installed, row norms and cosine similarities run directly in Rust with `F16C` SIMD instructions
+(~60 ms per 4-query batch over a million images on an 8-core desktop CPU) without importing PyTorch; otherwise
+PyTorch converts cache-sized blocks on eight threads. Thresholds apply instantly. The GPU, when there is one, only
+encodes query texts and example files.
 
 ## Review database
 

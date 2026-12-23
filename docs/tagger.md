@@ -97,5 +97,8 @@ unless `update -f` rebuilds it (keeping the caption options).
 The network is reimplemented in `src/picurate/tagger/model.py` without `trust_remote_code`, pinned to a verified
 checkpoint revision; fp32 outputs match the checkpoint's own code to 2e-6. Rotary position embeddings are kept in
 fp32, so fp16 (the default on CUDA) stays within ~1e-3 of fp32. Explicit fp32 on CUDA lets matmuls use TF32
-(`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--compile` compiles one static shape,
-padding the last batch: about 50% faster, roughly 14 img/s on an RTX 4080-class GPU, and about 1 GiB of VRAM at batch 1.
+(`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--batch-size` defaults to `16` on CUDA
+and `4` on CPU. When `picurate_native` is installed, image decoding, white-background alpha compositing, and
+letterboxing run in Rust into a double-buffered pinned `uint8` ring with on-GPU normalization, avoiding full-resolution
+float32 CPU buffers. `--compile` compiles one static shape, padding the last batch: about 50% faster, roughly 14 img/s
+on an RTX 4080-class GPU, and about 1 GiB of VRAM at batch 1.

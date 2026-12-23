@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 use crate::simd::{ActiveIsa, active_isa};
 use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
 use fast_image_resize::{CpuExtensions, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::{ImageReader, Limits};
+use image::{ColorType, DynamicImage, ImageFormat, ImageReader, Limits};
 use rayon::prelude::*;
 use std::io::Cursor;
 
@@ -17,6 +17,25 @@ pub const GEMMA_POOLING: usize = 3;
 pub const GEMMA_SOFT_TOKEN_BUDGETS: [usize; 5] = [70, 140, 280, 560, 1120];
 pub const SIGLIP_PATCH: usize = 16;
 pub const DEFAULT_SIGLIP_SEQ_LEN: usize = 1024;
+
+/// How alpha channels are converted to 3-channel RGB8 during image decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlphaPolicy {
+    /// Drop alpha (`PIL.Image.convert("RGB")`), used by SigLIP2 and EmbeddingGemma 2.
+    #[default]
+    Drop,
+    /// Alpha-composite over mid-grey `(128, 128, 128)`, used by `pixel_check`.
+    CompositeGrey128,
+    /// Alpha-composite over white `(255, 255, 255)`, used by `ViTDetTagger`.
+    CompositeWhite255,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedRgbImage {
+    pub image: RgbImage,
+    /// Uppercase PIL format name (`"JPEG"`, `"PNG"`, `"WEBP"`, `"GIF"`, `"BMP"`, `"TIFF"`, `"ICO"`).
+    pub format: &'static str,
+}
 
 #[derive(Debug, Clone)]
 pub struct RgbImage {
@@ -75,15 +94,89 @@ pub fn peek_image_dimensions(bytes: &[u8]) -> Result<(usize, usize)> {
 /// `max_pixels` before pixel allocation and falling back to checksum-ignoring PNG decoding
 /// for files with broken ancillary/CRC chunks (such as Pixiv `iCCP` metadata).
 pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
+    Ok(decode_image_with_policy(bytes, max_pixels, AlphaPolicy::Drop)?.image)
+}
+
+fn pil_format_name(format: ImageFormat) -> Option<&'static str> {
+    match format {
+        ImageFormat::Jpeg => Some("JPEG"),
+        ImageFormat::Png => Some("PNG"),
+        ImageFormat::Gif => Some("GIF"),
+        ImageFormat::WebP => Some("WEBP"),
+        ImageFormat::Bmp => Some("BMP"),
+        ImageFormat::Tiff => Some("TIFF"),
+        ImageFormat::Ico => Some("ICO"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn blend_over_u8(src: u8, alpha: u8, bg: u8) -> u8 {
+    let s = src as u32;
+    let a = alpha as u32;
+    let b = bg as u32;
+    ((s * a + b * (255 - a) + 127) / 255) as u8
+}
+
+fn composite_rgba8_to_rgb8(rgba: &[u8], bg: u8) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    let mut rgb = vec![0u8; pixels * 3];
+    for (src, dst) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        let a = src[3];
+        if a == 255 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else if a == 0 {
+            dst[0] = bg;
+            dst[1] = bg;
+            dst[2] = bg;
+        } else {
+            dst[0] = blend_over_u8(src[0], a, bg);
+            dst[1] = blend_over_u8(src[1], a, bg);
+            dst[2] = blend_over_u8(src[2], a, bg);
+        }
+    }
+    rgb
+}
+
+fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
+    let has_alpha = matches!(
+        decoded.color(),
+        ColorType::La8
+            | ColorType::Rgba8
+            | ColorType::La16
+            | ColorType::Rgba16
+            | ColorType::Rgba32F
+    );
+    match (policy, has_alpha) {
+        (AlphaPolicy::Drop, _) | (_, false) => decoded.to_rgb8().into_raw(),
+        (AlphaPolicy::CompositeGrey128, true) => {
+            let rgba = decoded.to_rgba8();
+            composite_rgba8_to_rgb8(rgba.as_raw(), 128)
+        }
+        (AlphaPolicy::CompositeWhite255, true) => {
+            let rgba = decoded.to_rgba8();
+            composite_rgba8_to_rgb8(rgba.as_raw(), 255)
+        }
+    }
+}
+
+/// Decode an encoded image into RGB8 with an explicit [`AlphaPolicy`] and uppercase PIL format name.
+pub fn decode_image_with_policy(
+    bytes: &[u8],
+    max_pixels: usize,
+    policy: AlphaPolicy,
+) -> Result<DecodedRgbImage> {
     let _profile = crate::profile::scope(crate::profile::Phase::Preprocess);
     if bytes.is_empty() {
         return Err(Error::new("image data is empty"));
     }
     let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    match decode_image_standard(bytes, max_pixels) {
+    match decode_image_standard(bytes, max_pixels, policy) {
         Ok(img) => Ok(img),
         Err(primary_err) if is_png => {
-            decode_png_lenient(bytes, max_pixels).map_err(|fallback_err| {
+            decode_png_lenient(bytes, max_pixels, policy).map_err(|fallback_err| {
                 Error::new(format!(
                     "{primary_err} (lenient PNG fallback also failed: {fallback_err})"
                 ))
@@ -93,10 +186,18 @@ pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
     }
 }
 
-fn decode_image_standard(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
+fn decode_image_standard(
+    bytes: &[u8],
+    max_pixels: usize,
+    policy: AlphaPolicy,
+) -> Result<DecodedRgbImage> {
     let header_reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| Error::new(format!("detect image format: {error}")))?;
+    let format = header_reader
+        .format()
+        .and_then(pil_format_name)
+        .ok_or_else(|| Error::new("unsupported or unrecognized image format"))?;
     let (raw_w, raw_h) = header_reader
         .into_dimensions()
         .map_err(|error| Error::new(format!("read image dimensions: {error}")))?;
@@ -126,11 +227,18 @@ fn decode_image_standard(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
     let decoded = reader
         .decode()
         .map_err(|error| Error::new(format!("decode image: {error}")))?;
-    let rgb = decoded.to_rgb8().into_raw();
-    RgbImage::new(width, height, rgb)
+    let rgb = dynamic_image_to_rgb(decoded, policy);
+    Ok(DecodedRgbImage {
+        image: RgbImage::new(width, height, rgb)?,
+        format,
+    })
 }
 
-fn decode_png_lenient(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
+fn decode_png_lenient(
+    bytes: &[u8],
+    max_pixels: usize,
+    policy: AlphaPolicy,
+) -> Result<DecodedRgbImage> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.ignore_checksums(true);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -159,15 +267,23 @@ fn decode_png_lenient(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
         .next_frame(&mut raw)
         .map_err(|error| Error::new(format!("decode PNG frame: {error}")))?;
     let frame = &raw[..info.buffer_size()];
+    let bg_opt = match policy {
+        AlphaPolicy::Drop => None,
+        AlphaPolicy::CompositeGrey128 => Some(128u8),
+        AlphaPolicy::CompositeWhite255 => Some(255u8),
+    };
     let rgb = match info.color_type {
         png::ColorType::Rgb => frame.to_vec(),
-        png::ColorType::Rgba => {
-            let mut out = Vec::with_capacity(pixels * 3);
-            for px in frame.chunks_exact(4) {
-                out.extend_from_slice(&px[..3]);
+        png::ColorType::Rgba => match bg_opt {
+            None => {
+                let mut out = Vec::with_capacity(pixels * 3);
+                for px in frame.chunks_exact(4) {
+                    out.extend_from_slice(&px[..3]);
+                }
+                out
             }
-            out
-        }
+            Some(bg) => composite_rgba8_to_rgb8(frame, bg),
+        },
         png::ColorType::Grayscale => {
             let mut out = Vec::with_capacity(pixels * 3);
             for &g in frame.iter().take(pixels) {
@@ -178,7 +294,10 @@ fn decode_png_lenient(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(pixels * 3);
             for px in frame.chunks_exact(2) {
-                let g = px[0];
+                let g = match bg_opt {
+                    None => px[0],
+                    Some(bg) => blend_over_u8(px[0], px[1], bg),
+                };
                 out.extend_from_slice(&[g, g, g]);
             }
             out
@@ -187,7 +306,10 @@ fn decode_png_lenient(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
             return Err(Error::new("PNG EXPAND left indexed color"));
         }
     };
-    RgbImage::new(width, height, rgb)
+    Ok(DecodedRgbImage {
+        image: RgbImage::new(width, height, rgb)?,
+        format: "PNG",
+    })
 }
 
 fn resize_u8_rgb(
@@ -726,4 +848,99 @@ pub fn preprocess_siglip_image(
 ) -> Result<SiglipPreprocessedImage> {
     let resized = downscale_siglip_image(image, seq_len)?;
     patchify_siglip_downscaled(&resized, seq_len)
+}
+
+/// Resize an `RgbImage` with Pillow-compatible `Resampling.BOX` (`FilterType::Box`).
+pub fn resize_u8_rgb_box(image: &RgbImage, out_w: usize, out_h: usize) -> Result<RgbImage> {
+    resize_u8_rgb(image, out_w, out_h, FilterType::Box, true)
+}
+
+/// Compact `u8` SigLIP2 NaFlex patch + `i32` coordinate extraction for GPU batch prefetching.
+///
+/// Only the `valid_patches = rows * cols` slots are allocated (no `f32` expansion or padding).
+pub struct SiglipCompactU8 {
+    pub patches: Vec<u8>,
+    pub coords: Vec<i32>,
+    pub rows: usize,
+    pub cols: usize,
+    pub valid_patches: usize,
+}
+
+pub fn preprocess_siglip_u8_compact(image: &RgbImage, seq_len: usize) -> Result<SiglipCompactU8> {
+    let resized = downscale_siglip_image(image, seq_len)?;
+    let rows = resized.height / SIGLIP_PATCH;
+    let cols = resized.width / SIGLIP_PATCH;
+    let valid_patches = rows * cols;
+    if rows == 0 || cols == 0 || valid_patches > seq_len {
+        return Err(Error::new("SigLIP2 resized image exceeds seq_len"));
+    }
+    let patch_bytes = SIGLIP_PATCH * SIGLIP_PATCH * 3;
+    let row_bytes = SIGLIP_PATCH * 3;
+    let mut patches = vec![0u8; valid_patches * patch_bytes];
+    let mut coords = vec![0i32; valid_patches * 2];
+    let stride = resized.width * 3;
+    for row in 0..rows {
+        for col in 0..cols {
+            let idx = row * cols + col;
+            coords[idx * 2] = row as i32;
+            coords[idx * 2 + 1] = col as i32;
+            let dst_patch = &mut patches[idx * patch_bytes..(idx + 1) * patch_bytes];
+            let base_y = row * SIGLIP_PATCH;
+            let base_x_bytes = col * row_bytes;
+            for py in 0..SIGLIP_PATCH {
+                let src_off = (base_y + py) * stride + base_x_bytes;
+                let dst_off = py * row_bytes;
+                dst_patch[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&resized.rgb[src_off..src_off + row_bytes]);
+            }
+        }
+    }
+    Ok(SiglipCompactU8 {
+        patches,
+        coords,
+        rows,
+        cols,
+        valid_patches,
+    })
+}
+
+/// Preprocess a decoded white-composited `RgbImage` into `ViTDetTagger`'s `[3, size, size]` `u8` CHW
+/// letterboxed layout (aspect-preserving horizontal-first antialiased bilinear resize centered on
+/// black `0` padding, ready for `(x / 127.5) - 1.0`).
+pub fn preprocess_tagger_u8_chw(image: &RgbImage, size: usize) -> Result<Vec<u8>> {
+    if size == 0 {
+        return Err(Error::new("tagger target size must be positive"));
+    }
+    let h = image.height;
+    let w = image.width;
+    let (resized, nh, nw, left, top) = if h == size && w == size {
+        (None, size, size, 0usize, 0usize)
+    } else {
+        let r = (size as f64 / h as f64).min(size as f64 / w as f64);
+        let nh = ((h as f64 * r) as usize).max(1).min(size);
+        let nw = ((w as f64 * r) as usize).max(1).min(size);
+        let left = (size - nw) / 2;
+        let top = (size - nh) / 2;
+        let img = resize_u8_rgb(image, nw, nh, FilterType::Bilinear, false)?;
+        (Some(img), nh, nw, left, top)
+    };
+    let src_rgb = resized
+        .as_ref()
+        .map_or(image.rgb.as_slice(), |r| r.rgb.as_slice());
+    let plane = size * size;
+    let mut chw = vec![0u8; 3 * plane];
+    let (r_plane, rest) = chw.split_at_mut(plane);
+    let (g_plane, b_plane) = rest.split_at_mut(plane);
+    for y in 0..nh {
+        let dst_row = (top + y) * size + left;
+        let src_row = y * nw * 3;
+        for x in 0..nw {
+            let s = src_row + x * 3;
+            let d = dst_row + x;
+            r_plane[d] = src_rgb[s];
+            g_plane[d] = src_rgb[s + 1];
+            b_plane[d] = src_rgb[s + 2];
+        }
+    }
+    Ok(chw)
 }

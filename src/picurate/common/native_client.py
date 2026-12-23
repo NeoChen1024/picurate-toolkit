@@ -24,8 +24,13 @@ import numpy as np
 
 SIGLIP_API_MODEL = "siglip2-so400m-patch16-naflex"
 GEMMA_API_MODEL = "embeddinggemma-2"
+SIGLIP_IMAGE_TOWER = "naflexvit_so400m_patch16_siglip.v2_webli"
+DEFAULT_SIGLIP_SEQ_LEN = 1024
 NATIVE_TAG = ":native-"
 ENV_NATIVE_ENDPOINT = "PICURATE_NATIVE_ENDPOINT"
+ENV_NATIVE_MODEL_DIR = "PICURATE_NATIVE_MODEL_DIR"
+ENV_NATIVE_ISA = "PICURATE_NATIVE_ISA"
+NATIVE_ISA_CHOICES = ("auto", "avx2", "avx-vnni", "avx512")
 
 
 def base_tower_name(model_id: str) -> str:

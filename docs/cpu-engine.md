@@ -175,9 +175,23 @@ The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images
 - `symphonia` decodes audio packets and downmixes multi-channel audio to mono by channel averaging. If the source rate differs from 16,000 Hz, `rubato` resamples the mono stream with AVX-accelerated windowed-sinc interpolation; 16,000 Hz mono streams pass through unchanged.
 - `realfft` computes the 512-point RFFT for each 320-sample periodic-Hann frame and projects magnitudes onto a cached `f64` HTK `[257, 128]` Mel filterbank. Because the causal Conformer is invariant to right-padding, multi-clip requests encode each clip at its own 128-sample-aligned length.
 
-## Topology, daemon pipeline, and CLI
+## Topology, daemon pipeline, Python bindings, and CLI
 
 `hwloc2` discovers physical CPU cores and groups them by `(numa_node, package, l3_domain)`. `--worker-groups 0` creates one isolated pinned Rayon `WorkerGroup` per NUMA or L3 domain, preventing cross-CCD and cross-socket work-stealing contention.
+
+### In-process Python extension (`picurate_native`)
+
+The `native/` directory builds an optional companion wheel `picurate-native` (`import picurate_native`) with `maturin`. Cargo gates the HTTP daemon behind the default `cli` feature and builds the extension with `--no-default-features --features python`, so `picurate_native` has no `axum` or `tokio` dependency. Install it into the repository `.venv` with `maturin develop --release` inside `native/`.
+
+The extension exposes:
+
+- `NativeSiglip2(model_dir, *, seq_len=1024, ram=True, threads=0, worker_groups=0, isa="auto")`: encodes text (`encode_texts`), encoded image bytes (`encode_image_bytes`), RGB payloads (`encode_rgb_images`), and streaming file batches (`stream_files`) across NUMA-pinned `WorkerGroup` replicas. Batch tools (`picurate-dedupe`) load 2 MiB THP RAM replicas (`ram=True`), and interactive tools (`picurate-curate`) open weights via instant `mmap` (`ram=False`).
+- `NativeEmbeddingGemma2(model_dir, *, ram=True, threads=0, worker_groups=0, isa="auto")`: encodes text (`encode_texts`), images (`encode_images`), audio (`encode_audios`), and interleaved tri-modal inputs (`encode_multimodal`) with task prompts and MRL truncation (`128`, `256`, `512`, or `768` dimensions).
+- `SiglipBatchPrefetcher` and `TaggerBatchPrefetcher`: read files sequentially (`io_threads=1` by default so spinning disks do not thrash), compute `BLAKE3` hashes, decode without pixel caps on local collections, apply model-specific alpha rules (drop alpha for SigLIP2, composite on white for `ViTDetTagger`), resize on Rayon threads, and copy compact `uint8` batches into caller-supplied pinned staging buffers. Unsupported or truncated files fall back to Pillow in Python.
+- `check_pixel_pairs`: runs the `pixel_check` algorithm in Rust on Rayon threads with mid-grey `(128, 128, 128)` alpha compositing, `Box` resize, Pillow-matching 3-pass extended box `GaussianBlur(1.5)`, integral-image `16 x 16` stride-8 window peaks, connected-component scheduling, and per-worker byte-budgeted LRU caches.
+- `f16_row_norms`, `f16_cosine_scores`, `l2_distance_block_f16`, `l2_distance_block_f32`, `find_close_pairs_f16`, and `find_close_pairs_f32`: `F16C` plus `AVX2` or `AVX512F` direct-difference kernels that let `picurate-dedupe` and `picurate-curate` run CPU similarity matching and culling without importing PyTorch.
+
+### HTTP and Unix-socket daemon (`picurate-cpu serve`)
 
 The `picurate-cpu serve` daemon runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
 

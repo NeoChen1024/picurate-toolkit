@@ -128,6 +128,19 @@ def compare_files(path_a: str, path_b: str) -> PixelVerdict:
         return PixelVerdict(ERROR, message=str(e))
 
 
+_DEFAULT_LOAD_RGB = load_rgb
+_DEFAULT_COMPARE_IMAGES = compare_images
+
+
+def _load_native_module():
+    try:
+        import picurate_native
+
+        return picurate_native
+    except ImportError:
+        return None
+
+
 # -- many pairs ----------------------------------------------------------------------------------------------------
 
 
@@ -216,6 +229,22 @@ def check_pairs(
     """
     if not pairs:
         return []
+    if load_rgb is _DEFAULT_LOAD_RGB and compare_images is _DEFAULT_COMPARE_IMAGES:
+        native = _load_native_module()
+        if native is not None:
+            raw = native.check_pixel_pairs(
+                list(pairs),
+                workers=workers or 0,
+                buffer_bytes=buffer_bytes,
+                progress=progress,
+            )
+            out: list[PixelVerdict] = []
+            for (path_a, path_b), (status, peak, mean, msg) in zip(pairs, raw):
+                if status == "fallback":
+                    out.append(compare_files(path_a, path_b))
+                else:
+                    out.append(PixelVerdict(status, peak, mean, msg))
+            return out
     ids: dict[str, int] = {}
     parent: list[int] = []
 

@@ -25,6 +25,8 @@ from ..common.files import write_text_atomic
 from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
 from ..common.log import setup_logging
 from ..common.pipeline import run_pipeline
+
+_DEFAULT_RUN_PIPELINE = run_pipeline
 from ..project.captions import COMBINE_MODES, TAGS, settings
 from ..project.project import Project
 from .captions import (
@@ -223,9 +225,9 @@ model_options = _options(
     click.option("--device", "-c", default="cuda" if torch.cuda.is_available() else "cpu", show_default=True),
     click.option("--dtype", type=click.Choice(tuple(PRECISIONS)), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),
     click.option("--compile", "compile_", is_flag=True, help="torch.compile for a fixed batch shape: ~1.5x faster on an RTX 4080 SUPER, slower start."),
-    click.option("--batch-size", "-b", type=click.IntRange(1), default=4, show_default=True,
-                 help="Images per forward pass. Speed barely depends on it; VRAM ~1 GiB + 0.15 GiB per image in fp16."),
-    click.option("--workers", "-j", type=int, default=None, help="Image decoder processes (default: number of CPUs)."),
+    click.option("--batch-size", "-b", type=click.IntRange(1), default=None,
+                 help="Images per forward pass (default: 16 on CUDA, 4 on CPU). VRAM ~1 GiB + 0.15 GiB per image in fp16."),
+    click.option("--workers", "-j", type=int, default=None, help="Image decoder threads/processes (default: number of CPUs)."),
 )  # fmt: skip
 
 verbose_option = click.option("--verbose", "-v", is_flag=True)
@@ -272,10 +274,13 @@ def _output_path(value: str | None) -> str | None:
 
 
 def _tagger(kw: dict) -> Tagger:
+    device = kw.pop("device")
+    if kw["batch_size"] is None:
+        kw["batch_size"] = 16 if device.startswith("cuda") else 4
     return Tagger(
         kw.pop("model"),
         revision=kw.pop("revision"),
-        device=kw.pop("device"),
+        device=device,
         dtype=kw.pop("dtype"),
         compile=kw.pop("compile_"),
         batch_size=kw["batch_size"],
@@ -341,9 +346,14 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
 
     with tqdm.tqdm(total=len(images), desc="Tagging", unit="image") as bar:
         try:
-            done = run_pipeline(
-                standalone_roots(image_dir), images, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw
+            roots = standalone_roots(image_dir)
+            done = (
+                tagger.encode_candidates(roots, images, finish, progress=bar.update, **kw)
+                if run_pipeline is _DEFAULT_RUN_PIPELINE
+                else None
             )
+            if done is None:
+                done = run_pipeline(roots, images, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw)
         except KeyboardInterrupt:
             hint = "The JSON output was not written." if writer.output_path else "Rerun with --existing skip to continue."
             raise _interrupted(hint) from None
@@ -429,7 +439,13 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
 
         with tqdm.tqdm(total=len(candidates), desc="Tagging", unit="image") as bar:
             try:
-                run_pipeline(roots, candidates, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw)
+                done = (
+                    tagger.encode_candidates(roots, candidates, finish, progress=bar.update, **kw)
+                    if run_pipeline is _DEFAULT_RUN_PIPELINE
+                    else None
+                )
+                if done is None:
+                    run_pipeline(roots, candidates, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw)
             except KeyboardInterrupt:
                 raise _interrupted(
                     f"{stored} images stored this run, {len(store)} in the database; run the same command again to resume."

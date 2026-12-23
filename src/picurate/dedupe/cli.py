@@ -11,17 +11,29 @@ from pathlib import Path
 import click
 import humanize
 import numpy as np
-import torch
 import tqdm
 
 from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
 from ..common.log import setup_logging
-from ..common.native_client import ENV_NATIVE_ENDPOINT, NativeDaemonError
+from ..common.native_client import (
+    ENV_NATIVE_ENDPOINT,
+    ENV_NATIVE_ISA,
+    ENV_NATIVE_MODEL_DIR,
+    NATIVE_ISA_CHOICES,
+    NativeDaemonError,
+)
 from ..project.project import EMBEDDINGS, REVIEW, Project
 from .calibrate import VARIANTS, calibrate, default_variants, report
 from .db_store import EmbeddingDB, ModelMismatchError, load_database
 from .dedupe import find_cross_pairs, find_duplicate_edges, group_edges, move_to_trash
-from .encoder import CLIPImageEncoder, ImageEncoder, NativeImageEncoder, default_model_id, default_seq_len, precision_choices
+from .encoder import (
+    ImageEncoder,
+    NativeImageEncoder,
+    NativeLocalImageEncoder,
+    default_model_id,
+    default_seq_len,
+    precision_choices,
+)
 from .encoding_pipeline import update_database
 from .keeping import PolicyError, load_policies
 from .pixel_check import PixelVerdict, check_pairs, default_buffer_mib
@@ -30,7 +42,38 @@ from .similarity import DistanceIndex, default_euclidean_distance_threshold, euc
 
 logger = logging.getLogger(__name__)
 
-default_device = "cuda" if torch.cuda.is_available() else "cpu"
+
+def __getattr__(name: str):
+    if name == "CLIPImageEncoder":
+        from .encoder import CLIPImageEncoder
+
+        return CLIPImageEncoder
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve_device(device: str | None, *, native_model_dir: str | None = None, native_endpoint: str | None = None) -> str:
+    if device is not None:
+        return device
+    if native_model_dir or native_endpoint:
+        return "cpu"
+    import torch
+
+    torch.set_float32_matmul_precision("highest")  # distance math must not silently use TF32
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _resolve_batch_size(
+    batch_size: int | None,
+    device: str,
+    *,
+    native_model_dir: str | None = None,
+    native_endpoint: str | None = None,
+) -> int:
+    if batch_size is not None:
+        return batch_size
+    if not native_model_dir and not native_endpoint and device.startswith("cuda"):
+        return 16
+    return 4
 
 
 # -- shared options --------------------------------------------------------------------------------------------------
@@ -53,7 +96,12 @@ model_options = _options(
         show_default=True,
         help="The image tower: the SigLIP2 so400m NaFlex checkpoint by name, or the path of a clip-train export file.",
     ),
-    click.option("--device", "-c", default=default_device, show_default=True, help="Device to run the model and the matching on."),
+    click.option(
+        "--device",
+        "-c",
+        default=None,
+        help="Device to run the model and the matching on (default: cpu for native backends, otherwise cuda when available else cpu).",
+    ),
     click.option(
         "--compile",
         "compile_",
@@ -68,6 +116,22 @@ model_options = _options(
         help="Patch budget per image (16x16 patches, aspect ratio kept). 1024 matches a 512px fixed model in speed and VRAM; part of the model identity a DB is bound to.",
     ),
     click.option(
+        "--native-model-dir",
+        type=click.Path(exists=True, file_okay=False),
+        default=None,
+        envvar=ENV_NATIVE_MODEL_DIR,
+        help="Encode images in-process with picurate_native using a packed SigLIP2 model directory "
+        f"(also ${ENV_NATIVE_MODEL_DIR}). Binds embeddings.sqlite to :native-fp32 or :native-w8a8.",
+    ),
+    click.option(
+        "--native-isa",
+        type=click.Choice(NATIVE_ISA_CHOICES, case_sensitive=False),
+        default="auto",
+        show_default=True,
+        envvar=ENV_NATIVE_ISA,
+        help=f"SIMD ISA for --native-model-dir (also ${ENV_NATIVE_ISA}).",
+    ),
+    click.option(
         "--native-endpoint",
         default=None,
         envvar=ENV_NATIVE_ENDPOINT,
@@ -78,7 +142,11 @@ model_options = _options(
 
 update_options = _options(
     click.option(
-        "--batch-size", "-b", type=int, default=4, show_default=True, help="Images per model forward pass; raise if VRAM allows."
+        "--batch-size",
+        "-b",
+        type=click.IntRange(1),
+        default=None,
+        help="Images per model forward pass (default: 16 on CUDA, 4 on CPU / native).",
     ),
     click.option(
         "--workers",
@@ -154,9 +222,26 @@ def _encoder(
     *,
     compile_: bool = False,
     seq_len: int = default_seq_len,
+    native_model_dir: str | None = None,
+    native_isa: str = "auto",
     native_endpoint: str | None = None,
 ) -> Generator[ImageEncoder, None, None]:
-    if native_endpoint:
+    if native_model_dir and native_endpoint:
+        raise click.ClickException("Specify only one of --native-model-dir or --native-endpoint, not both.")
+    if native_model_dir:
+        if model_id != default_model_id:
+            raise click.ClickException(
+                "--native-model-dir uses the packed SigLIP2 directory and cannot be combined with a custom --model-id."
+            )
+        if dtype is not None:
+            raise click.ClickException(
+                "--dtype does not apply with --native-model-dir (precision is fixed by the model directory)."
+            )
+        try:
+            encoder: ImageEncoder = NativeLocalImageEncoder(native_model_dir, seq_len=seq_len, ram=True, isa=native_isa)
+        except (ValueError, RuntimeError) as e:
+            raise click.ClickException(str(e)) from e
+    elif native_endpoint:
         if model_id != default_model_id:
             raise click.ClickException(
                 "--native-endpoint uses the daemon's loaded SigLIP2 model and cannot be combined with a custom --model-id."
@@ -164,11 +249,16 @@ def _encoder(
         if dtype is not None:
             raise click.ClickException("--dtype does not apply with --native-endpoint (precision is fixed by the daemon).")
         try:
-            encoder: ImageEncoder = NativeImageEncoder(native_endpoint, seq_len=seq_len)
+            encoder = NativeImageEncoder(native_endpoint, seq_len=seq_len)
         except (ValueError, NativeDaemonError) as e:
             raise click.ClickException(str(e)) from e
     else:
-        encoder = CLIPImageEncoder(model_id=model_id, device=device, dtype=dtype, compile=compile_, seq_len=seq_len)
+        import sys
+
+        cls = globals().get("CLIPImageEncoder") or __getattr__("CLIPImageEncoder")
+        if "torch" in sys.modules:
+            sys.modules["torch"].set_float32_matmul_precision("highest")
+        encoder = cls(model_id=model_id, device=device, dtype=dtype, compile=compile_, seq_len=seq_len)
     try:
         yield encoder
     finally:
@@ -319,7 +409,6 @@ def _policy(name: str, config: str | None):
 def cli(verbose: bool) -> None:
     """Image deduplication by CLIP embedding similarity, on a project (see picurate-project)."""
     setup_logging(verbose)
-    torch.set_float32_matmul_precision("highest")  # distance math must not silently use TF32
 
 
 @cli.command()
@@ -347,11 +436,13 @@ def cli(verbose: bool) -> None:
 def dedupe(
     project_dir: str,
     model_id: str,
-    device: str,
+    device: str | None,
     compile_: bool,
     seq_len: int,
+    native_model_dir: str | None,
+    native_isa: str,
     native_endpoint: str | None,
-    batch_size: int,
+    batch_size: int | None,
     workers: int | None,
     force_update: bool,
     skip_update: bool,
@@ -371,6 +462,8 @@ def dedupe(
     keep count as excluded: the editor does not export them. Nothing is moved here. Images a person excluded take no part; run 'picurate-project sync' first to
     pick up new files. Needs picurate-curate to be closed.
     """
+    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
     policy = _policy(keeping_logic, keeping_config)  # validate before spending time on encoding
     if review_threshold is None:
         review_threshold = threshold
@@ -382,7 +475,15 @@ def dedupe(
     if review_path.exists():
         _review(review_path).close()  # refuse another schema version before encoding
     if not skip_update:
-        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
+        with _encoder(
+            model_id,
+            device,
+            compile_=compile_,
+            seq_len=seq_len,
+            native_model_dir=native_model_dir,
+            native_isa=native_isa,
+            native_endpoint=native_endpoint,
+        ) as encoder:
             _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
     _lock_review(project)
     roots, items = _scope(project)
@@ -492,11 +593,13 @@ def dedupe_import(
     dry_run: bool,
     include_hidden: bool,
     model_id: str,
-    device: str,
+    device: str | None,
     compile_: bool,
     seq_len: int,
+    native_model_dir: str | None,
+    native_isa: str,
     native_endpoint: str | None,
-    batch_size: int,
+    batch_size: int | None,
     workers: int | None,
     force_update: bool,
     skip_update: bool,
@@ -509,11 +612,21 @@ def dedupe_import(
     The project's images that are excluded (by a person or as duplicates) do not count. Duplicates within the import
     directory are not looked for. The project's embeddings are brought up to date first unless --skip-update.
     """
+    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
     project = _project(project_dir)
     with contextlib.ExitStack() as stack:
         if import_db is None:
             import_db = str(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="picurate-import-"))) / "import.sqlite")
-        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
+        with _encoder(
+            model_id,
+            device,
+            compile_=compile_,
+            seq_len=seq_len,
+            native_model_dir=native_model_dir,
+            native_isa=native_isa,
+            native_endpoint=native_endpoint,
+        ) as encoder:
             if not skip_update:
                 _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
             _update_dir(encoder, import_image_dir, import_db, include_hidden=include_hidden, batch_size=batch_size, workers=workers)
@@ -578,20 +691,32 @@ def dedupe_import(
 def update_db(
     project_dir: str,
     model_id: str,
-    device: str,
+    device: str | None,
     compile_: bool,
     seq_len: int,
+    native_model_dir: str | None,
+    native_isa: str,
     native_endpoint: str | None,
-    batch_size: int,
+    batch_size: int | None,
     workers: int | None,
     force_update: bool,
     skip_update: bool,
     reuse_from: str | None,
 ) -> None:
     """Only (re)encode the project's images into its embedding database, without matching."""
+    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
     project = _project(project_dir)
     if not skip_update:
-        with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
+        with _encoder(
+            model_id,
+            device,
+            compile_=compile_,
+            seq_len=seq_len,
+            native_model_dir=native_model_dir,
+            native_isa=native_isa,
+            native_endpoint=native_endpoint,
+        ) as encoder:
             _update_project(
                 encoder, project, force_update=force_update, batch_size=batch_size, workers=workers, reuse_from=reuse_from
             )
@@ -610,9 +735,11 @@ def update_db(
 @click.argument("image_paths", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
 def encode_test(
     model_id: str,
-    device: str,
+    device: str | None,
     compile_: bool,
     seq_len: int,
+    native_model_dir: str | None,
+    native_isa: str,
     native_endpoint: str | None,
     dtype: str | None,
     image_paths: tuple[str, ...],
@@ -620,7 +747,17 @@ def encode_test(
     """Encode a few images and print their pairwise distance matrix (for picking a threshold)."""
     import PIL.Image
 
-    with _encoder(model_id, device, dtype, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
+    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    with _encoder(
+        model_id,
+        device,
+        dtype,
+        compile_=compile_,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    ) as encoder:
         images = []
         for p in image_paths:
             try:
@@ -697,11 +834,13 @@ def review_status(project_dir: str) -> None:
 def calibrate_cmd(
     project_dir: str,
     model_id: str,
-    device: str,
+    device: str | None,
     compile_: bool,
     seq_len: int,
+    native_model_dir: str | None,
+    native_isa: str,
     native_endpoint: str | None,
-    batch_size: int,
+    batch_size: int | None,
     workers: int | None,
     force_update: bool,
     skip_update: bool,
@@ -715,13 +854,23 @@ def calibrate_cmd(
     Samples images of the project at PROJECT_DIR from its embedding database, synthesizes variants (JPEG re-save, downscale, ...) and prints histograms of
     their distance to the stored embedding next to the distance to the nearest different image.
     """
+    device = _resolve_device(device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
+    batch_size = _resolve_batch_size(batch_size, device, native_model_dir=native_model_dir, native_endpoint=native_endpoint)
     variant_names = [v.strip() for v in variants.split(",") if v.strip()]
     unknown = [v for v in variant_names if v not in VARIANTS]
     if unknown:
         raise click.ClickException(f"Unknown variants {', '.join(unknown)}; available: {', '.join(VARIANTS)}")
     project = _project(project_dir)
     db = _embeddings(project)
-    with _encoder(model_id, device, compile_=compile_, seq_len=seq_len, native_endpoint=native_endpoint) as encoder:
+    with _encoder(
+        model_id,
+        device,
+        compile_=compile_,
+        seq_len=seq_len,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+    ) as encoder:
         if not skip_update:
             _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
         with EmbeddingDB(db) as store:

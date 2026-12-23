@@ -1,14 +1,19 @@
-"""Runs the tagger on batches of preprocessed images, asynchronously, for ``encoding_pipeline.run_pipeline``."""
+"""Runs the tagger on batches of preprocessed images, asynchronously, for ``encoding_pipeline.run_pipeline`` or the
+fast ``picurate_native`` ``uint8`` pinned-memory prefetcher."""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+import os
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+import PIL.Image
 import torch
 
+from ..common.images import ImageRecord, Item, Roots
 from .model import TaggerPreprocess, default_repo_id, load_model, model_identity
 
 logger = logging.getLogger(__name__)
@@ -16,11 +21,20 @@ logger = logging.getLogger(__name__)
 PRECISIONS = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 
+def _load_native_module() -> Any | None:
+    try:
+        import picurate_native
+
+        return picurate_native
+    except ImportError:
+        return None
+
+
 @dataclass(slots=True)
 class PendingProbs:
     out: torch.Tensor
     n: int
-    host: torch.Tensor  # pinned staging buffer, kept alive until the copy has run
+    host: torch.Tensor | None  # pinned staging buffer, kept alive until the copy has run
 
 
 class Tagger:
@@ -29,8 +43,9 @@ class Tagger:
     ``dtype`` defaults to fp16 on CUDA (probabilities within ~1e-3 of fp32) and fp32 elsewhere.
 
     ``compile=True`` compiles for one static input shape, and every batch, the last one included, is padded to
-    ``batch_size`` so it never recompiles. Measured on an RTX 4080 SUPER, fp16, batch 4: 9.7 img/s eager, 14.4 img/s
-    compiled static, 12.7 img/s with ``dynamic=True``; max-autotune adds nothing for a 90 s warm-up.
+    ``batch_size`` so it never recompiles. When ``picurate_native`` is installed, ``encode_candidates`` runs Rust's
+    multi-threaded white-composited letterbox prefetcher directly into a double-buffered ``pin_memory=True`` ``uint8``
+    ring transferred on a dedicated CUDA ``h2d_stream`` and normalized on the GPU.
     """
 
     def __init__(
@@ -85,6 +100,136 @@ class Tagger:
 
     def collect(self, pending: PendingProbs) -> np.ndarray:
         return pending.out.cpu().numpy()
+
+    @torch.inference_mode()
+    def encode_candidates(
+        self,
+        roots: Roots,
+        candidates: Sequence[Item],
+        finish_batch: Callable[[list[ImageRecord], PendingProbs], object],
+        *,
+        batch_size: int,
+        workers: int | None = None,
+        progress: Callable[[int], object] | None = None,
+    ) -> int | None:
+        """Fast GIL-free Rust white-composited letterbox prefetcher into a double-buffered pinned ``uint8`` ring.
+
+        Returns the number of finished images, or ``None`` when ``picurate_native`` is unavailable.
+        """
+        native = _load_native_module()
+        if native is None:
+            return None
+        if not candidates:
+            return 0
+
+        is_cuda = self.device.startswith("cuda")
+        paths = [item.file(roots) for item in candidates]
+        s = self.image_size
+        prefetcher = native.TaggerBatchPrefetcher(
+            paths,
+            image_size=s,
+            batch_size=batch_size,
+            decode_threads=workers or 0,
+            io_threads=1,
+            prefetch_batches=3,
+        )
+
+        ring_rows = max(batch_size, self.batch_size)
+        chw_ring = [torch.zeros((ring_rows, 3, s, s), dtype=torch.uint8, pin_memory=is_cuda) for _ in range(2)]
+        h2d_stream = torch.cuda.Stream(device=self.device) if is_cuda else None
+        h2d_done = [torch.cuda.Event() for _ in range(2)] if is_cuda else None
+
+        done_total = 0
+        in_flight: tuple[list[ImageRecord], PendingProbs] | None = None
+        fallback_queue: list[tuple[Item, str, float, int, bytes]] = []
+        slot = 0
+
+        def drain_in_flight() -> None:
+            nonlocal in_flight, done_total
+            if in_flight is None:
+                return
+            recs, pending = in_flight
+            in_flight = None
+            finish_batch(recs, pending)
+            done_total += len(recs)
+
+        while True:
+            if is_cuda and h2d_done is not None:
+                h2d_done[slot].synchronize()
+            fetched = prefetcher.next_into(chw_ring[slot].numpy())
+            if fetched is None:
+                break
+            metas, n, failures = fetched
+
+            for kind, idx, mtime, size, b3, msg in failures:
+                if kind == "io":
+                    logger.warning("Skipping %s: %s", paths[idx], msg)
+                    if progress is not None:
+                        progress(1)
+                else:
+                    fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
+
+            if n > 0:
+                records = [
+                    ImageRecord(
+                        candidates[idx].path,
+                        mtime,
+                        size,
+                        w,
+                        h,
+                        fmt,
+                        candidates[idx].source_id,
+                        candidates[idx].id,
+                        b3,
+                    )
+                    for idx, mtime, size, w, h, fmt, b3 in metas
+                ]
+                rows = max(n, self.batch_size) if self.compiled else n
+                if n < rows:
+                    chw_ring[slot][n:rows].zero_()
+                if is_cuda and h2d_stream is not None and h2d_done is not None:
+                    with torch.cuda.stream(h2d_stream):
+                        dev_u8 = chw_ring[slot][:rows].to(self.device, non_blocking=True)
+                        h2d_done[slot].record(h2d_stream)
+                    torch.cuda.current_stream(self.device).wait_event(h2d_done[slot])
+                else:
+                    dev_u8 = chw_ring[slot][:rows]
+                x = dev_u8.to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
+                out = self._forward(x)[:n].float().sigmoid()
+                drain_in_flight()
+                in_flight = (records, PendingProbs(out, n, None))
+                if progress is not None:
+                    progress(n)
+                slot ^= 1
+
+        drain_in_flight()
+
+        if fallback_queue:
+            prep = self.get_preprocessor()
+            fb_records: list[ImageRecord] = []
+            fb_arrays: list[np.ndarray] = []
+            for item, fpath, mtime, size, b3 in fallback_queue:
+                try:
+                    with PIL.Image.open(fpath) as img:
+                        fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
+                        w, h = img.size
+                        arr = prep(img)
+                    fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
+                    fb_arrays.append(arr)
+                    if len(fb_arrays) >= batch_size:
+                        finish_batch(fb_records, self.submit(fb_arrays))
+                        done_total += len(fb_records)
+                        fb_records.clear()
+                        fb_arrays.clear()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Skipping %s: %s", fpath, exc)
+                if progress is not None:
+                    progress(1)
+            if fb_arrays:
+                finish_batch(fb_records, self.submit(fb_arrays))
+                done_total += len(fb_records)
+
+        return done_total
 
     def close(self) -> None:
         del self._forward

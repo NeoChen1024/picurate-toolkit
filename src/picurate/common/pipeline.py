@@ -11,13 +11,13 @@ import logging
 import multiprocessing as mp
 import os
 import signal
+import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from typing import TypeVar
 
 import PIL.Image
-import torch
 from blake3 import blake3
 
 from .images import ImageRecord, Item, Roots
@@ -75,7 +75,9 @@ def _sigint_ignored() -> Iterator[None]:
 
 
 def _init_worker() -> None:
-    torch.set_num_threads(1)
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        torch_mod.set_num_threads(1)
     # Ctrl-C is the main process's to handle (it cancels the queue and stops cleanly); without this every worker
     # would also die with its own KeyboardInterrupt traceback.
     signal.signal(signal.SIGINT, signal.SIG_IGN)

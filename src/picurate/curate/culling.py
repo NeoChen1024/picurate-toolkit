@@ -41,12 +41,11 @@ from PySide6.QtWidgets import (
 
 from ..common.native_client import (
     ENV_NATIVE_ENDPOINT,
+    ENV_NATIVE_MODEL_DIR,
     SIGLIP_API_MODEL,
-    NativeDaemonClient,
-    base_tower_name,
-    is_native_model_id,
 )
-from ..common.siglip_text import IMAGE_TOWER
+from ..common.native_client import SIGLIP_IMAGE_TOWER as IMAGE_TOWER
+from ..common.native_client import NativeDaemonClient, base_tower_name, is_native_model_id
 from ..dedupe.db_store import ModelMismatchError
 from ..project.captions import TAGS
 from ..project.project import EMBEDDINGS, Project
@@ -97,15 +96,27 @@ class Criterion:
 
 class QueryEncoders:
     """The models that turn query texts and external example images into embeddings, loaded on first use (on the GPU
-    when there is one, or routed to ``picurate-cpu serve`` when ``native_endpoint`` is given). Used from one worker
-    thread."""
+    when there is one, in-process via ``picurate_native`` mmap when ``native_model_dir`` is given, or routed to
+    ``picurate-cpu serve`` when ``native_endpoint`` is given). Used from one worker thread."""
 
-    def __init__(self, model_id: str, *, native_endpoint: str | None = None):
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        native_model_dir: str | None = None,
+        native_isa: str = "auto",
+        native_endpoint: str | None = None,
+    ):
+        if native_model_dir and native_endpoint:
+            raise ValueError("Specify only one of native_model_dir or native_endpoint")
         self.model_id = model_id
+        self.native_model_dir = native_model_dir
+        self.native_isa = native_isa
         self.native_endpoint = native_endpoint
         self.text = None
         self.image = None
         self._native: NativeDaemonClient | None = None
+        self._local_native = None
 
     @property
     def device(self) -> str:
@@ -119,7 +130,31 @@ class QueryEncoders:
             self._native = NativeDaemonClient(self.native_endpoint)
         return self._native
 
+    def _local_encoder(self, *, require_image: bool):
+        if self._local_native is None:
+            assert self.native_model_dir is not None
+            import picurate_native
+
+            _, _, seq_str = self.model_id.partition("@")
+            seq_len = int(seq_str) if seq_str else 1024
+            engine = picurate_native.NativeSiglip2(self.native_model_dir, seq_len=seq_len, ram=False, isa=self.native_isa)
+            if is_native_model_id(self.model_id):
+                if engine.model_id != self.model_id:
+                    raise ModelMismatchError(
+                        f"The native model directory identifies as {engine.model_id}, the database as {self.model_id}"
+                    )
+            elif base_tower_name(self.model_id) != IMAGE_TOWER:
+                raise ModelMismatchError(f"The native model directory serves {IMAGE_TOWER}, the database uses {self.model_id}")
+            self._local_native = engine
+        if require_image and not self._local_native.image_supported:
+            raise ModelMismatchError(
+                f"Native model directory {self.native_model_dir} is text-only; external example images need full SigLIP2 weights"
+            )
+        return self._local_native
+
     def encode_text(self, text: str) -> np.ndarray:
+        if self.native_model_dir:
+            return self._local_encoder(require_image=False).encode_texts([text], normalize=False)[0]
         if self.native_endpoint:
             return self._client().encode_texts([text], model=SIGLIP_API_MODEL, normalize=False)[0]
         if self.text is None:
@@ -132,6 +167,10 @@ class QueryEncoders:
         return self.text.encode([text])[0].numpy()
 
     def encode_image(self, path: str) -> np.ndarray:
+        if self.native_model_dir:
+            engine = self._local_encoder(require_image=True)
+            rgb = load_image(path).convert("RGB")
+            return engine.encode_rgb_images([(rgb.width, rgb.height, rgb.tobytes())], normalize=False)[0]
         if self.native_endpoint:
             if self.image is None:
                 from ..dedupe.encoder import NativeImageEncoder
@@ -153,8 +192,9 @@ class QueryEncoders:
 
         if is_native_model_id(self.model_id):
             raise ModelMismatchError(
-                f"Database {self.model_id} was encoded with picurate-cpu; pass --native-endpoint "
-                f"(or set {ENV_NATIVE_ENDPOINT}) to encode external example images with the matching daemon"
+                f"Database {self.model_id} was encoded with picurate-cpu; pass --native-model-dir "
+                f"(or set {ENV_NATIVE_MODEL_DIR}) or --native-endpoint (or set {ENV_NATIVE_ENDPOINT}) "
+                "to encode external example images with the matching native backend"
             )
         if self.image is None:
             from ..dedupe.encoder import CLIPImageEncoder
@@ -174,6 +214,7 @@ class QueryEncoders:
         if self._native is not None:
             self._native.close()
             self._native = None
+        self._local_native = None
 
 
 class GridModel(QAbstractListModel):
@@ -256,9 +297,18 @@ class GridDelegate(QStyledItemDelegate):
 class CullingTab(QWidget):
     """Culling for one project. Writes human exclusion decisions, holding the project lock only while it does."""
 
-    def __init__(self, project: Project, *, native_endpoint: str | None = None):
+    def __init__(
+        self,
+        project: Project,
+        *,
+        native_model_dir: str | None = None,
+        native_isa: str = "auto",
+        native_endpoint: str | None = None,
+    ):
         super().__init__()
         self.project = project
+        self.native_model_dir = native_model_dir
+        self.native_isa = native_isa
         self.native_endpoint = native_endpoint
         self.loaded = False
         self.loading = False
@@ -502,7 +552,12 @@ class CullingTab(QWidget):
         self._set_states(result["states"])
         self.index = result["index"]
         if self.index is not None:
-            self.encoders = QueryEncoders(self.index.model_id, native_endpoint=self.native_endpoint)
+            self.encoders = QueryEncoders(
+                self.index.model_id,
+                native_model_dir=self.native_model_dir,
+                native_isa=self.native_isa,
+                native_endpoint=self.native_endpoint,
+            )
         if result["tags"] is not None:
             names, self.tag_thresholds, self.tag_floor, tagged = result["tags"]
             self.tag_ids = {name: t for t, name in enumerate(names)}

@@ -20,6 +20,8 @@ class CurateWindow(QMainWindow):
         *,
         policies: dict[str, Policy] | None = None,
         prefetch: int = 3,
+        native_model_dir: str | None = None,
+        native_isa: str = "auto",
         native_endpoint: str | None = None,
     ):
         super().__init__()
@@ -44,7 +46,12 @@ class CurateWindow(QMainWindow):
             label = QLabel(f"No duplicate groups yet: run  picurate-dedupe dedupe {self.project.directory}")
             label.setMargin(24)
             self.tabs.addTab(label, "Duplicates")
-        self.culling = CullingTab(self.project, native_endpoint=native_endpoint)
+        self.culling = CullingTab(
+            self.project,
+            native_model_dir=native_model_dir,
+            native_isa=native_isa,
+            native_endpoint=native_endpoint,
+        )
         self.tabs.addTab(self.culling, "Culling")
         self.tabs.currentChanged.connect(lambda _: self.tabs.currentWidget() is self.culling and self.culling.activate())
 

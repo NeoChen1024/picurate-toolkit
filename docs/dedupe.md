@@ -98,19 +98,24 @@ keeps, and is never re-derived: a human decision is only replaced by another one
   database requires `-f, --force-update`, which re-encodes everything.
 * `--seq-len` (default `1024`): the patch budget per image (at most this many 16x16 patches, aspect ratio kept).
   1024 costs the same as a 512px fixed model; lower it on small GPUs. Part of the database binding.
+* `--native-model-dir` (or `$PICURATE_NATIVE_MODEL_DIR`) and `--native-isa` (or `$PICURATE_NATIVE_ISA`, default `auto`):
+  encode images in-process with the optional [`picurate_native`](cpu-engine.md#in-process-python-extension-picurate_native)
+  Rust extension using a packed SigLIP2 directory, without importing PyTorch. Binds `embeddings.sqlite` to the same
+  precision-qualified ID as `--native-endpoint` (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
+  `...:native-w8a8@<seq_len>`), so databases are interchangeable between in-process and daemon runs.
 * `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`): encode images through a running
   [`picurate-cpu serve`](cpu-engine.md) daemon over HTTP (`http://127.0.0.1:8000`) or a Unix domain socket
   (`unix:///path/to.sock`). The client requests raw unnormalized vectors (`normalize=false`) and binds
   `embeddings.sqlite` to the daemon's precision (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
   `...:native-w8a8@<seq_len>`), so PyTorch FP16, native FP32, and native W8A8 vectors never mix without
   `--force-update`.
-* `-b, --batch-size`: images per forward pass. The default model is compute bound already at 4.
-* `-j, --workers`: decoder processes (default: one per CPU). On network or spinning storage reads are the
-  bottleneck, so more workers than CPUs helps there.
-* `--compile`: `torch.compile` the transformer blocks with dynamic shapes, about 3 s of warm-up on an RTX 4080-class
-  GPU. Only the blocks are compiled: the position embedding is resampled per patch grid in Python, and compiling the
-  whole tower splits the graph there and recompiles it for every new mix of grids. The gain is small: the fused
-  LayerNorm, GELU and residual kernels save about 4% of GPU time, within noise once decoding and reads are counted.
+* `-b, --batch-size`: images per forward pass (default: `16` on CUDA, `4` on CPU or native).
+* `-j, --workers`: image decoder threads or processes (default: one per CPU). When `picurate_native` is installed, GPU
+  encoding prefetches files sequentially in Rust, decodes and resizes on Rayon threads, and streams `uint8` patches
+  into a double-buffered pinned host ring with on-GPU normalization.
+* `--compile`: `torch.compile` the 27 transformer blocks as one dynamic-shape graph. On CUDA in `fp16` or `bf16`
+  without `flash-attn`, inference automatically packs valid patches and calls PyTorch's built-in variable-length flash
+  attention kernel (`aten._flash_attention_forward`).
 
 FP16 inference is not batch-invariant: the same image encoded in a different batch comes out up to ~0.04 away. That
 is far below the default threshold, but it is why near-identical files are not exactly zero apart.
