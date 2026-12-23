@@ -1,9 +1,8 @@
-"""Convert an official checkpoint into a packed safetensors model directory."""
+"""Convert an official checkpoint into a packed FP32 or GPU-calibrated W8A8 safetensors model directory."""
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import math
 import os
@@ -19,6 +18,13 @@ from _common import (
     EMBEDDINGGEMMA2_REVISION,
     SIGLIP2_REPO,
     SIGLIP2_REVISION,
+)
+from calibrate import (
+    CalibrationResult,
+    QuantizedLinear,
+    calibrate_w8a8,
+    load_calibration_safetensors,
+    save_calibration_safetensors,
 )
 from huggingface_hub import hf_hub_download
 from safetensors import safe_open
@@ -38,39 +44,6 @@ _NON_LINEAR_2D = frozenset(
 )
 
 
-def _load_quant_map(path: Path, model_name: str) -> dict[str, np.ndarray]:
-    with open(path, encoding="utf-8") as stream:
-        config = json.load(stream)
-    if config.get("format") != 1 or config.get("scheme") != "w8a8_smooth_vnni":
-        raise SystemExit(f"{path}: unsupported quantization config format/scheme")
-    config_model = config.get("model")
-    base_model = model_name.removesuffix("_text")
-    if config_model not in (None, model_name, base_model):
-        raise SystemExit(f"{path}: config is for {config_model!r}, not {model_name!r}")
-    result: dict[str, np.ndarray] = {}
-    for group in config.get("groups", []):
-        if not group.get("quantized", True):
-            continue
-        encoded = group.get("smooth_inv_f32_b64")
-        if encoded is not None:
-            raw = base64.b64decode(encoded)
-            if len(raw) % 4 != 0:
-                raise SystemExit(f"{path}: group {group.get('name')!r} has malformed smooth_inv_f32_b64")
-            array = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
-        else:
-            smooth = group.get("smooth_inv")
-            if smooth is None:
-                raise SystemExit(f"{path}: group {group.get('name')!r} is missing smooth_inv_f32_b64")
-            array = np.asarray(smooth, dtype=np.float32)
-        if array.ndim != 1 or not np.all(np.isfinite(array)) or np.any(array <= 0):
-            raise SystemExit(f"{path}: group {group.get('name')!r} has invalid smooth_inv")
-        for tensor_name in group.get("tensors", []):
-            if tensor_name in result:
-                raise SystemExit(f"{path}: tensor {tensor_name!r} appears in multiple groups")
-            result[tensor_name] = array
-    return result
-
-
 def _pack_fp32_weight(tensor: torch.Tensor) -> np.ndarray:
     if tensor.ndim != 2:
         raise SystemExit("packed FP32 linear weights must be 2-D")
@@ -83,29 +56,28 @@ def _pack_fp32_weight(tensor: torch.Tensor) -> np.ndarray:
     return panels.numpy().astype("<f4", copy=False)
 
 
-def _quantize_weight(tensor: torch.Tensor, smooth_inv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    if tensor.ndim != 2:
+def _pack_quantized_linear(
+    ql: QuantizedLinear,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    q_w = np.asarray(ql.q_weight, dtype=np.int8)
+    if q_w.ndim != 2:
         raise SystemExit("quantized linear weights must be 2-D")
-    weight = tensor.detach().to(device="cpu", dtype=torch.float32)
-    out_dim, in_dim = weight.shape
+    out_dim, in_dim = q_w.shape
     if out_dim % 16 != 0 or in_dim % 4 != 0:
-        raise SystemExit(f"INT8 packed shape {list(weight.shape)} must have out%16==0 and in%4==0")
-    if smooth_inv.shape != (in_dim,):
-        raise SystemExit(f"smooth_inv length {smooth_inv.shape} does not match in_dim {in_dim}")
-    smooth_inv_t = torch.from_numpy(smooth_inv.astype(np.float32, copy=False))
-    scaled = weight / smooth_inv_t
-    scale_w = scaled.abs().amax(dim=1).clamp_min(1e-8) / 127.0
-    q_w = torch.clamp(torch.round(scaled / scale_w[:, None]), -127, 127).to(torch.int8)
-    colsum = q_w.to(torch.int32).sum(dim=1).to(torch.float32)
+        raise SystemExit(f"INT8 packed shape {list(q_w.shape)} must have out%16==0 and in%4==0")
+    scale_w = np.ascontiguousarray(ql.weight_scale, dtype="<f4")
+    if scale_w.shape != (out_dim,):
+        raise SystemExit(f"weight_scale shape {scale_w.shape} != ({out_dim},)")
+    colsum = q_w.astype(np.int32).sum(axis=1).astype("<f4", copy=False)
     # Packed panel layout: [out/16, in/4, 16 output cols, 4 k bytes], shared by AVX2 and AVX512-VNNI.
     panels = q_w.reshape(out_dim // 16, 16, in_dim // 4, 4)
-    packed = panels.permute(0, 2, 1, 3).contiguous().numpy().astype(np.int8, copy=False)
-    return (
-        packed,
-        scale_w.numpy().astype("<f4", copy=False),
-        colsum.numpy().astype("<f4", copy=False),
-        smooth_inv.astype("<f4", copy=False),
-    )
+    packed = np.ascontiguousarray(panels.transpose(0, 2, 1, 3), dtype=np.int8)
+    smooth_inv = None
+    if ql.smooth_inv is not None:
+        smooth_inv = np.ascontiguousarray(ql.smooth_inv, dtype="<f4")
+        if smooth_inv.shape != (in_dim,):
+            raise SystemExit(f"smooth_inv shape {smooth_inv.shape} != ({in_dim},)")
+    return packed, scale_w, np.ascontiguousarray(colsum, dtype="<f4"), smooth_inv
 
 
 def _siglip2_text_config(raw: dict) -> dict:
@@ -205,10 +177,11 @@ def _write_model_dir(
     checkpoint: Any,
     keys: list[str],
     tokenizer_path: Path,
-    quant_map: dict[str, np.ndarray] | None = None,
+    calib: CalibrationResult | None = None,
 ) -> None:
-    quant_map = quant_map or {}
-    has_quant = any(name in quant_map for name in keys)
+    quant_tensors = calib.quant_tensors if calib is not None else {}
+    norm_overrides = calib.norm_overrides if calib is not None else {}
+    has_quant = any(name in quant_tensors for name in keys)
     precision = "w8a8" if has_quant else "fp32"
 
     raw_specs: list[dict[str, Any]] = []
@@ -219,12 +192,13 @@ def _write_model_dir(
             raise SystemExit(f"{name}: unsupported checkpoint dtype {dtype}")
         shape = list(view.get_shape())
         is_linear = len(shape) == 2 and name not in _NON_LINEAR_2D
-        if is_linear and name in quant_map:
+        if is_linear and name in quant_tensors:
             out_dim, in_dim = shape
+            ql = quant_tensors[name]
+            if ql.q_weight.shape != (out_dim, in_dim):
+                raise SystemExit(f"{name}: quantized shape {ql.q_weight.shape} != {(out_dim, in_dim)}")
             if out_dim % 16 != 0 or in_dim % 4 != 0:
                 raise SystemExit(f"{name}: INT8 packed shape must have out%16==0 and in%4==0")
-            if quant_map[name].shape != (in_dim,):
-                raise SystemExit(f"{name}: smooth_inv length does not match in_dim {in_dim}")
             raw_specs.extend(
                 [
                     {
@@ -251,6 +225,10 @@ def _write_model_dir(
                         "dtype": "F32",
                         "bytes": out_dim * 4,
                     },
+                ]
+            )
+            if ql.smooth_inv is not None:
+                raw_specs.append(
                     {
                         "name": f"{name}.smooth_inv",
                         "source": name,
@@ -258,9 +236,8 @@ def _write_model_dir(
                         "shape": [in_dim],
                         "dtype": "F32",
                         "bytes": in_dim * 4,
-                    },
-                ]
-            )
+                    }
+                )
         elif is_linear:
             out_dim, in_dim = shape
             if out_dim % 16 != 0:
@@ -281,7 +258,7 @@ def _write_model_dir(
                 {
                     "name": name,
                     "source": name,
-                    "kind": "raw_f32",
+                    "kind": "norm_override" if name in norm_overrides else "raw_f32",
                     "shape": shape,
                     "dtype": "F32",
                     "bytes": elements * 4,
@@ -345,24 +322,29 @@ def _write_model_dir(
             stream.write(struct.pack("<Q", len(header_bytes)))
             stream.write(header_bytes)
             cached_source: str | None = None
-            cached_quant: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+            cached_quant: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None = None
             for spec in raw_specs:
                 assert stream.tell() == data_start + spec["offset"]
                 source = spec["source"]
                 kind = spec["kind"]
                 if kind in ("int8_packed", "weight_scale", "weight_colsum", "smooth_inv"):
                     if cached_source != source or cached_quant is None:
-                        cached_quant = _quantize_weight(checkpoint.get_tensor(source), quant_map[source])
+                        cached_quant = _pack_quantized_linear(quant_tensors[source])
                         cached_source = source
                     packed, scale_w, colsum, smooth_inv = cached_quant
-                    array = {
-                        "int8_packed": packed,
-                        "weight_scale": scale_w,
-                        "weight_colsum": colsum,
-                        "smooth_inv": smooth_inv,
-                    }[kind]
+                    if kind == "smooth_inv":
+                        assert smooth_inv is not None
+                        array = smooth_inv
+                    else:
+                        array = {
+                            "int8_packed": packed,
+                            "weight_scale": scale_w,
+                            "weight_colsum": colsum,
+                        }[kind]
                 elif kind == "fp32_packed":
                     array = _pack_fp32_weight(checkpoint.get_tensor(source))
+                elif kind == "norm_override":
+                    array = np.ascontiguousarray(norm_overrides[source], dtype="<f4")
                 else:
                     tensor = checkpoint.get_tensor(source)
                     if tensor.dtype != torch.float32:
@@ -401,7 +383,7 @@ def _pack_common(
     out_dir: Path,
     repo: str,
     revision: str,
-    quant_config: Path | None,
+    calib: CalibrationResult | None,
 ) -> None:
     config_path = Path(hf_hub_download(repo, "config.json", revision=revision))
     model_path = Path(hf_hub_download(repo, "model.safetensors", revision=revision))
@@ -437,9 +419,8 @@ def _pack_common(
         if has_logit_extra:
             for field in ("logit_scale", "logit_bias"):
                 extra[field] = float(checkpoint.get_tensor(field).reshape(-1)[0].item())
-        quant_map = _load_quant_map(quant_config, model_name) if quant_config else None
-        if quant_map:
-            extra["quantization"] = {"scheme": "w8a8_smooth"}
+        if calib is not None:
+            extra["quantization"] = calib.report
         _write_model_dir(
             out_dir,
             model_name=model_name,
@@ -450,7 +431,7 @@ def _pack_common(
             checkpoint=checkpoint,
             keys=keys,
             tokenizer_path=tokenizer_path,
-            quant_map=quant_map,
+            calib=calib,
         )
 
 
@@ -465,14 +446,49 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--repo", default=None)
     parser.add_argument("--revision", default=None)
-    parser.add_argument("--quant-config", type=Path, default=None)
+    parser.add_argument("--quantize", choices=("none", "w8a8"), default="none")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--calib-images", type=int, default=96)
+    parser.add_argument("--val-images", type=int, default=32)
+    parser.add_argument("--calib-texts", type=int, default=128)
+    parser.add_argument("--val-texts", type=int, default=32)
+    parser.add_argument("--calib-image-dir", type=Path, default=None)
+    parser.add_argument("--no-gptq", action="store_true")
+    parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument("--no-fold-prenorm", action="store_true")
+    parser.add_argument("--load-quant", type=Path, default=None, help="Load binary .safetensors calibration artifact")
+    parser.add_argument("--save-quant", type=Path, default=None, help="Save binary .safetensors calibration artifact")
     args = parser.parse_args()
-    suffix = "-int8" if args.quant_config else ""
+
+    want_w8a8 = args.quantize == "w8a8" or args.load_quant is not None
+    suffix = "-int8" if want_w8a8 else ""
     out = args.out or (root / "models" / f"{args.model}{suffix}")
     is_siglip = args.model.startswith("siglip2")
     repo = args.repo or (SIGLIP2_REPO if is_siglip else EMBEDDINGGEMMA2_REPO)
     revision = args.revision or (SIGLIP2_REVISION if is_siglip else EMBEDDINGGEMMA2_REVISION)
-    _pack_common(args.model, out, repo, revision, args.quant_config)
+
+    calib: CalibrationResult | None = None
+    if args.load_quant is not None:
+        calib = load_calibration_safetensors(args.load_quant, args.model)
+    elif want_w8a8:
+        calib = calibrate_w8a8(
+            args.model,
+            repo=repo,
+            revision=revision,
+            device_str=args.device,
+            num_calib_images=args.calib_images,
+            num_val_images=args.val_images,
+            num_calib_texts=args.calib_texts,
+            num_val_texts=args.val_texts,
+            calib_image_dir=args.calib_image_dir,
+            use_gptq=not args.no_gptq,
+            use_compile=not args.no_compile,
+            fold_prenorm=not args.no_fold_prenorm,
+        )
+        if args.save_quant is not None:
+            save_calibration_safetensors(args.save_quant, calib)
+
+    _pack_common(args.model, out, repo, revision, calib)
 
 
 if __name__ == "__main__":

@@ -102,7 +102,7 @@ Offline weight layouts in `model.safetensors`:
 
 - 2-D embedding and position lookup tables remain row-major `F32`.
 - FP32 linear weights store `<name>.fp32_packed` (`F32`) in 16-column panels `[out_dim / 16, in_dim, 16]`.
-- W8A8 INT8 linear weights store `<name>.int8_packed` (`I8`) in 16-column VNNI panels `[out_dim / 16, in_dim / 4, 16, 4]` alongside `.weight_scale`, `.weight_colsum`, and `.smooth_inv` (`F32`).
+- W8A8 INT8 linear weights store `<name>.int8_packed` (`I8`) in 16-column VNNI panels `[out_dim / 16, in_dim / 4, 16, 4]` alongside `.weight_scale`, `.weight_colsum`, and optional `.smooth_inv` (`F32`).
 
 Both `AVX2` and `AVX512` load the exact same packed `model.safetensors` files with zero runtime repacking. CLI commands map `model.safetensors` read-only via `mmap` by default (`--ram` opts into RAM loading). The HTTP server loads `model.safetensors` into a 2 MiB-aligned anonymous mapping backed by Linux Transparent Huge Pages (`MADV_HUGEPAGE` and `MADV_POPULATE_WRITE`) and drops the file page cache via `POSIX_FADV_DONTNEED`.
 
@@ -135,8 +135,11 @@ Shared execution mechanisms:
 
 ## Quantization
 
-`native/tools/fake_quant.py` calibrates SmoothQuant (`alpha = 0.5`) per projection group and writes frozen configs to `native/quant/{embeddinggemma2,siglip2}.w8a8.json`.
+`native/tools/calibrate.py` runs GPU-accelerated W8A8 calibration in PyTorch with `torch.compile` and feeds `pack_model.py --quantize w8a8` directly without intermediate JSON weight files.
 
+- The calibrator caches pinned Parquet shards from `nlphuji/flickr30k`, `HuggingFaceM4/COCO`, and multilingual `wikimedia/wikipedia` locally. It samples disjoint calibration and holdout sets across those local shards.
+- Each projection group searches SmoothQuant `alpha` over `[0.0, 0.6]` with dead-channel damping, 16-step per-channel weight clipping, and Block-Cholesky GPTQ with a per-row MSE gate.
+- Pre-norm groups (`qkv`, `gate_up`, and `fc1`) fold `smooth_inv` offline into the preceding `RMSNorm` or `LayerNorm` weights, omitting runtime `.smooth_inv` tensors and multiplications.
 - Internal transformer linear groups use symmetric per-output-channel INT8 weights and dynamic per-token INT8 activations.
 - Token embedding tables, EmbeddingGemma 2 patch/vision/output projections, the SigLIP2 text head, and the SigLIP2 MAP pooling head remain FP32.
 - On W8A8 models, attention `QK^T` subtracts the per-head key mean (`smooth_k`), quantizes keys per 16-key panel and queries per row, fuses online-softmax row `exp` with dynamic per-block `u8` probability quantization, and runs INT8 `PV` over 32-key blocks.
@@ -168,8 +171,8 @@ HTTP endpoints:
 Python tools in `native/tools/` (run with `.venv/bin/python`):
 
 - `golden.py` and `baseline.py`: generate local FP32 reference fixtures and PyTorch CPU latency baselines under `native/golden/`.
-- `pack_model.py`: packs FP32 or `--quant-config` W8A8 model directories under `native/models/`.
-- `fake_quant.py`: calibrates and evaluates W8A8 SmoothQuant configs under `native/quant/`.
+- `pack_model.py`: packs FP32 or `--quantize w8a8` model directories under `native/models/`.
+- `calibrate.py`: calibrates W8A8 SmoothQuant, weight clipping, GPTQ, and Pre-Norm folding on GPU and verifies holdout cosine gates.
 - `check_r1.py`, `check_r2.py`, `check_r3.py`, and `check_int8.py`: verify tokenizers, preprocessing, per-layer traces, final embeddings, determinism, HTTP validation, and INT8 cosine gates (`--isa {auto,avx2,avx512}`).
 - `benchmark.py` and `server_benchmark.py`: measure fixed-shape speedups, startup time, `AnonHugePages` residency, latency percentiles, and concurrent throughput.
 

@@ -366,6 +366,51 @@ unsafe fn quantize_activation_rows_avx2(
         let max_q = _mm256_set1_ps(127.0);
         for row in start_row..end_row {
             let x_row = x.add(row * in_dim);
+            let dst_q = q_x.add(row * in_dim);
+            let dst_a = abs_x.add(row * in_dim);
+            if smooth_inv.is_null() {
+                let mut max_vec = f.zero();
+                let mut j = 0usize;
+                while j + 8 <= in_dim {
+                    max_vec = _mm256_max_ps(max_vec, f.abs(_mm256_loadu_ps(x_row.add(j))));
+                    j += 8;
+                }
+                let mut max_abs = f.hmax(max_vec);
+                while j < in_dim {
+                    max_abs = max_abs.max((*x_row.add(j)).abs());
+                    j += 1;
+                }
+                let scale = (max_abs / 127.0).max(1e-12);
+                *scale_a.add(row) = scale;
+                let inv = 1.0 / scale;
+                let inv_vec = _mm256_set1_ps(inv);
+                let mut j = 0usize;
+                while j + 16 <= in_dim {
+                    let c0 = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(x_row.add(j)), inv_vec), min_q),
+                        max_q,
+                    );
+                    let c1 = _mm256_min_ps(
+                        _mm256_max_ps(
+                            _mm256_mul_ps(_mm256_loadu_ps(x_row.add(j + 8)), inv_vec),
+                            min_q,
+                        ),
+                        max_q,
+                    );
+                    let bytes =
+                        pack_i32x16_to_i8x16_avx2(_mm256_cvtps_epi32(c0), _mm256_cvtps_epi32(c1));
+                    _mm_storeu_si128(dst_q.add(j) as *mut __m128i, bytes);
+                    _mm_storeu_si128(dst_a.add(j) as *mut __m128i, _mm_abs_epi8(bytes));
+                    j += 16;
+                }
+                while j < in_dim {
+                    let q = (*x_row.add(j) * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    *dst_q.add(j) = q as u8;
+                    *dst_a.add(j) = q.unsigned_abs();
+                    j += 1;
+                }
+                continue;
+            }
             let mut max_vec = f.zero();
             let mut j = 0usize;
             while j + 8 <= in_dim {
@@ -385,8 +430,6 @@ unsafe fn quantize_activation_rows_avx2(
             *scale_a.add(row) = scale;
             let inv = 1.0 / scale;
             let inv_vec = _mm256_set1_ps(inv);
-            let dst_q = q_x.add(row * in_dim);
-            let dst_a = abs_x.add(row * in_dim);
             let mut j = 0usize;
             while j + 16 <= in_dim {
                 let v0 = _mm256_mul_ps(
@@ -1859,6 +1902,38 @@ unsafe fn quantize_activation_rows_vnni(
         let offset128 = _mm512_set1_epi32(128);
         for row in start_row..end_row {
             let x_row = x.add(row * in_dim);
+            let dst = q_x.add(row * in_dim);
+            if smooth_inv.is_null() {
+                let mut max_vec = zero;
+                let mut j = 0usize;
+                while j + 16 <= in_dim {
+                    max_vec = _mm512_max_ps(max_vec, _mm512_abs_ps(_mm512_loadu_ps(x_row.add(j))));
+                    j += 16;
+                }
+                let mut max_abs = _mm512_reduce_max_ps(max_vec);
+                while j < in_dim {
+                    max_abs = max_abs.max((*x_row.add(j)).abs());
+                    j += 1;
+                }
+                let scale = (max_abs / 127.0).max(1e-12);
+                *scale_a.add(row) = scale;
+                let inv = 1.0 / scale;
+                let inv_vec = _mm512_set1_ps(inv);
+                let mut j = 0usize;
+                while j + 16 <= in_dim {
+                    let v = _mm512_mul_ps(_mm512_loadu_ps(x_row.add(j)), inv_vec);
+                    let clamped = _mm512_min_ps(_mm512_max_ps(v, min_q), max_q);
+                    let q = _mm512_add_epi32(_mm512_cvtps_epi32(clamped), offset128);
+                    _mm_storeu_si128(dst.add(j) as *mut __m128i, _mm512_cvtusepi32_epi8(q));
+                    j += 16;
+                }
+                while j < in_dim {
+                    let q = (*x_row.add(j) * inv).round_ties_even().clamp(-127.0, 127.0) as i32;
+                    *dst.add(j) = (q + 128) as u8;
+                    j += 1;
+                }
+                continue;
+            }
             let mut max_vec = zero;
             let mut j = 0usize;
             while j + 16 <= in_dim {
@@ -1878,7 +1953,6 @@ unsafe fn quantize_activation_rows_vnni(
             *scale_a.add(row) = scale;
             let inv = 1.0 / scale;
             let inv_vec = _mm512_set1_ps(inv);
-            let dst = q_x.add(row * in_dim);
             let mut j = 0usize;
             while j + 16 <= in_dim {
                 let v = _mm512_mul_ps(

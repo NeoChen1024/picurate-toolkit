@@ -23,7 +23,8 @@ pub struct Int8LinearWeight<'a> {
     pub packed: &'a [i8],
     pub scales: &'a [f32],
     pub colsums: &'a [f32],
-    pub smooth_inv: &'a [f32],
+    /// Optional runtime activation SmoothQuant scale (`None` when folded into Pre-Norm or identity).
+    pub smooth_inv: Option<&'a [f32]>,
     pub out_dim: usize,
     pub in_dim: usize,
 }
@@ -89,7 +90,7 @@ pub enum LinearSpan {
         packed: TensorSpan,
         scales: TensorSpan,
         colsums: TensorSpan,
-        smooth_inv: TensorSpan,
+        smooth_inv: Option<TensorSpan>,
         out_dim: usize,
         in_dim: usize,
     },
@@ -274,7 +275,17 @@ impl ModelDir {
                 self.span_exact(&int8_name, &[out_dim / 16, in_dim / 4, 16, 4], Dtype::I8)?;
             let scales = self.f32_span(&format!("{name}.weight_scale"), &[out_dim])?;
             let colsums = self.f32_span(&format!("{name}.weight_colsum"), &[out_dim])?;
-            let smooth_inv = self.f32_span(&format!("{name}.smooth_inv"), &[in_dim])?;
+            let smooth_name = format!("{name}.smooth_inv");
+            let smooth_inv = if self
+                .inner
+                .st_meta
+                .tensors()
+                .contains_key(smooth_name.as_str())
+            {
+                Some(self.f32_span(&smooth_name, &[in_dim])?)
+            } else {
+                None
+            };
             return Ok(LinearSpan::Int8Packed {
                 packed,
                 scales,
@@ -354,7 +365,7 @@ impl ModelDir {
                 packed: self.i8_slice(packed),
                 scales: self.f32_slice(scales),
                 colsums: self.f32_slice(colsums),
-                smooth_inv: self.f32_slice(smooth_inv),
+                smooth_inv: smooth_inv.map(|s| self.f32_slice(s)),
                 out_dim,
                 in_dim,
             }),

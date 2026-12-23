@@ -283,7 +283,7 @@ fn run_int8_parts<I: Int8Isa>(
     x: &[f32],
     rows: usize,
     in_dim: usize,
-    smooth_inv: &[f32],
+    smooth_inv: Option<&[f32]>,
     specs: &[Int8Spec],
 ) {
     let mr = I::GEMM_MR;
@@ -308,7 +308,7 @@ fn run_int8_parts<I: Int8Isa>(
         let ax_ptr = ws.abs_x.as_ptr() as usize;
         let sa_ptr = ws.scale_a.as_ptr() as usize;
         let x_ptr = x.as_ptr() as usize;
-        let sm_ptr = smooth_inv.as_ptr() as usize;
+        let sm_ptr = smooth_inv.map_or(0, |s| s.as_ptr() as usize);
 
         let exec_tile = |start_row: usize, end_row: usize, global_p0: usize, global_p1: usize| {
             let mut ic = start_row;
@@ -477,7 +477,9 @@ pub fn linear_fused<'a>(x: &[f32], rows: usize, in_dim: usize, parts: &mut [Line
                 assert_eq!(packed.len(), part.out_dim * in_dim, "INT8 packed len");
                 assert_eq!(scales.len(), part.out_dim);
                 assert_eq!(colsums.len(), part.out_dim);
-                assert_eq!(smooth_inv.len(), in_dim);
+                if let Some(si) = smooth_inv {
+                    assert_eq!(si.len(), in_dim);
+                }
             }
         }
     }
