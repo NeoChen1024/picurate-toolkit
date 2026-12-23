@@ -33,6 +33,7 @@ pub mod siglip2;
 pub mod siglip2_image;
 pub mod simd;
 pub mod tagger;
+pub mod tagger_caption;
 pub mod tokenizer;
 
 pub use audio::{

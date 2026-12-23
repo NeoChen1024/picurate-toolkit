@@ -15,6 +15,11 @@ use crate::siglip2::Siglip2TextModel;
 use crate::siglip2_image::Siglip2Model;
 use crate::simd::{IsaChoice, active_isa, init_isa};
 use crate::tagger::PixaiTaggerModel;
+use crate::tagger_caption::{
+    CATEGORIES as TAGGER_CATEGORIES, CaptionOptions, CaptionStyle, MetaMode, ResolutionMode,
+    TaggerVocabulary, normalize as normalize_tag, parse_replacements, render_caption,
+    split_tag_list,
+};
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -342,6 +347,7 @@ struct LoadedTagger {
     tag_names: Vec<String>,
     tag_categories: Vec<String>,
     rating_indices: Vec<usize>,
+    vocab: TaggerVocabulary,
     vocab_json: Value,
 }
 
@@ -842,6 +848,7 @@ impl Drop for DecodeBufferGuard {
 enum TagEncodingFormat {
     Sparse,
     ProbsBase64,
+    Caption,
 }
 
 struct TagImageItem {
@@ -856,6 +863,8 @@ struct ParsedTagRequest {
     items: Vec<TagImageItem>,
     score_floor: f32,
     encoding_format: TagEncodingFormat,
+    caption_options: Option<CaptionOptions>,
+    include_scored: bool,
 }
 
 struct ComputedTags {
@@ -866,6 +875,8 @@ struct ComputedTags {
     prompt_tokens: usize,
     score_floor: f32,
     encoding_format: TagEncodingFormat,
+    caption_options: Option<CaptionOptions>,
+    include_scored: bool,
     worker_group: usize,
     batch_samples: usize,
     queue_micros: u64,
@@ -3223,6 +3234,307 @@ fn parse_tag_image_entry(
     }
 }
 
+fn parse_string_list_param(val: &Value, param: &str) -> std::result::Result<Vec<String>, ApiError> {
+    match val {
+        Value::String(s) => Ok(split_tag_list(s)),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(ApiError::bad_request(
+                        format!("`{param}` array entries must be strings"),
+                        Some(param),
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(ApiError::bad_request(
+            format!("`{param}` must be a comma-separated string or an array of strings"),
+            Some(param),
+        )),
+    }
+}
+
+fn parse_opt_finite_f64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<f64>, ApiError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(f) = v.as_f64() else {
+                return Err(ApiError::bad_request(
+                    format!("`{key}` must be a finite number"),
+                    Some(key),
+                ));
+            };
+            if !f.is_finite() {
+                return Err(ApiError::bad_request(
+                    format!("`{key}` must be a finite number"),
+                    Some(key),
+                ));
+            }
+            Ok(Some(f))
+        }
+    }
+}
+
+fn parse_opt_bool(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<bool>, ApiError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(ApiError::bad_request(
+            format!("`{key}` must be a boolean"),
+            Some(key),
+        )),
+    }
+}
+
+fn parse_tag_caption_options(
+    top: &serde_json::Map<String, Value>,
+    encoding_format: TagEncodingFormat,
+) -> std::result::Result<(Option<CaptionOptions>, bool), ApiError> {
+    // Allow caption options either flat at top-level or nested under `"caption": { ... }`.
+    let nested = match top.get("caption") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`caption` must be a JSON object",
+                Some("caption"),
+            ));
+        }
+    };
+    let get_field = |key: &str| -> Option<&Value> {
+        nested
+            .and_then(|m| m.get(key))
+            .filter(|v| !v.is_null())
+            .or_else(|| top.get(key).filter(|v| !v.is_null()))
+    };
+    let get_either = |a: &'static str, b: &'static str| -> Option<(&'static str, &Value)> {
+        if let Some(v) = get_field(a) {
+            Some((a, v))
+        } else {
+            get_field(b).map(|v| (b, v))
+        }
+    };
+
+    const CAPTION_KEYS: [&str; 22] = [
+        "caption",
+        "include_caption",
+        "include_scored",
+        "style",
+        "caption_separator",
+        "separator",
+        "threshold",
+        "general_threshold",
+        "character_threshold",
+        "copyright_threshold",
+        "meta_threshold",
+        "artist_threshold",
+        "no_artist",
+        "override_artist_tag",
+        "override_artists",
+        "rating",
+        "meta",
+        "resolution",
+        "prefix",
+        "always_first_tags",
+        "always_first",
+        "undesired_tags",
+    ];
+    let has_extra_keys =
+        get_either("undesired", "tag_replacement").is_some() || get_field("replacements").is_some();
+    let any_caption_key = has_extra_keys
+        || nested.is_some()
+        || CAPTION_KEYS
+            .iter()
+            .any(|k| top.get(*k).is_some_and(|v| !v.is_null()));
+
+    let include_scored = parse_opt_bool(top, "include_scored")?
+        .or(match nested {
+            Some(m) => parse_opt_bool(m, "include_scored")?,
+            None => None,
+        })
+        .unwrap_or(false);
+    let include_caption_flag = parse_opt_bool(top, "include_caption")?;
+    let wants_caption = encoding_format == TagEncodingFormat::Caption
+        || include_scored
+        || include_caption_flag.unwrap_or(any_caption_key);
+    if !wants_caption {
+        return Ok((None, false));
+    }
+
+    let style = match get_field("style") {
+        None => CaptionStyle::Anima,
+        Some(Value::String(s)) => {
+            CaptionStyle::parse(s).map_err(|msg| ApiError::bad_request(msg, Some("style")))?
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`style` must be \"anima\" or \"sdxl\"",
+                Some("style"),
+            ));
+        }
+    };
+
+    let separator = match get_either("caption_separator", "separator") {
+        None => ", ".to_owned(),
+        Some((_, Value::String(s))) => s.clone(),
+        Some((k, _)) => {
+            return Err(ApiError::bad_request(
+                format!("`{k}` must be a string"),
+                Some(k),
+            ));
+        }
+    };
+
+    let get_f64 = |key: &str| -> std::result::Result<Option<f64>, ApiError> {
+        if let Some(m) = nested
+            && let Some(val) = parse_opt_finite_f64(m, key)?
+        {
+            return Ok(Some(val));
+        }
+        parse_opt_finite_f64(top, key)
+    };
+    let get_bool = |key: &str| -> std::result::Result<Option<bool>, ApiError> {
+        if let Some(m) = nested
+            && let Some(val) = parse_opt_bool(m, key)?
+        {
+            return Ok(Some(val));
+        }
+        parse_opt_bool(top, key)
+    };
+
+    let global_th = get_f64("threshold")?;
+    let mut thresholds = std::collections::HashMap::new();
+    for (cat, key) in [
+        ("general", "general_threshold"),
+        ("character", "character_threshold"),
+        ("copyright", "copyright_threshold"),
+        ("meta", "meta_threshold"),
+    ] {
+        if let Some(v) = get_f64(key)?.or(global_th) {
+            thresholds.insert(cat.to_owned(), v);
+        }
+    }
+    let no_artist = get_bool("no_artist")?.unwrap_or(false);
+    if no_artist {
+        thresholds.insert("artist".to_owned(), 2.0);
+    } else if let Some(v) = get_f64("artist_threshold")? {
+        thresholds.insert("artist".to_owned(), v);
+    }
+
+    let rating = get_bool("rating")?.unwrap_or(true);
+    let meta = match get_field("meta") {
+        None => MetaMode::Filtered,
+        Some(Value::String(s)) => {
+            MetaMode::parse(s).map_err(|msg| ApiError::bad_request(msg, Some("meta")))?
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`meta` must be \"filtered\", \"all\", or \"none\"",
+                Some("meta"),
+            ));
+        }
+    };
+    let resolution = match get_field("resolution") {
+        None => ResolutionMode::Size,
+        Some(Value::String(s)) => ResolutionMode::parse(s)
+            .map_err(|msg| ApiError::bad_request(msg, Some("resolution")))?,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`resolution` must be \"size\", \"predicted\", or \"none\"",
+                Some("resolution"),
+            ));
+        }
+    };
+
+    let prefix = match get_field("prefix") {
+        None => Vec::new(),
+        Some(v) => parse_string_list_param(v, "prefix")?,
+    };
+    let always_first = match get_either("always_first_tags", "always_first") {
+        None => match style {
+            CaptionStyle::Anima => Vec::new(),
+            CaptionStyle::Sdxl => vec!["1girl".to_owned(), "1boy".to_owned()],
+        },
+        Some((k, v)) => parse_string_list_param(v, k)?,
+    };
+    let override_artists = match get_either("override_artist_tag", "override_artists") {
+        None => None,
+        Some((k, v)) => {
+            let parsed: Vec<String> = parse_string_list_param(v, k)?
+                .into_iter()
+                .map(|a| normalize_tag(a.trim_start_matches('@')))
+                .filter(|a| !a.is_empty())
+                .collect();
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+    };
+    let undesired = match get_either("undesired_tags", "undesired") {
+        None => std::collections::HashSet::new(),
+        Some((k, v)) => parse_string_list_param(v, k)?
+            .into_iter()
+            .map(|t| normalize_tag(&t))
+            .collect(),
+    };
+    let replacements = match get_either("tag_replacement", "replacements") {
+        None => std::collections::HashMap::new(),
+        Some((k, Value::String(s))) => {
+            parse_replacements(s).map_err(|msg| ApiError::bad_request(msg, Some(k)))?
+        }
+        Some((k, Value::Object(map))) => {
+            let mut out = std::collections::HashMap::with_capacity(map.len());
+            for (src, dst_val) in map {
+                let Some(dst) = dst_val.as_str() else {
+                    return Err(ApiError::bad_request(
+                        format!("`{k}` object values must be strings"),
+                        Some(k),
+                    ));
+                };
+                out.insert(normalize_tag(src), normalize_tag(dst));
+            }
+            out
+        }
+        Some((k, _)) => {
+            return Err(ApiError::bad_request(
+                format!("`{k}` must be a 'src,dst;...' string or a JSON object"),
+                Some(k),
+            ));
+        }
+    };
+
+    Ok((
+        Some(CaptionOptions {
+            style,
+            thresholds,
+            rating,
+            meta,
+            resolution,
+            prefix,
+            always_first,
+            override_artists,
+            undesired,
+            replacements,
+            separator,
+        }),
+        include_scored,
+    ))
+}
+
 fn parse_tag_request(
     value: Value,
     has_tagger: bool,
@@ -3272,13 +3584,16 @@ fn parse_tag_request(
         Some(Value::String(s)) if s == "probs_base64" || s == "base64" => {
             TagEncodingFormat::ProbsBase64
         }
+        Some(Value::String(s)) if s == "caption" => TagEncodingFormat::Caption,
         Some(_) => {
             return Err(ApiError::bad_request(
-                "`encoding_format` must be \"sparse\" or \"probs_base64\"",
+                "`encoding_format` must be \"sparse\", \"probs_base64\", or \"caption\"",
                 Some("encoding_format"),
             ));
         }
     };
+
+    let (caption_options, include_scored) = parse_tag_caption_options(object, encoding_format)?;
 
     let input = object
         .get("input")
@@ -3322,6 +3637,8 @@ fn parse_tag_request(
         items,
         score_floor,
         encoding_format,
+        caption_options,
+        include_scored,
     })
 }
 
@@ -3430,16 +3747,15 @@ fn tag_response(tagger: &LoadedTagger, computed: ComputedTags) -> Response {
     let mut data = Vec::with_capacity(count);
     for (idx, &(width, height, format)) in computed.items.iter().enumerate() {
         let row = &computed.probs[idx * num_classes..(idx + 1) * num_classes];
+        let mut entry = serde_json::Map::new();
+        entry.insert("index".to_owned(), json!(idx));
+        entry.insert("width".to_owned(), json!(width));
+        entry.insert("height".to_owned(), json!(height));
+        entry.insert("format".to_owned(), json!(format));
+
         match computed.encoding_format {
             TagEncodingFormat::ProbsBase64 => {
-                let b64 = encode_base64(row);
-                data.push(json!({
-                    "index": idx,
-                    "width": width,
-                    "height": height,
-                    "format": format,
-                    "probs_base64": b64,
-                }));
+                entry.insert("probs_base64".to_owned(), json!(encode_base64(row)));
             }
             TagEncodingFormat::Sparse => {
                 let floor = computed.score_floor;
@@ -3455,15 +3771,29 @@ fn tag_response(tagger: &LoadedTagger, computed: ComputedTags) -> Response {
                         }));
                     }
                 }
-                data.push(json!({
-                    "index": idx,
-                    "width": width,
-                    "height": height,
-                    "format": format,
-                    "tags": tags,
-                }));
+                entry.insert("tags".to_owned(), Value::Array(tags));
+            }
+            TagEncodingFormat::Caption => {}
+        }
+
+        if let Some(ref opts) = computed.caption_options {
+            let rendered = render_caption(&tagger.vocab, row, width, height, opts);
+            entry.insert("caption".to_owned(), json!(rendered.text));
+            entry.insert("entries".to_owned(), json!(rendered.entries));
+            if computed.include_scored {
+                let mut scored_obj = serde_json::Map::new();
+                for &cat in &TAGGER_CATEGORIES {
+                    let list: Vec<Value> = rendered.scored[cat]
+                        .iter()
+                        .map(|(name, prob)| json!({ "name": name, "prob": prob }))
+                        .collect();
+                    scored_obj.insert(cat.to_owned(), Value::Array(list));
+                }
+                entry.insert("scored".to_owned(), Value::Object(scored_obj));
             }
         }
+
+        data.push(Value::Object(entry));
     }
     (
         StatusCode::OK,
@@ -3834,12 +4164,14 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
                 "category_best_threshold": extra.get("category_best_threshold").cloned().unwrap_or(Value::Null),
                 "tags_best_threshold": extra.get("tags_best_threshold").cloned().unwrap_or(Value::Null),
             });
+            let vocab = TaggerVocabulary::from_extra(extra, num_classes)?;
             Some(LoadedTagger {
                 dir,
                 model,
                 tag_names,
                 tag_categories,
                 rating_indices,
+                vocab,
                 vocab_json,
             })
         }
@@ -4259,6 +4591,8 @@ async fn group_worker_loop(
                             prompt_tokens: total_samples * num_patches,
                             score_floor: request.score_floor,
                             encoding_format: request.encoding_format,
+                            caption_options: request.caption_options,
+                            include_scored: request.include_scored,
                             worker_group: wg_id,
                             batch_samples: total_samples,
                             queue_micros,

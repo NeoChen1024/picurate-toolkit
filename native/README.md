@@ -143,13 +143,26 @@ Image tagging with `POST /v1/tag`:
 
 ```shell
 IMG_B64=$(base64 -w0 sample.png)
+# Sparse probabilities (default):
 curl -s http://127.0.0.1:8000/v1/tag \
   -H 'Content-Type: application/json' \
   -d "{\"model\":\"pixai-tagger-v1.0\",\"input\":[\"data:image/png;base64,${IMG_B64}\"],\"score_floor\":0.15}" \
   | jq '.data[0].tags[:10]'
+
+# Server-rendered caption (supports all picurate-tag style/threshold/filter options):
+curl -s http://127.0.0.1:8000/v1/tag \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"model\": \"pixai-tagger-v1.0\",
+    \"input\": [\"data:image/png;base64,${IMG_B64}\"],
+    \"encoding_format\": \"caption\",
+    \"style\": \"anima\",
+    \"prefix\": \"masterpiece, best quality\",
+    \"no_artist\": false
+  }" | jq '.data[0].caption'
 ```
 
-Pass `"encoding_format": "probs_base64"` to receive the full 30,877-element little-endian `f32` probability vector (used by `picurate-tag run` / `picurate-tag update --native-endpoint http://127.0.0.1:8000`). Fetch the full vocabulary and per-category F1 thresholds once from `GET /v1/tagger/vocabulary`.
+`encoding_format` accepts `"sparse"` (default), `"caption"` (returns formatted `caption` and `entries`, plus per-category `scored` when `include_scored: true`), or `"probs_base64"` (full 30,877-element little-endian `f32` vector used by `picurate-tag --native-endpoint`). All `picurate-tag` captioning options (`style`, `threshold`, `general_threshold`, `character_threshold`, `copyright_threshold`, `meta_threshold`, `artist_threshold`, `no_artist`, `override_artist_tag`, `rating`, `meta`, `resolution`, `prefix`, `always_first_tags`, `undesired_tags`, `tag_replacement`, `caption_separator`) can be passed flat at the top level or under a `"caption"` object. Fetch the full vocabulary and per-category F1 thresholds once from `GET /v1/tagger/vocabulary`.
 
 ## Built-in benchmarking
 
