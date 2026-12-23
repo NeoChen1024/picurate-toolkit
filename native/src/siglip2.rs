@@ -1,7 +1,9 @@
 use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
-use crate::ops::{LinearWeight, gelu_tanh_in_place, layer_norm, linear, self_attention};
+use crate::ops::{
+    LinearPart, LinearWeight, gelu_tanh_in_place, layer_norm, linear, linear_fused, self_attention,
+};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,33 +248,27 @@ impl<'a> Siglip2TextModel<'a> {
                 cfg.layer_norm_eps,
                 &mut normed,
             );
-            linear(
-                &normed,
-                m,
-                hidden,
-                hidden,
-                layer.q_weight,
-                Some(layer.q_bias),
-                &mut q,
-            );
-            linear(
-                &normed,
-                m,
-                hidden,
-                hidden,
-                layer.k_weight,
-                Some(layer.k_bias),
-                &mut k,
-            );
-            linear(
-                &normed,
-                m,
-                hidden,
-                hidden,
-                layer.v_weight,
-                Some(layer.v_bias),
-                &mut v,
-            );
+            let mut projections = [
+                LinearPart {
+                    out_dim: hidden,
+                    weight: layer.q_weight,
+                    bias: Some(layer.q_bias),
+                    out: &mut q,
+                },
+                LinearPart {
+                    out_dim: hidden,
+                    weight: layer.k_weight,
+                    bias: Some(layer.k_bias),
+                    out: &mut k,
+                },
+                LinearPart {
+                    out_dim: hidden,
+                    weight: layer.v_weight,
+                    bias: Some(layer.v_bias),
+                    out: &mut v,
+                },
+            ];
+            linear_fused(&normed, m, hidden, &mut projections);
             self_attention(
                 &q,
                 &k,

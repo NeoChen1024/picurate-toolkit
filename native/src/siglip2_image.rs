@@ -5,10 +5,10 @@ use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::image::{SIGLIP_PATCH, resize_f32_bilinear_aa_hwc};
 use crate::ops::{
-    AttentionMask, LinearWeight, add_in_place, attention_online, attention_online_packed,
-    attention_scratch_len, gelu_tanh_in_place, layer_norm, linear, pack_attention_keys,
-    pack_attention_values, padded_attention_keys, scatter_heads_row_major,
-    with_attention_workspace,
+    AttentionMask, LinearPart, LinearWeight, add_in_place, attention_online,
+    attention_online_packed, attention_scratch_len, gelu_tanh_in_place, layer_norm, linear,
+    linear_fused, pack_attention_keys, pack_attention_values, padded_attention_keys,
+    scatter_heads_row_major, with_attention_workspace,
 };
 use crate::siglip2::Siglip2TextModel;
 use rayon::prelude::*;
@@ -348,33 +348,27 @@ impl<'a> Siglip2VisionModel<'a> {
                 eps,
                 &mut normed,
             );
-            linear(
-                &normed,
-                m,
-                hidden,
-                hidden,
-                layer.q_weight,
-                Some(layer.q_bias),
-                &mut q,
-            );
-            linear(
-                &normed,
-                m,
-                hidden,
-                hidden,
-                layer.k_weight,
-                Some(layer.k_bias),
-                &mut k,
-            );
-            linear(
-                &normed,
-                m,
-                hidden,
-                hidden,
-                layer.v_weight,
-                Some(layer.v_bias),
-                &mut v,
-            );
+            let mut projections = [
+                LinearPart {
+                    out_dim: hidden,
+                    weight: layer.q_weight,
+                    bias: Some(layer.q_bias),
+                    out: &mut q,
+                },
+                LinearPart {
+                    out_dim: hidden,
+                    weight: layer.k_weight,
+                    bias: Some(layer.k_bias),
+                    out: &mut k,
+                },
+                LinearPart {
+                    out_dim: hidden,
+                    weight: layer.v_weight,
+                    bias: Some(layer.v_bias),
+                    out: &mut v,
+                },
+            ];
+            linear_fused(&normed, m, hidden, &mut projections);
             attn_head_out.resize(heads * m * head_dim, 0.0);
             let process_head = |head: usize, head_out: &mut [f32]| {
                 head_out.fill(0.0);

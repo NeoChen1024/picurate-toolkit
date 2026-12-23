@@ -34,6 +34,22 @@ pub enum LinearWeight<'a> {
     PackedPanels16(&'a [f32]),
 }
 
+/// One projection of a fused linear call: `out = x @ weight^T + bias`.
+pub struct LinearPart<'a> {
+    pub out_dim: usize,
+    pub weight: LinearWeight<'a>,
+    pub bias: Option<&'a [f32]>,
+    pub out: &'a mut [f32],
+}
+
+#[derive(Clone, Copy)]
+struct FusedPackedPart {
+    out_dim: usize,
+    weight_ptr: usize,
+    bias_ptr: usize,
+    out_ptr: usize,
+}
+
 /// Pack `weight[out_dim, in_dim]` into `[out_dim / 16][in_dim][16]` panels for `micro_6x16`.
 pub(crate) fn pack_weight_panels(
     weight: &[f32],
@@ -281,6 +297,112 @@ pub fn linear(
     }
     let _profile = crate::profile::scope(crate::profile::Phase::Linear);
     linear_scalar(x, rows, in_dim, out_dim, weight, bias, out);
+}
+
+/// Evaluate several independent projections from one input in a single call.
+///
+/// Packed weights share one activation panel packing and one worker dispatch. Row-major weights
+/// (mmap mode) fall back to [`linear`] per part so CLI/golden behavior remains unchanged.
+pub fn linear_fused<'a>(x: &[f32], rows: usize, in_dim: usize, parts: &mut [LinearPart<'a>]) {
+    assert_eq!(x.len(), rows * in_dim, "fused linear x shape");
+    for part in parts.iter() {
+        let weight_len = match part.weight {
+            LinearWeight::RowMajor(data) | LinearWeight::PackedPanels16(data) => data.len(),
+        };
+        assert_eq!(
+            weight_len,
+            part.out_dim * in_dim,
+            "fused linear weight shape"
+        );
+        assert_eq!(
+            part.out.len(),
+            rows * part.out_dim,
+            "fused linear output shape"
+        );
+        if let Some(bias) = part.bias {
+            assert_eq!(bias.len(), part.out_dim, "fused linear bias shape");
+        }
+    }
+    if parts.is_empty() || rows == 0 || in_dim == 0 {
+        return;
+    }
+    if parts.iter().any(|part| part.out_dim == 0) {
+        for part in parts.iter_mut() {
+            if part.out_dim != 0 {
+                let out_dim = part.out_dim;
+                let weight = part.weight;
+                let bias = part.bias;
+                linear(x, rows, in_dim, out_dim, weight, bias, &mut *part.out);
+            }
+        }
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let all_packed = parts.iter().all(|part| {
+            matches!(part.weight, LinearWeight::PackedPanels16(_)) && part.out_dim % 16 == 0
+        });
+        if all_packed && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            let specs: Vec<FusedPackedPart> = parts
+                .iter()
+                .map(|part| {
+                    let LinearWeight::PackedPanels16(data) = part.weight else {
+                        unreachable!("checked all_packed above");
+                    };
+                    FusedPackedPart {
+                        out_dim: part.out_dim,
+                        weight_ptr: data.as_ptr() as usize,
+                        bias_ptr: part.bias.map_or(0, |bias| bias.as_ptr() as usize),
+                        out_ptr: part.out.as_ptr() as *mut f32 as usize,
+                    }
+                })
+                .collect();
+            let total_out: usize = specs.iter().map(|spec| spec.out_dim).sum();
+            let work = rows.saturating_mul(in_dim).saturating_mul(total_out);
+            let threads = crate::runtime::threads();
+            let _profile = crate::profile::scope(crate::profile::Phase::Linear);
+            let xp = x.as_ptr() as usize;
+            if threads > 1 && rows >= 12 && work >= 8_000_000 {
+                const MR: usize = 6;
+                let groups = rows.div_ceil(MR);
+                let chunk_groups = groups.div_ceil(threads);
+                let chunk_count = groups.div_ceil(chunk_groups);
+                crate::runtime::install(move || {
+                    (0..chunk_count).into_par_iter().for_each(|chunk| {
+                        let start_group = chunk * chunk_groups;
+                        let end_group = ((chunk + 1) * chunk_groups).min(groups);
+                        if start_group >= end_group {
+                            return;
+                        }
+                        let start_row = start_group * MR;
+                        let end_row = (end_group * MR).min(rows);
+                        let chunk_rows = end_row - start_row;
+                        if chunk_rows == 0 {
+                            return;
+                        }
+                        // SAFETY: chunks own disjoint rows, shapes were validated, and AVX2+FMA was detected.
+                        unsafe {
+                            linear_fused_chunk_avx2(xp, in_dim, start_row, chunk_rows, &specs);
+                        }
+                    });
+                });
+            } else {
+                // SAFETY: shapes were validated and AVX2+FMA was detected.
+                unsafe {
+                    linear_fused_chunk_avx2(xp, in_dim, 0, rows, &specs);
+                }
+            }
+            return;
+        }
+    }
+
+    for part in parts.iter_mut() {
+        let out_dim = part.out_dim;
+        let weight = part.weight;
+        let bias = part.bias;
+        linear(x, rows, in_dim, out_dim, weight, bias, &mut *part.out);
+    }
 }
 
 /// Dot product of two equal-length slices.
@@ -2361,39 +2483,20 @@ unsafe fn micro_6x16(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn linear_packed_avx2(
+unsafe fn pack_activation_panels(
     x: &[f32],
     rows: usize,
     in_dim: usize,
-    out_dim: usize,
-    packed: &[f32],
     packed_activation: &mut Vec<f32>,
-    bias: Option<&[f32]>,
-    out: &mut [f32],
 ) {
     const MR: usize = 6;
-    const NR: usize = 16;
-    const NC: usize = 128;
-    const KC: usize = 256;
-    const MC: usize = 48;
-    assert_eq!(
-        out_dim % NR,
-        0,
-        "packed GEMM output must be a multiple of 16"
-    );
-    assert_eq!(MC % MR, 0, "packed GEMM MC must be a multiple of 6");
     assert_eq!(x.len(), rows * in_dim, "packed GEMM x shape");
-    assert_eq!(out.len(), rows * out_dim, "packed GEMM output shape");
-    assert_eq!(packed.len(), out_dim * in_dim, "packed GEMM weight shape");
     let full_groups = rows / MR;
     let tail_rows = rows % MR;
     let groups_total = full_groups + usize::from(tail_rows != 0);
     packed_activation.resize(groups_total * in_dim * MR, 0.0);
     unsafe {
         let xp = x.as_ptr();
-        let bp = packed.as_ptr();
-        let op = out.as_mut_ptr();
-        let biasp = bias.map(|values| values.as_ptr());
         let ap = packed_activation.as_mut_ptr();
         for group in 0..full_groups {
             let mut dst = ap.add(group * in_dim * MR);
@@ -2433,6 +2536,127 @@ unsafe fn linear_packed_avx2(
                 dst = dst.add(MR);
             }
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_fused_chunk_avx2(
+    xp: usize,
+    in_dim: usize,
+    start_row: usize,
+    chunk_rows: usize,
+    specs: &[FusedPackedPart],
+) {
+    let x_chunk = unsafe {
+        std::slice::from_raw_parts(
+            (xp as *const f32).add(start_row * in_dim),
+            chunk_rows * in_dim,
+        )
+    };
+    PACKED_ACTIVATION.with(|activation_cell| {
+        let mut packed_activation = activation_cell.borrow_mut();
+        unsafe {
+            pack_activation_panels(x_chunk, chunk_rows, in_dim, &mut packed_activation);
+        }
+        for spec in specs {
+            let weight = unsafe {
+                std::slice::from_raw_parts(spec.weight_ptr as *const f32, spec.out_dim * in_dim)
+            };
+            let bias = (spec.bias_ptr != 0).then(|| unsafe {
+                std::slice::from_raw_parts(spec.bias_ptr as *const f32, spec.out_dim)
+            });
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (spec.out_ptr as *mut f32).add(start_row * spec.out_dim),
+                    chunk_rows * spec.out_dim,
+                )
+            };
+            unsafe {
+                linear_packed_avx2_with_activation(
+                    chunk_rows,
+                    in_dim,
+                    spec.out_dim,
+                    weight,
+                    &packed_activation,
+                    bias,
+                    out,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_packed_avx2(
+    x: &[f32],
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    packed: &[f32],
+    packed_activation: &mut Vec<f32>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    const NR: usize = 16;
+    assert_eq!(
+        out_dim % NR,
+        0,
+        "packed GEMM output must be a multiple of 16"
+    );
+    assert_eq!(x.len(), rows * in_dim, "packed GEMM x shape");
+    assert_eq!(out.len(), rows * out_dim, "packed GEMM output shape");
+    assert_eq!(packed.len(), out_dim * in_dim, "packed GEMM weight shape");
+    unsafe {
+        pack_activation_panels(x, rows, in_dim, packed_activation);
+        linear_packed_avx2_with_activation(
+            rows,
+            in_dim,
+            out_dim,
+            packed,
+            packed_activation,
+            bias,
+            out,
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn linear_packed_avx2_with_activation(
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    packed: &[f32],
+    packed_activation: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    const MR: usize = 6;
+    const NR: usize = 16;
+    const NC: usize = 128;
+    const KC: usize = 256;
+    const MC: usize = 48;
+    assert_eq!(
+        out_dim % NR,
+        0,
+        "packed GEMM output must be a multiple of 16"
+    );
+    assert_eq!(MC % MR, 0, "packed GEMM MC must be a multiple of 6");
+    assert_eq!(out.len(), rows * out_dim, "packed GEMM output shape");
+    assert_eq!(packed.len(), out_dim * in_dim, "packed GEMM weight shape");
+    let groups_total = rows.div_ceil(MR);
+    assert_eq!(
+        packed_activation.len(),
+        groups_total * in_dim * MR,
+        "packed GEMM activation shape"
+    );
+    unsafe {
+        let bp = packed.as_ptr();
+        let op = out.as_mut_ptr();
+        let biasp = bias.map(|values| values.as_ptr());
+        let ap = packed_activation.as_ptr();
         let mut jc = 0usize;
         while jc < out_dim {
             let n_end = (jc + NC).min(out_dim);

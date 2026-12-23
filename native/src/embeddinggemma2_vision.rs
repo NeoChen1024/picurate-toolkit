@@ -5,10 +5,10 @@ use crate::arena::ScratchVec;
 use crate::blob::Blob;
 use crate::error::{Error, Result};
 use crate::ops::{
-    AttentionMask, LinearWeight, apply_rope_row, attention_online_packed, attention_scratch_len,
-    gelu_mul_in_place, linear, pack_attention_keys, pack_attention_values, padded_attention_keys,
-    rms_norm, rms_norm_add_into, rms_norm_in_place, scatter_heads_row_major,
-    with_attention_workspace,
+    AttentionMask, LinearPart, LinearWeight, apply_rope_row, attention_online_packed,
+    attention_scratch_len, gelu_mul_in_place, linear, linear_fused, pack_attention_keys,
+    pack_attention_values, padded_attention_keys, rms_norm, rms_norm_add_into, rms_norm_in_place,
+    scatter_heads_row_major, with_attention_workspace,
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -404,33 +404,27 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                 eps,
                 &mut normed,
             );
-            linear(
-                &normed,
-                total_tokens,
-                hidden,
-                q_dim,
-                attention.q_weight,
-                None,
-                &mut q,
-            );
-            linear(
-                &normed,
-                total_tokens,
-                hidden,
-                q_dim,
-                attention.k_weight,
-                None,
-                &mut k,
-            );
-            linear(
-                &normed,
-                total_tokens,
-                hidden,
-                q_dim,
-                attention.v_weight,
-                None,
-                &mut v,
-            );
+            let mut projections = [
+                LinearPart {
+                    out_dim: q_dim,
+                    weight: attention.q_weight,
+                    bias: None,
+                    out: &mut q,
+                },
+                LinearPart {
+                    out_dim: q_dim,
+                    weight: attention.k_weight,
+                    bias: None,
+                    out: &mut k,
+                },
+                LinearPart {
+                    out_dim: q_dim,
+                    weight: attention.v_weight,
+                    bias: None,
+                    out: &mut v,
+                },
+            ];
+            linear_fused(&normed, total_tokens, hidden, &mut projections);
             rms_norm_in_place(
                 &mut q,
                 total_tokens * heads,
@@ -587,24 +581,21 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
                 eps,
                 &mut normed,
             );
-            linear(
-                &normed,
-                total_tokens,
-                hidden,
-                intermediate,
-                layer.gate_proj_weight,
-                None,
-                &mut mlp_gate,
-            );
-            linear(
-                &normed,
-                total_tokens,
-                hidden,
-                intermediate,
-                layer.up_proj_weight,
-                None,
-                &mut mlp_up,
-            );
+            let mut mlp_projections = [
+                LinearPart {
+                    out_dim: intermediate,
+                    weight: layer.gate_proj_weight,
+                    bias: None,
+                    out: &mut mlp_gate,
+                },
+                LinearPart {
+                    out_dim: intermediate,
+                    weight: layer.up_proj_weight,
+                    bias: None,
+                    out: &mut mlp_up,
+                },
+            ];
+            linear_fused(&normed, total_tokens, hidden, &mut mlp_projections);
             gelu_mul_in_place(&mut mlp_gate, &mlp_up);
             linear(
                 &mlp_gate,
