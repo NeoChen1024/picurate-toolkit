@@ -9,7 +9,14 @@ use std::cell::RefCell;
 thread_local! {
     static PACKED_WEIGHT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static PACKED_ACTIVATION: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static QUANT_WORKSPACE: RefCell<QuantWorkspace> = RefCell::new(QuantWorkspace::default());
     static ATTENTION_WORKSPACE: RefCell<AttentionWorkspace> = RefCell::new(AttentionWorkspace::default());
+}
+
+#[derive(Default)]
+struct QuantWorkspace {
+    q_x: Vec<u8>,
+    scale_a: Vec<f32>,
 }
 
 /// Per-worker scratch for packed attention and online softmax.
@@ -27,11 +34,47 @@ pub fn with_attention_workspace<R>(f: impl FnOnce(&mut AttentionWorkspace) -> R)
 
 const PACKED_GEMM_MIN_ROWS: usize = 128;
 
+/// W8A8 INT8 linear weight in AVX512 VNNI panel layout.
+#[derive(Clone, Copy)]
+pub struct Int8LinearWeight<'a> {
+    pub packed: &'a [i8],
+    pub scales: &'a [f32],
+    pub colsums: &'a [f32],
+    pub smooth_inv: &'a [f32],
+    pub out_dim: usize,
+    pub in_dim: usize,
+}
+
 /// Linear weight slice and its physical layout in blob memory.
 #[derive(Clone, Copy)]
 pub enum LinearWeight<'a> {
     RowMajor(&'a [f32]),
     PackedPanels16(&'a [f32]),
+    Int8Vnni(Int8LinearWeight<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Int8Part {
+    out_dim: usize,
+    packed_ptr: usize,
+    scale_ptr: usize,
+    colsum_ptr: usize,
+    bias_ptr: usize,
+    out_ptr: usize,
+}
+
+/// Whether the current CPU and build support the AVX512 VNNI INT8 path.
+pub fn avx512_vnni_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// One projection of a fused linear call: `out = x @ weight^T + bias`.
@@ -147,9 +190,32 @@ pub fn linear(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
+    if let LinearWeight::Int8Vnni(int8) = weight {
+        assert_eq!(x.len(), rows * in_dim, "linear x shape");
+        assert_eq!(int8.in_dim, in_dim, "INT8 linear input shape");
+        assert_eq!(int8.out_dim, out_dim, "INT8 linear output shape");
+        assert_eq!(
+            int8.packed.len(),
+            out_dim * in_dim,
+            "INT8 packed weight shape"
+        );
+        assert_eq!(int8.scales.len(), out_dim, "INT8 weight scale shape");
+        assert_eq!(int8.colsums.len(), out_dim, "INT8 colsum shape");
+        assert_eq!(int8.smooth_inv.len(), in_dim, "INT8 smooth shape");
+        assert_eq!(out.len(), rows * out_dim, "linear output shape");
+        if let Some(bias) = bias {
+            assert_eq!(bias.len(), out_dim, "linear bias shape");
+        }
+        if in_dim == 0 || out_dim == 0 || rows == 0 {
+            return;
+        }
+        linear_int8_vnni(x, rows, in_dim, out_dim, int8, bias, out);
+        return;
+    }
     let (weight, packed_layout) = match weight {
         LinearWeight::RowMajor(data) => (data, false),
         LinearWeight::PackedPanels16(data) => (data, true),
+        LinearWeight::Int8Vnni(_) => unreachable!("handled above"),
     };
     assert_eq!(x.len(), rows * in_dim, "linear x shape");
     assert_eq!(weight.len(), out_dim * in_dim, "linear weight shape");
@@ -308,6 +374,19 @@ pub fn linear_fused<'a>(x: &[f32], rows: usize, in_dim: usize, parts: &mut [Line
     for part in parts.iter() {
         let weight_len = match part.weight {
             LinearWeight::RowMajor(data) | LinearWeight::PackedPanels16(data) => data.len(),
+            LinearWeight::Int8Vnni(int8) => {
+                assert_eq!(int8.out_dim, part.out_dim, "fused INT8 output shape");
+                assert_eq!(int8.in_dim, in_dim, "fused INT8 input shape");
+                assert_eq!(
+                    int8.packed.len(),
+                    part.out_dim * in_dim,
+                    "fused INT8 packed shape"
+                );
+                assert_eq!(int8.scales.len(), part.out_dim, "fused INT8 scale shape");
+                assert_eq!(int8.colsums.len(), part.out_dim, "fused INT8 colsum shape");
+                assert_eq!(int8.smooth_inv.len(), in_dim, "fused INT8 smooth shape");
+                int8.packed.len()
+            }
         };
         assert_eq!(
             weight_len,
@@ -336,6 +415,79 @@ pub fn linear_fused<'a>(x: &[f32], rows: usize, in_dim: usize, parts: &mut [Line
             }
         }
         return;
+    }
+
+    let all_int8 = parts
+        .iter()
+        .all(|part| matches!(part.weight, LinearWeight::Int8Vnni(_)) && part.out_dim % 16 == 0);
+    if all_int8 && avx512_vnni_supported() {
+        let LinearWeight::Int8Vnni(first) = parts[0].weight else {
+            unreachable!("all_int8 checked above");
+        };
+        let smooth_inv = first.smooth_inv;
+        let same_smooth = parts.iter().all(|part| {
+            matches!(part.weight, LinearWeight::Int8Vnni(int8) if int8.smooth_inv == smooth_inv)
+        });
+        if same_smooth {
+            let specs: Vec<Int8Part> = parts
+                .iter()
+                .map(|part| {
+                    let LinearWeight::Int8Vnni(int8) = part.weight else {
+                        unreachable!("all_int8 checked above");
+                    };
+                    Int8Part {
+                        out_dim: part.out_dim,
+                        packed_ptr: int8.packed.as_ptr() as usize,
+                        scale_ptr: int8.scales.as_ptr() as usize,
+                        colsum_ptr: int8.colsums.as_ptr() as usize,
+                        bias_ptr: part.bias.map_or(0, |bias| bias.as_ptr() as usize),
+                        out_ptr: part.out.as_ptr() as *mut f32 as usize,
+                    }
+                })
+                .collect();
+            let total_out: usize = specs.iter().map(|spec| spec.out_dim).sum();
+            let work = rows.saturating_mul(in_dim).saturating_mul(total_out);
+            let threads = crate::runtime::threads();
+            let _profile = crate::profile::scope(crate::profile::Phase::Linear);
+            let xp = x.as_ptr() as usize;
+            if threads > 1 && rows >= 12 && work >= 8_000_000 {
+                const MR: usize = 6;
+                let groups = rows.div_ceil(MR);
+                let chunk_groups = groups.div_ceil(threads);
+                let chunk_count = groups.div_ceil(chunk_groups);
+                let smooth_ptr = smooth_inv.as_ptr() as usize;
+                let smooth_len = smooth_inv.len();
+                crate::runtime::install(move || {
+                    (0..chunk_count).into_par_iter().for_each(|chunk| {
+                        let start_group = chunk * chunk_groups;
+                        let end_group = ((chunk + 1) * chunk_groups).min(groups);
+                        if start_group >= end_group {
+                            return;
+                        }
+                        let start_row = start_group * MR;
+                        let end_row = (end_group * MR).min(rows);
+                        let chunk_rows = end_row - start_row;
+                        if chunk_rows == 0 {
+                            return;
+                        }
+                        // SAFETY: disjoint row chunks, validated shapes, and AVX512 VNNI was detected.
+                        unsafe {
+                            let smooth =
+                                std::slice::from_raw_parts(smooth_ptr as *const f32, smooth_len);
+                            linear_int8_vnni_chunk(
+                                xp, in_dim, start_row, chunk_rows, smooth, &specs,
+                            );
+                        }
+                    });
+                });
+            } else {
+                // SAFETY: shapes were validated and AVX512 VNNI was detected.
+                unsafe {
+                    linear_int8_vnni_chunk(xp, in_dim, 0, rows, smooth_inv, &specs);
+                }
+            }
+            return;
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2368,6 +2520,288 @@ unsafe fn finish_6x16_row(
         }
         _mm256_storeu_ps(out, v0);
         _mm256_storeu_ps(out.add(8), v1);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn quantize_activation_chunk(
+    x: &[f32],
+    rows: usize,
+    in_dim: usize,
+    smooth_inv: &[f32],
+    workspace: &mut QuantWorkspace,
+) {
+    assert_eq!(x.len(), rows * in_dim, "INT8 activation shape");
+    assert_eq!(smooth_inv.len(), in_dim, "INT8 smooth shape");
+    assert!(
+        in_dim % 4 == 0,
+        "INT8 input dimension must be divisible by 4"
+    );
+    let padded_rows = rows.div_ceil(6) * 6;
+    workspace.q_x.clear();
+    workspace.q_x.resize(padded_rows * in_dim, 0);
+    workspace.scale_a.clear();
+    workspace.scale_a.resize(padded_rows, 0.0);
+    for row in 0..rows {
+        let x_row = &x[row * in_dim..(row + 1) * in_dim];
+        let mut max_abs = 0.0f32;
+        for j in 0..in_dim {
+            let value = x_row[j] * smooth_inv[j];
+            let abs = value.abs();
+            if abs > max_abs {
+                max_abs = abs;
+            }
+        }
+        let scale = (max_abs / 127.0).max(1e-12);
+        let inv = 1.0 / scale;
+        workspace.scale_a[row] = scale;
+        let dst = &mut workspace.q_x[row * in_dim..(row + 1) * in_dim];
+        for j in 0..in_dim {
+            let value = (x_row[j] * smooth_inv[j] * inv).round_ties_even();
+            let quantized = value.clamp(-127.0, 127.0) as i32;
+            dst[j] = (quantized + 128) as u8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn micro_6x16_vnni(
+    qx: *const u8,
+    x_stride: usize,
+    weight: *const i8,
+    k_len: usize,
+    out: *mut f32,
+    out_stride: usize,
+    valid_rows: usize,
+    scale_w: *const f32,
+    colsum: *const f32,
+    scale_a: *const f32,
+    bias: *const f32,
+    bias_present: bool,
+) {
+    use std::arch::x86_64::{
+        _mm512_add_ps, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32, _mm512_loadu_ps,
+        _mm512_loadu_si512, _mm512_mul_ps, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps,
+        _mm512_setzero_si512, _mm512_storeu_ps, _mm512_sub_ps,
+    };
+    unsafe {
+        let mut c0 = _mm512_setzero_si512();
+        let mut c1 = _mm512_setzero_si512();
+        let mut c2 = _mm512_setzero_si512();
+        let mut c3 = _mm512_setzero_si512();
+        let mut c4 = _mm512_setzero_si512();
+        let mut c5 = _mm512_setzero_si512();
+        let row0 = qx;
+        let row1 = qx.add(x_stride);
+        let row2 = row1.add(x_stride);
+        let row3 = row2.add(x_stride);
+        let row4 = row3.add(x_stride);
+        let row5 = row4.add(x_stride);
+        let mut bp = weight;
+        let mut kk = 0usize;
+        while kk < k_len {
+            let w = _mm512_loadu_si512(bp as *const std::arch::x86_64::__m512i);
+            let a0 = _mm512_set1_epi32(std::ptr::read_unaligned(row0.add(kk) as *const u32) as i32);
+            let a1 = _mm512_set1_epi32(std::ptr::read_unaligned(row1.add(kk) as *const u32) as i32);
+            let a2 = _mm512_set1_epi32(std::ptr::read_unaligned(row2.add(kk) as *const u32) as i32);
+            let a3 = _mm512_set1_epi32(std::ptr::read_unaligned(row3.add(kk) as *const u32) as i32);
+            let a4 = _mm512_set1_epi32(std::ptr::read_unaligned(row4.add(kk) as *const u32) as i32);
+            let a5 = _mm512_set1_epi32(std::ptr::read_unaligned(row5.add(kk) as *const u32) as i32);
+            c0 = _mm512_dpbusd_epi32(c0, a0, w);
+            c1 = _mm512_dpbusd_epi32(c1, a1, w);
+            c2 = _mm512_dpbusd_epi32(c2, a2, w);
+            c3 = _mm512_dpbusd_epi32(c3, a3, w);
+            c4 = _mm512_dpbusd_epi32(c4, a4, w);
+            c5 = _mm512_dpbusd_epi32(c5, a5, w);
+            bp = bp.add(64);
+            kk += 4;
+        }
+        let sw = _mm512_loadu_ps(scale_w);
+        let cs = _mm512_loadu_ps(colsum);
+        let corr = _mm512_mul_ps(cs, _mm512_set1_ps(128.0));
+        let bias_vec = if bias_present {
+            _mm512_loadu_ps(bias)
+        } else {
+            _mm512_setzero_ps()
+        };
+        let finish = |acc: std::arch::x86_64::__m512i, row: usize| {
+            let mut value = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(acc), corr), sw);
+            value = _mm512_mul_ps(value, _mm512_set1_ps(*scale_a.add(row)));
+            if bias_present {
+                value = _mm512_add_ps(value, bias_vec);
+            }
+            _mm512_storeu_ps(out.add(row * out_stride), value);
+        };
+        if valid_rows > 0 {
+            finish(c0, 0);
+        }
+        if valid_rows > 1 {
+            finish(c1, 1);
+        }
+        if valid_rows > 2 {
+            finish(c2, 2);
+        }
+        if valid_rows > 3 {
+            finish(c3, 3);
+        }
+        if valid_rows > 4 {
+            finish(c4, 4);
+        }
+        if valid_rows > 5 {
+            finish(c5, 5);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn linear_int8_vnni_chunk(
+    xp: usize,
+    in_dim: usize,
+    start_row: usize,
+    chunk_rows: usize,
+    smooth_inv: &[f32],
+    specs: &[Int8Part],
+) {
+    let x_chunk = unsafe {
+        std::slice::from_raw_parts(
+            (xp as *const f32).add(start_row * in_dim),
+            chunk_rows * in_dim,
+        )
+    };
+    QUANT_WORKSPACE.with(|cell| {
+        let mut workspace = cell.borrow_mut();
+        unsafe {
+            quantize_activation_chunk(x_chunk, chunk_rows, in_dim, smooth_inv, &mut workspace);
+        }
+        let qx = workspace.q_x.as_ptr();
+        let scale_a = workspace.scale_a.as_ptr();
+        for spec in specs {
+            let packed = unsafe {
+                std::slice::from_raw_parts(spec.packed_ptr as *const i8, spec.out_dim * in_dim)
+            };
+            let scales =
+                unsafe { std::slice::from_raw_parts(spec.scale_ptr as *const f32, spec.out_dim) };
+            let colsums =
+                unsafe { std::slice::from_raw_parts(spec.colsum_ptr as *const f32, spec.out_dim) };
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (spec.out_ptr as *mut f32).add(start_row * spec.out_dim),
+                    chunk_rows * spec.out_dim,
+                )
+            };
+            let mut n = 0usize;
+            while n < spec.out_dim {
+                let panel = unsafe { packed.as_ptr().add((n / 16) * in_dim * 16) };
+                let mut row = 0usize;
+                while row < chunk_rows {
+                    let valid_rows = (chunk_rows - row).min(6);
+                    let bias_ptr = if spec.bias_ptr == 0 {
+                        std::ptr::null()
+                    } else {
+                        unsafe { (spec.bias_ptr as *const f32).add(n) }
+                    };
+                    unsafe {
+                        micro_6x16_vnni(
+                            qx.add(row * in_dim),
+                            in_dim,
+                            panel,
+                            in_dim,
+                            out.as_mut_ptr().add(row * spec.out_dim + n),
+                            spec.out_dim,
+                            valid_rows,
+                            scales.as_ptr().add(n),
+                            colsums.as_ptr().add(n),
+                            scale_a.add(row),
+                            bias_ptr,
+                            spec.bias_ptr != 0,
+                        );
+                    }
+                    row += 6;
+                }
+                n += 16;
+            }
+        }
+    });
+}
+
+fn linear_int8_vnni(
+    x: &[f32],
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    int8: Int8LinearWeight<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    if !avx512_vnni_supported() {
+        panic!("INT8 weights require AVX512 VNNI support");
+    }
+    assert!(
+        in_dim % 4 == 0,
+        "INT8 input dimension must be divisible by 4"
+    );
+    assert_eq!(out_dim % 16, 0, "INT8 output must be a multiple of 16");
+    #[cfg(target_arch = "x86_64")]
+    {
+        let spec = Int8Part {
+            out_dim,
+            packed_ptr: int8.packed.as_ptr() as usize,
+            scale_ptr: int8.scales.as_ptr() as usize,
+            colsum_ptr: int8.colsums.as_ptr() as usize,
+            bias_ptr: bias.map_or(0, |values| values.as_ptr() as usize),
+            out_ptr: out.as_ptr() as *mut f32 as usize,
+        };
+        let work = rows.saturating_mul(in_dim).saturating_mul(out_dim);
+        let threads = crate::runtime::threads();
+        let _profile = crate::profile::scope(crate::profile::Phase::Linear);
+        let xp = x.as_ptr() as usize;
+        if threads > 1 && rows >= 12 && work >= 8_000_000 {
+            const MR: usize = 6;
+            let groups = rows.div_ceil(MR);
+            let chunk_groups = groups.div_ceil(threads);
+            let chunk_count = groups.div_ceil(chunk_groups);
+            let specs = [spec];
+            crate::runtime::install(move || {
+                (0..chunk_count).into_par_iter().for_each(|chunk| {
+                    let start_group = chunk * chunk_groups;
+                    let end_group = ((chunk + 1) * chunk_groups).min(groups);
+                    if start_group >= end_group {
+                        return;
+                    }
+                    let start_row = start_group * MR;
+                    let end_row = (end_group * MR).min(rows);
+                    let chunk_rows = end_row - start_row;
+                    if chunk_rows == 0 {
+                        return;
+                    }
+                    // SAFETY: disjoint chunks, validated dimensions, and AVX512 VNNI was detected.
+                    unsafe {
+                        linear_int8_vnni_chunk(
+                            xp,
+                            in_dim,
+                            start_row,
+                            chunk_rows,
+                            int8.smooth_inv,
+                            &specs,
+                        );
+                    }
+                });
+            });
+        } else {
+            let specs = [spec];
+            // SAFETY: validated dimensions and AVX512 VNNI was detected.
+            unsafe {
+                linear_int8_vnni_chunk(xp, in_dim, 0, rows, int8.smooth_inv, &specs);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (x, rows, in_dim, out_dim, int8, bias, out);
     }
 }
 

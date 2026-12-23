@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::ops::{LinearWeight, pack_weight_panels};
+use crate::ops::{Int8LinearWeight, LinearWeight, avx512_vnni_supported, pack_weight_panels};
 use memmap2::Mmap;
 use serde::Deserialize;
 use std::cell::UnsafeCell;
@@ -327,16 +327,20 @@ fn parse_blob(bytes: &[u8], label: &str) -> Result<ParsedBlob> {
     let entries: Vec<TensorEntry> = serde_json::from_slice(&bytes[dir_start..dir_end])?;
     let mut index = HashMap::with_capacity(entries.len());
     for (position, entry) in entries.iter().enumerate() {
-        if entry.dtype != "f32" {
+        let element_bytes = match entry.dtype.as_str() {
+            "f32" => 4u64,
+            "i8" => 1u64,
+            other => {
+                return Err(Error::new(format!(
+                    "tensor {}: unsupported dtype {} (supported: f32, i8)",
+                    entry.name, other
+                )));
+            }
+        };
+        if entry.offset % element_bytes != 0 {
             return Err(Error::new(format!(
-                "tensor {}: unsupported dtype {} (currently stores FP32 tensors only)",
-                entry.name, entry.dtype
-            )));
-        }
-        if entry.offset % 4 != 0 {
-            return Err(Error::new(format!(
-                "tensor {}: offset is not 4-byte aligned",
-                entry.name
+                "tensor {}: offset is not {}-byte aligned",
+                entry.name, element_bytes
             )));
         }
         let elements = entry
@@ -346,7 +350,7 @@ fn parse_blob(bytes: &[u8], label: &str) -> Result<ParsedBlob> {
             .ok_or_else(|| Error::new(format!("tensor {}: shape overflows", entry.name)))?;
         let expected = u64::try_from(elements)
             .ok()
-            .and_then(|count| count.checked_mul(4))
+            .and_then(|count| count.checked_mul(element_bytes))
             .ok_or_else(|| Error::new(format!("tensor {}: byte size overflows", entry.name)))?;
         if entry.bytes != expected {
             return Err(Error::new(format!(
@@ -489,6 +493,12 @@ impl Blob {
             .copied()
             .ok_or_else(|| Error::new(format!("missing tensor {name:?} in blob")))?;
         let entry = &self.entries[position];
+        if entry.dtype != "f32" {
+            return Err(Error::new(format!(
+                "tensor {name}: dtype {} is not f32",
+                entry.dtype
+            )));
+        }
         let start = usize::try_from(self.data_offset + entry.offset)
             .map_err(|_| Error::new(format!("tensor {name}: offset overflows usize")))?;
         let end = start + entry.bytes as usize;
@@ -499,6 +509,36 @@ impl Blob {
             data,
             shape: &entry.shape,
         })
+    }
+
+    fn tensor_bytes_exact(
+        &self,
+        name: &str,
+        expected_shape: &[usize],
+        expected_dtype: &str,
+    ) -> Result<&[u8]> {
+        let position = self
+            .index
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::new(format!("missing tensor {name:?} in blob")))?;
+        let entry = &self.entries[position];
+        if entry.dtype != expected_dtype || entry.shape != expected_shape {
+            return Err(Error::new(format!(
+                "tensor {name}: dtype/shape {}/{:?} does not match expected {expected_dtype}/{:?}",
+                entry.dtype, entry.shape, expected_shape
+            )));
+        }
+        let start = usize::try_from(self.data_offset + entry.offset)
+            .map_err(|_| Error::new(format!("tensor {name}: offset overflows usize")))?;
+        let end = start + entry.bytes as usize;
+        Ok(&self.bytes()[start..end])
+    }
+
+    pub fn i8_exact(&self, name: &str, expected_shape: &[usize]) -> Result<&[i8]> {
+        let raw = self.tensor_bytes_exact(name, expected_shape, "i8")?;
+        bytemuck::try_cast_slice::<u8, i8>(raw)
+            .map_err(|error| Error::new(format!("tensor {name}: invalid i8 slice: {error}")))
     }
 
     pub fn tensor_exact(&self, name: &str, expected_shape: &[usize]) -> Result<&[f32]> {
@@ -531,6 +571,36 @@ impl Blob {
     /// blobs, 2-D weights whose output dimension is a multiple of 16 are repacked in place once;
     /// mmap blobs keep row-major weights.
     pub fn linear_exact(&self, name: &str, expected_shape: &[usize]) -> Result<LinearWeight<'_>> {
+        let quant_name = format!("{name}.int8_packed");
+        if self.index.contains_key(&quant_name) {
+            if !avx512_vnni_supported() {
+                return Err(Error::new(format!(
+                    "INT8 tensor {name} requires AVX512 VNNI support"
+                )));
+            }
+            if expected_shape.len() != 2
+                || expected_shape[0] % 16 != 0
+                || expected_shape[1] % 4 != 0
+            {
+                return Err(Error::new(format!(
+                    "INT8 tensor {name}: shape {expected_shape:?} must have out%16==0 and in%4==0"
+                )));
+            }
+            let out_dim = expected_shape[0];
+            let in_dim = expected_shape[1];
+            let packed = self.i8_exact(&quant_name, expected_shape)?;
+            let scales = self.tensor_exact(&format!("{name}.weight_scale"), &[out_dim])?;
+            let colsums = self.tensor_exact(&format!("{name}.weight_colsum"), &[out_dim])?;
+            let smooth_inv = self.tensor_exact(&format!("{name}.smooth_inv"), &[in_dim])?;
+            return Ok(LinearWeight::Int8Vnni(Int8LinearWeight {
+                packed,
+                scales,
+                colsums,
+                smooth_inv,
+                out_dim,
+                in_dim,
+            }));
+        }
         let position = self
             .index
             .get(name)
