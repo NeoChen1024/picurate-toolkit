@@ -1,12 +1,12 @@
 # picurate-cpu
 
-`picurate-cpu` is a standalone x86-64 CPU embedding engine and OpenAI-compatible HTTP server written in Rust. It runs **EmbeddingGemma 2** (text, image, and audio) and **SigLIP2 NaFlex** (text and image) with zero GPU, Python, or external shared library dependencies.
+`picurate-cpu` is a standalone x86-64 CPU inference engine and HTTP server written in Rust. It runs **EmbeddingGemma 2** (text, image, and audio), **SigLIP2 NaFlex** (text and image), and **PixAI Tagger v1.0** (`ViTDetTagger` Danbooru image tagging) with zero GPU, Python, or external shared library dependencies.
 
 ## Features
 
 - **Runtime SIMD dispatch**: compiles for `x86-64-v3` (`AVX2` + `FMA`) and dispatches automatically to `AVX2`, `AVX-VNNI`, `AVX512F`, or `AVX512-VNNI` (`--isa` overrides selection).
 - **FP32 and W8A8 INT8**: loads packed `safetensors` directories without runtime repacking.
-- **OpenAI-compatible embeddings daemon (`serve`)**: supports single-model or dual-model loading, TCP and Unix domain sockets, bounded queues, Stage-1 image downscaling and audio Log-Mel extraction, graceful drain, `systemd` notify integration, structured logs (`text` or JSONL), `X-Request-Id`, `Server-Timing`, and Prometheus `/metrics`.
+- **OpenAI-compatible embeddings and tagging daemon (`serve`)**: loads any non-empty subset of EmbeddingGemma 2, SigLIP2 NaFlex, and PixAI Tagger v1.0 over TCP and Unix domain sockets, with bounded queues, Stage-1 image downscaling and audio Log-Mel extraction, graceful drain, `systemd` notify integration, structured logs (`text` or JSONL), `X-Request-Id`, `Server-Timing`, and Prometheus `/metrics`.
 - **Built-in benchmarking (`bench`)**: runs in-process synthetic and real-image sweeps over ISA, threads, worker groups, batch sizes, and weight backing (`ram` vs `mmap`).
 - **Topology-aware scaling**: discovers physical cores, NUMA nodes, and L3 domains natively without `libhwloc`, pinning isolated worker groups to NUMA-local 2 MiB THP replicas.
 
@@ -45,11 +45,18 @@ docker build -t picurate-cpu native/
 
 ## Model directories
 
-Each model directory contains three files: `config.json`, `tokenizer.json`, and `model.safetensors`. You can either download pre-packed model directories or convert official HuggingFace checkpoints with `native/tools/pack_model.py` (see [docs/cpu-engine.md](../docs/cpu-engine.md)).
+`picurate-cpu` runs strictly offline and reads model directories from local disk. Each packed model directory contains `config.json`, `model.safetensors`, and (for text/multimodal models) `tokenizer.json`. Download pre-packed directories with the Hugging Face CLI:
 
-## Running the OpenAI-compatible server
+```shell
+# Default branch (main) holds W8A8 INT8 weights; add --revision fp32 for FP32 reference weights.
+hf download <namespace>/<model-repo> --local-dir ./models/<model-dir>
+```
 
-Load one model or both. Passing only the model you need avoids loading unused weights into RAM.
+Or convert official Hugging Face checkpoints locally with `native/tools/pack_model.py` (see [docs/cpu-engine.md](../docs/cpu-engine.md)).
+
+## Running the server
+
+Load any non-empty subset of models. Passing only the models you need avoids loading unused weights into RAM.
 
 ### Single model (EmbeddingGemma 2)
 
@@ -68,23 +75,33 @@ picurate-cpu serve \
   --host 127.0.0.1 --port 8000
 ```
 
-### Dual model (both models together)
+### Single model (PixAI Tagger v1.0)
+
+```shell
+picurate-cpu serve \
+  --tagger-dir /path/to/pixai-tagger-int8 \
+  --host 127.0.0.1 --port 8000
+```
+
+### Multiple models together
 
 ```shell
 picurate-cpu serve \
   --embeddinggemma-dir /path/to/embeddinggemma2-int8 \
   --siglip2-dir /path/to/siglip2-int8 \
+  --tagger-dir /path/to/pixai-tagger-int8 \
   --host 127.0.0.1 --port 8000 \
   --slow-request-ms 2000 \
   --stats-interval-secs 60
 ```
 
-At startup, the server logs `event="startup"` with `openai_models="..."` and one `event="model_ready"` line per loaded model showing its exact OpenAI API `"model"` identifier, precision, modalities, and dimensions:
+At startup, the server logs `event="startup"` with `openai_models="..."` and one `event="model_ready"` line per loaded model showing its exact API `"model"` identifier, precision, modalities, and dimensions:
 
-| Loaded directory flag | OpenAI API `model` ID | Modalities | Dimensions |
-| --- | --- | --- | --- |
-| `--embeddinggemma-dir` | `embeddinggemma-2` | `text`, `image`, `audio` (or `text` only) | `768` (MRL: `512`, `256`, `128`) |
-| `--siglip2-dir` | `siglip2-so400m-patch16-naflex` | `text`, `image` (or `text` only) | `1152` |
+| Loaded directory flag | API `model` ID | Endpoint | Modalities | Output |
+| --- | --- | --- | --- | --- |
+| `--embeddinggemma-dir` | `embeddinggemma-2` | `POST /v1/embeddings` | `text`, `image`, `audio` (or `text` only) | `768`-d (MRL: `512`, `256`, `128`) |
+| `--siglip2-dir` | `siglip2-so400m-patch16-naflex` | `POST /v1/embeddings` | `text`, `image` (or `text` only) | `1152`-d |
+| `--tagger-dir` | `pixai-tagger-v1.0` | `POST /v1/tag`, `GET /v1/tagger/vocabulary` | `image` | `30877` Danbooru tag probabilities (`sparse` or `probs_base64`) |
 
 ## API examples
 
@@ -121,6 +138,18 @@ print(len(resp.data[0].embedding), resp.usage.prompt_tokens)
 ```
 
 Image and audio inputs accept OpenAI-style content parts (`{"type": "image_url", ...}`, `{"type": "input_audio", ...}`, and `{"type": "audio_url", ...}`). Set `"normalize": false` to receive raw unnormalized vectors for Euclidean distance retrieval.
+
+Image tagging with `POST /v1/tag`:
+
+```shell
+IMG_B64=$(base64 -w0 sample.png)
+curl -s http://127.0.0.1:8000/v1/tag \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"pixai-tagger-v1.0\",\"input\":[\"data:image/png;base64,${IMG_B64}\"],\"score_floor\":0.15}" \
+  | jq '.data[0].tags[:10]'
+```
+
+Pass `"encoding_format": "probs_base64"` to receive the full 30,877-element little-endian `f32` probability vector (used by `picurate-tag run` / `picurate-tag update --native-endpoint http://127.0.0.1:8000`). Fetch the full vocabulary and per-category F1 thresholds once from `GET /v1/tagger/vocabulary`.
 
 ## Built-in benchmarking
 

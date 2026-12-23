@@ -24,6 +24,7 @@ import numpy as np
 
 SIGLIP_API_MODEL = "siglip2-so400m-patch16-naflex"
 GEMMA_API_MODEL = "embeddinggemma-2"
+TAGGER_API_MODEL = "pixai-tagger-v1.0"
 SIGLIP_IMAGE_TOWER = "naflexvit_so400m_patch16_siglip.v2_webli"
 DEFAULT_SIGLIP_SEQ_LEN = 1024
 NATIVE_TAG = ":native-"
@@ -114,6 +115,16 @@ class SiglipDaemonInfo:
     database_model_id: str
     bound_database_model_id: str
     image_supported: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TaggerDaemonInfo:
+    endpoint: str
+    model_id: str
+    precision: str
+    dtype_name: str
+    image_size: int
+    num_classes: int
 
 
 class NativeDaemonClient:
@@ -259,6 +270,75 @@ class NativeDaemonClient:
             bound_database_model_id=bound,
             image_supported=image_supported,
         )
+
+    def tagger_info(self) -> TaggerDaemonInfo:
+        models = self.list_models()
+        info = models.get(TAGGER_API_MODEL)
+        if info is None:
+            raise NativeDaemonError(f"Daemon at {self.endpoint} does not serve {TAGGER_API_MODEL!r}")
+        precision = str(info.get("precision") or "unknown")
+        dtype_name = str(info.get("dtype_name") or f"native-{precision}")
+        model_id = str(info.get("bound_database_model_id") or info.get("database_model_id") or TAGGER_API_MODEL)
+        image_size = int(info.get("image_size") or 1008)
+        num_classes = int(info.get("num_classes") or 0)
+        if num_classes <= 0:
+            raise NativeDaemonError(f"Daemon at {self.endpoint} returned invalid num_classes for {TAGGER_API_MODEL!r}")
+        return TaggerDaemonInfo(
+            endpoint=self.endpoint,
+            model_id=model_id,
+            precision=precision,
+            dtype_name=dtype_name,
+            image_size=image_size,
+            num_classes=num_classes,
+        )
+
+    def tagger_vocabulary(self) -> dict[str, Any]:
+        body = self._request_json("GET", "/v1/tagger/vocabulary")
+        if not isinstance(body, dict) or not isinstance(body.get("tags"), list) or not isinstance(body.get("tags_split"), list):
+            raise NativeDaemonError(f"Unexpected /v1/tagger/vocabulary response from {self.endpoint}")
+        return body
+
+    def _decode_tag_probs(self, body: Any, expected_count: int) -> tuple[np.ndarray, list[tuple[int, int, str]]]:
+        items = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(items, list) or len(items) != expected_count:
+            raise NativeDaemonError(f"Expected {expected_count} tag results from {self.endpoint}, got {body!r}")
+        ordered = sorted(items, key=lambda d: int(d["index"]))
+        rows = [np.frombuffer(base64.b64decode(item["probs_base64"]), dtype="<f4") for item in ordered]
+        out = np.empty((expected_count, rows[0].shape[0]), dtype=np.float32)
+        metas: list[tuple[int, int, str]] = []
+        for idx, (item, vec) in enumerate(zip(ordered, rows)):
+            out[idx] = vec
+            metas.append((int(item.get("width") or 0), int(item.get("height") or 0), str(item.get("format") or "UNKNOWN")))
+        return out, metas
+
+    def tag_image_bytes(
+        self,
+        images: Sequence[tuple[bytes, str]],
+        *,
+        model: str = TAGGER_API_MODEL,
+    ) -> tuple[np.ndarray, list[tuple[int, int, str]]]:
+        """Tag ``(raw_bytes, mime_type)`` images via ``POST /v1/tag`` (``probs_base64``).
+
+        Returns ``(probs_f32 [N, num_classes], [(width, height, format), ...])``.
+        """
+        if not images:
+            return np.empty((0, 0), dtype=np.float32), []
+        prob_chunks: list[np.ndarray] = []
+        metas: list[tuple[int, int, str]] = []
+        step = self.max_request_samples
+        for start in range(0, len(images), step):
+            sub = images[start : start + step]
+            formatted = [f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}" for raw, mime in sub]
+            payload = {
+                "model": model,
+                "input": formatted,
+                "encoding_format": "probs_base64",
+            }
+            chunk_probs, chunk_metas = self._decode_tag_probs(self._request_json("POST", "/v1/tag", payload), len(sub))
+            prob_chunks.append(chunk_probs)
+            metas.extend(chunk_metas)
+        probs = prob_chunks[0] if len(prob_chunks) == 1 else np.concatenate(prob_chunks, axis=0)
+        return probs, metas
 
     def _decode_embeddings(self, body: Any, expected_count: int) -> np.ndarray:
         items = body.get("data") if isinstance(body, dict) else None

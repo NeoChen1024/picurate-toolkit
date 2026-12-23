@@ -4,6 +4,8 @@ CPU engine (``NativeTagger``)."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import io
 import json
 import logging
 import os
@@ -13,8 +15,10 @@ from typing import Any
 
 import numpy as np
 import PIL.Image
+from blake3 import blake3
 
 from ..common.images import ImageRecord, Item, Roots
+from ..common.native_client import NativeDaemonClient, NativeDaemonError
 
 logger = logging.getLogger(__name__)
 
@@ -392,3 +396,191 @@ class NativeTagger:
 
     def close(self) -> None:
         self._engine = None
+
+
+_EXT_MIME: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".jfif": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".gif": "image/gif",
+}
+_PASSTHROUGH_FORMATS: dict[str, str] = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+    "BMP": "image/bmp",
+}
+_PASSTHROUGH_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _pil_to_white_bmp(img: PIL.Image.Image) -> tuple[bytes, str]:
+    if img.mode != "RGB":
+        rgba = img.convert("RGBA")
+        canvas = PIL.Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        canvas.alpha_composite(rgba)
+        img = canvas.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="BMP")
+    return buf.getvalue(), "image/bmp"
+
+
+class _RemoteTaggerPreprocess:
+    """Picklable PIL -> ``(encoded_bytes, mime)`` preprocessor for ``RemoteNativeTagger``."""
+
+    def __call__(self, img: PIL.Image.Image) -> tuple[bytes, str]:
+        fp = getattr(img, "fp", None)
+        fmt = (img.format or "").upper()
+        raw = fp.getvalue() if isinstance(fp, io.BytesIO) else None
+        if raw is not None and fmt in _PASSTHROUGH_FORMATS and len(raw) <= _PASSTHROUGH_MAX_BYTES:
+            img.load()
+            return raw, _PASSTHROUGH_FORMATS[fmt]
+        return _pil_to_white_bmp(img)
+
+
+class RemoteNativeTagger:
+    """Remote Rust CPU tagger backed by a running ``picurate-cpu serve --tagger-dir`` daemon (zero PyTorch)."""
+
+    def __init__(self, endpoint: str, *, batch_size: int = 4, timeout: float = 180.0):
+        self._client = NativeDaemonClient(endpoint, timeout=timeout, max_request_samples=max(batch_size, 1))
+        info = self._client.tagger_info()
+        vocab = self._client.tagger_vocabulary()
+        self.endpoint = info.endpoint
+        self.model_id = info.model_id
+        self.dtype_name = info.dtype_name
+        self.config = vocab
+        self.image_size = info.image_size
+        self.batch_size = batch_size
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="picurate-tagger-rpc")
+        logger.info(
+            "Connected to picurate-cpu tagger daemon %s (%s, %s, image_size=%d, classes=%d)",
+            self.endpoint,
+            self.model_id,
+            self.dtype_name,
+            self.image_size,
+            info.num_classes,
+        )
+
+    def get_preprocessor(self) -> _RemoteTaggerPreprocess:
+        return _RemoteTaggerPreprocess()
+
+    def submit(self, preprocessed: Sequence[tuple[bytes, str]]) -> PendingProbs:
+        if not preprocessed:
+            raise ValueError("Empty batch")
+        batch = list(preprocessed)
+        fut = self._pool.submit(self._client.tag_image_bytes, batch)
+        return PendingProbs(fut, len(batch), None)
+
+    def collect(self, pending: PendingProbs) -> np.ndarray:
+        if isinstance(pending.out, concurrent.futures.Future):
+            probs, _ = pending.out.result()
+            return probs
+        return np.asarray(pending.out, dtype=np.float32)
+
+    def _tag_with_fallback(
+        self,
+        batch_meta: list[tuple[Item, str, float, int, bytes, bytes, str]],
+    ) -> list[tuple[ImageRecord, np.ndarray]]:
+        payload = [(raw, mime) for _, _, _, _, _, raw, mime in batch_meta]
+        try:
+            probs, img_metas = self._client.tag_image_bytes(payload)
+            return [
+                (
+                    ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3),
+                    probs[idx],
+                )
+                for idx, ((item, _, mtime, size, b3, _, _), (w, h, fmt)) in enumerate(zip(batch_meta, img_metas))
+            ]
+        except NativeDaemonError as exc:
+            if exc.status not in (400, 413):
+                raise
+        # One or more images in the batch failed server-side decode (for example TIFF or a corrupt file):
+        # isolate per image and fall back to PIL white-composited BMP when PIL can open it.
+        out: list[tuple[ImageRecord, np.ndarray]] = []
+        for item, fpath, mtime, size, b3, raw, mime in batch_meta:
+            try:
+                probs, img_metas = self._client.tag_image_bytes([(raw, mime)])
+                w, h, fmt = img_metas[0]
+                out.append((ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3), probs[0]))
+                continue
+            except NativeDaemonError as exc:
+                if exc.status not in (400, 413):
+                    raise
+            try:
+                with PIL.Image.open(fpath) as img:
+                    fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
+                    w, h = img.size
+                    bmp_bytes, bmp_mime = _pil_to_white_bmp(img)
+                probs, _ = self._client.tag_image_bytes([(bmp_bytes, bmp_mime)])
+                out.append((ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3), probs[0]))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping %s: %s", fpath, exc)
+        return out
+
+    def encode_candidates(
+        self,
+        roots: Roots,
+        candidates: Sequence[Item],
+        finish_batch: Callable[[list[ImageRecord], PendingProbs], object],
+        *,
+        batch_size: int,
+        workers: int | None = None,
+        progress: Callable[[int], object] | None = None,
+    ) -> int:
+        if not candidates:
+            return 0
+        done_total = 0
+        in_flight: tuple[concurrent.futures.Future[list[tuple[ImageRecord, np.ndarray]]], int] | None = None
+
+        def drain() -> None:
+            nonlocal in_flight, done_total
+            if in_flight is None:
+                return
+            fut, submitted = in_flight
+            in_flight = None
+            pairs = fut.result()
+            if pairs:
+                recs = [r for r, _ in pairs]
+                probs = np.stack([p for _, p in pairs], axis=0)
+                finish_batch(recs, PendingProbs(probs, len(recs), None))
+                done_total += len(recs)
+            if progress is not None:
+                progress(submitted)
+
+        batch_meta: list[tuple[Item, str, float, int, bytes, bytes, str]] = []
+        for item in candidates:
+            fpath = item.file(roots)
+            try:
+                st = os.stat(fpath)
+                with open(fpath, "rb") as f:
+                    raw = f.read()
+                b3 = blake3(raw).digest()
+            except OSError as exc:
+                logger.warning("Skipping %s: %s", fpath, exc)
+                if progress is not None:
+                    progress(1)
+                continue
+            ext = os.path.splitext(item.path)[1].lower()
+            mime = _EXT_MIME.get(ext, "application/octet-stream")
+            batch_meta.append((item, fpath, st.st_mtime, st.st_size, b3, raw, mime))
+            if len(batch_meta) >= batch_size:
+                submitted = len(batch_meta)
+                fut = self._pool.submit(self._tag_with_fallback, batch_meta)
+                batch_meta = []
+                drain()
+                in_flight = (fut, submitted)
+
+        if batch_meta:
+            submitted = len(batch_meta)
+            fut = self._pool.submit(self._tag_with_fallback, batch_meta)
+            drain()
+            in_flight = (fut, submitted)
+
+        drain()
+        return done_total
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+        self._client.close()

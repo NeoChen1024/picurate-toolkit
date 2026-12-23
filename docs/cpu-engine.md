@@ -195,11 +195,11 @@ The extension exposes:
 
 ### HTTP and Unix-socket daemon (`picurate-cpu serve`)
 
-The `picurate-cpu serve` daemon loads EmbeddingGemma 2 (`--embeddinggemma-dir`), SigLIP2 (`--siglip2-dir`), or both, and runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
+The `picurate-cpu serve` daemon loads any non-empty subset of EmbeddingGemma 2 (`--embeddinggemma-dir`), SigLIP2 (`--siglip2-dir`), and PixAI Tagger v1.0 (`--tagger-dir`), and runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
 
 - Stage 0 enforces `--max-body-bytes` (default 256 MiB), `--max-samples-per-request` (default 64), `--max-queue-depth` (default 64), and post-downscale `--max-queued-bytes` (default 256 MiB). When full, it returns `HTTP 429` with `Retry-After: 1`.
-- Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB), `--max-image-pixels` (default 179 Mpx), and `--max-audio-seconds` (default 30.0 s). Image workers decode full-resolution RGB and immediately downscale to exact target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens). Audio workers decode packets, abort early with `HTTP 413` if duration exceeds `--max-audio-seconds`, resample to 16,000 Hz mono, and immediately extract compact `[T_mel, 128]` `f32` Log-Mel spectrograms (`<= 1.47 MiB` at 30.0 s) before dropping PCM buffers and releasing decode permits.
-- Stage 2 enqueues compact text, pre-downscaled image, or pre-extracted Log-Mel audio requests into a lock-free-across-await fair scheduler.
+- Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB), `--max-image-pixels` (default 179 Mpx), and `--max-audio-seconds` (default 30.0 s). Image workers decode full-resolution RGB and immediately downscale to exact target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens; `<= 2.91 MiB` white-composited letterbox CHW for PixAI Tagger at 1008 x 1008). Audio workers decode packets, abort early with `HTTP 413` if duration exceeds `--max-audio-seconds`, resample to 16,000 Hz mono, and immediately extract compact `[T_mel, 128]` `f32` Log-Mel spectrograms (`<= 1.47 MiB` at 30.0 s) before dropping PCM buffers and releasing decode permits.
+- Stage 2 enqueues compact text, pre-downscaled image, pre-extracted Log-Mel audio, or preprocessed tagger requests into a lock-free-across-await fair scheduler.
 - Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, enforces `--request-timeout-ms` (`HTTP 504`), and drops disconnected client requests before compute and between image sub-batches.
 
 On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), rejects new work with `HTTP 503`, drains in-flight requests up to `--drain-timeout-ms`, emits a shutdown summary, and unlinks any Unix socket file.
@@ -207,9 +207,9 @@ On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`
 Daemon observability and request logging:
 
 - The server writes structured `tracing` events to `stderr` in `text` (default) or flattened JSONL (`--log-format json`).
-- `--log-level` selects `error`, `warn`, `info` (default), or `debug`, and `RUST_LOG` overrides it. At `info`, the server logs `startup` (including loaded `openai_models`), one `model_ready` event per loaded model, `/v1/embeddings` outcomes, rolling stats, draining, and shutdown; probe routes (`/health`, `/readyz`, `/metrics`, `/v1/models`) log at `debug` only.
+- `--log-level` selects `error`, `warn`, `info` (default), or `debug`, and `RUST_LOG` overrides it. At `info`, the server logs `startup` (including loaded `openai_models`), one `model_ready` event per loaded model, `/v1/embeddings` and `/v1/tag` outcomes, rolling stats, draining, and shutdown; probe routes (`/health`, `/readyz`, `/metrics`, `/v1/models`, `/v1/tagger/vocabulary`) log at `debug` only.
 - `--log-timestamps` selects `auto` (default), `on`, or `off`. In `auto` mode, the server omits timestamps in `text` logs when `JOURNAL_STREAM` is set under `systemd`.
-- Each `/v1/embeddings` request preserves a valid printable-ASCII `X-Request-Id` header (up to 128 bytes) or assigns a monotonic ID (`r000001`). The server echoes `X-Request-Id` on every response and attaches `Server-Timing` (`decode`, `queue`, `compute`, `total`) on `HTTP 200`.
+- Each `/v1/embeddings` and `/v1/tag` request preserves a valid printable-ASCII `X-Request-Id` header (up to 128 bytes) or assigns a monotonic ID (`r000001`). The server echoes `X-Request-Id` on every response and attaches `Server-Timing` (`decode`, `queue`, `compute`, `total`) on `HTTP 200`.
 - Request logs record model, request kind (`text`, `image`, `audio`, or `multimodal`), counts, stage timings, pure-inference throughput (`tok_per_s` and `img_per_s`), worker group, and coalesced batch size. Logs never include user prompts or raw media payloads.
 - `--slow-request-ms` logs completed requests at `WARN` with `slow=true` when total latency reaches the threshold. Client disconnects log `status=499` (`code="client_cancelled"`). `--stats-interval-secs` emits periodic rolling throughput and queue-peak summaries whenever traffic occurs.
 
@@ -219,7 +219,7 @@ CLI commands (`picurate-cpu`):
 - `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
 - `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
 - `bench --model-dir <dir> [--workloads auto|text|image|audio|image-dir] [--isa auto] [--threads 0] [--worker-groups 0] [--batch-size 1] [--backing ram] [--image-dir <dir>] [--format table|json|csv]`
-- `serve [--embeddinggemma-dir <dir>] [--siglip2-dir <dir>] [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+- `serve [--embeddinggemma-dir <dir>] [--siglip2-dir <dir>] [--tagger-dir <dir>] [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
 
 Standalone packaging, static `musl` release tarballs, `systemd` units, and Docker Compose deployment instructions live in [native/README.md](../native/README.md).
 
@@ -238,11 +238,14 @@ HTTP endpoints:
 - `GET /metrics`: exposes Prometheus text counters, gauges, per-`(model, kind)` request/sample/token counters, and total-latency and compute-latency histograms (`picurate_cpu_request_duration_seconds` and `picurate_cpu_compute_duration_seconds`).
 - `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-{fp32|w8a8}@{patch_budget}`), dimensions, `image_supported`, `audio_supported`, `max_audio_seconds`, and SigLIP2 logit parameters.
 - `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"text"`, `"image_url"`, `"input_audio"` (`{"data": "<base64>", "format": "wav"}`), and `"audio_url"` (`"data:audio/...;base64,..."`) content parts (freely interleaved on `embeddinggemma-2`), `"encoding_format"` (`"float"` or `"base64"`), and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate-dedupe` and `picurate-curate`).
+- `GET /v1/tagger/vocabulary`: returns the loaded `pixai-tagger-v1.0` vocabulary (`tags`, `tags_split`, `category_best_threshold`, `tags_best_threshold`, `model_id`, `precision`, `dtype_name`, `image_size`, `num_classes`).
+- `POST /v1/tag`: tags one or more base64/data-URL images with `pixai-tagger-v1.0`. `"encoding_format"` selects `"sparse"` (default: tags with `prob >= score_floor`, default `0.05`, plus all 4 rating tags) or `"probs_base64"` (base64 little-endian `f32[30877]`, used by `picurate-tag --native-endpoint`).
 
 Python tools in `native/tools/` (run with `.venv/bin/python`):
 
 - `golden.py` and `baseline.py`: generate local FP32 reference fixtures and PyTorch CPU latency baselines under `native/golden/`.
 - `pack_model.py` and `calibrate.py`: calibrate W8A8 weights on GPU and pack FP32 or W8A8 model directories.
+- `publish_hf.py`: generates Hugging Face Model Cards from packed `config.json` metadata (with privacy checks) and uploads W8A8 (`main` branch) or FP32 (`fp32` branch) directories in one atomic commit (`--dry-run` by default; `--upload --repo-id <ns/repo>` to publish).
 - `check_r1.py`, `check_r2.py`, `check_r3.py`, `check_int8.py`, `check_daemon.py`, and `check_python_integration.py`: verify tokenizers, preprocessing, per-layer traces, INT8 cosine gates, daemon backpressure/timeouts/UDS/drain, and `picurate-dedupe`/`picurate-curate` integration.
 - `shadow_compare.py`, `benchmark.py`, and `server_benchmark.py`: compare raw Euclidean distance geometry on image collections and measure latency, memory, and concurrent throughput.
 

@@ -102,6 +102,8 @@ and `4` on CPU. When `picurate_native` is installed, image decoding, white-backg
 letterboxing run in Rust into a double-buffered pinned `uint8` ring with on-GPU normalization, avoiding full-resolution
 float32 CPU buffers. Passing `--native-model-dir <dir>` (packed with `native/tools/pack_model.py --model pixai-tagger`,
 FP32 or W8A8 INT8) runs the entire tagger in-process on CPU through `picurate_native` without importing PyTorch
-([native CPU engine](cpu-engine.md)), binding `tags.sqlite` to `dtype = native-fp32` or `native-w8a8`. `--compile`
+([native CPU engine](cpu-engine.md)), binding `tags.sqlite` to `dtype = native-fp32` or `native-w8a8`. Passing
+`--native-endpoint <http://host:port|unix:///path/to.sock>` talks to a running `picurate-cpu serve --tagger-dir`
+daemon with the same zero-PyTorch execution and database binding. `--compile`
 compiles one static shape, padding the last batch: about 50% faster, roughly 14 img/s on an RTX 4080-class GPU, and
 about 1 GiB of VRAM at batch 1.

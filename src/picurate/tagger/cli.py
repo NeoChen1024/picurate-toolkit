@@ -26,6 +26,7 @@ from ..common.log import setup_logging
 from ..common.pipeline import run_pipeline
 
 _DEFAULT_RUN_PIPELINE = run_pipeline
+from ..common.native_client import NativeDaemonError
 from ..project.captions import COMBINE_MODES, TAGS, settings
 from ..project.project import Project
 from .captions import (
@@ -42,7 +43,7 @@ from .captions import (
     split_tag_list,
 )
 from .tag_db import Binding, TagDB, TagDBMismatchError, default_score_floor
-from .tagger import DEFAULT_TAGGER_REPO, PRECISIONS, NativeTagger, PendingProbs, Tagger
+from .tagger import DEFAULT_TAGGER_REPO, PRECISIONS, NativeTagger, PendingProbs, RemoteNativeTagger, Tagger
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +223,8 @@ model_options = _options(
     click.option("--revision", default=None, help="Hub revision (default: the snapshot this implementation was verified against, for the default model)."),
     click.option("--native-model-dir", type=click.Path(exists=True, file_okay=False), default=None, help="Run in-process on CPU via picurate_native using this packed pixai-tagger model directory (no PyTorch required)."),
     click.option("--native-isa", type=click.Choice(("auto", "avx2", "avx-vnni", "avx512")), default="auto", show_default=True, help="SIMD instruction set override for --native-model-dir."),
-    click.option("--device", "-c", default=None, help="PyTorch device (default: cuda if available, else cpu). Ignored with --native-model-dir."),
+    click.option("--native-endpoint", default=None, help="Tag images through a running 'picurate-cpu serve --tagger-dir' daemon (http://host:port or unix:///path/to.sock; no PyTorch required)."),
+    click.option("--device", "-c", default=None, help="PyTorch device (default: cuda if available, else cpu). Ignored with --native-model-dir or --native-endpoint."),
     click.option("--dtype", type=click.Choice(PRECISIONS), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),
     click.option("--compile", "compile_", is_flag=True, help="torch.compile for a fixed batch shape: ~1.5x faster on an RTX 4080 SUPER, slower start."),
     click.option("--batch-size", "-b", type=click.IntRange(1), default=None,
@@ -273,14 +275,24 @@ def _output_path(value: str | None) -> str | None:
     return value
 
 
-def _tagger(kw: dict) -> Tagger | NativeTagger:
+def _tagger(kw: dict) -> Tagger | NativeTagger | RemoteNativeTagger:
     native_dir = kw.pop("native_model_dir")
     native_isa = kw.pop("native_isa")
+    native_endpoint = kw.pop("native_endpoint")
     device = kw.pop("device")
     model = kw.pop("model")
     revision = kw.pop("revision")
     dtype = kw.pop("dtype")
     compile_ = kw.pop("compile_")
+    if native_dir is not None and native_endpoint is not None:
+        raise click.UsageError("--native-model-dir and --native-endpoint cannot be used together")
+    if native_endpoint is not None:
+        if kw["batch_size"] is None:
+            kw["batch_size"] = 4
+        try:
+            return RemoteNativeTagger(native_endpoint, batch_size=kw["batch_size"])
+        except (ValueError, NativeDaemonError) as exc:
+            raise click.ClickException(str(exc)) from exc
     if native_dir is not None:
         if kw["batch_size"] is None:
             kw["batch_size"] = 4

@@ -86,7 +86,7 @@ enum Command {
         #[arg(long, default_value_t = IsaChoice::Auto)]
         isa: IsaChoice,
     },
-    /// Serve the OpenAI-compatible embeddings API for one or both loaded model directories
+    /// Serve the OpenAI-compatible embeddings API (and /v1/tag when --tagger-dir is loaded)
     Serve {
         /// Packed EmbeddingGemma 2 model directory (optional; provide at least one model directory)
         #[arg(long)]
@@ -94,6 +94,9 @@ enum Command {
         /// Packed SigLIP2 NaFlex model directory (optional; provide at least one model directory)
         #[arg(long)]
         siglip2_dir: Option<PathBuf>,
+        /// Packed PixAI Tagger model directory for POST /v1/tag (optional; provide at least one model directory)
+        #[arg(long)]
+        tagger_dir: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8000)]
@@ -1108,6 +1111,7 @@ fn run() -> Result<()> {
         Command::Serve {
             embeddinggemma_dir,
             siglip2_dir,
+            tagger_dir,
             host,
             port,
             unix_socket,
@@ -1137,6 +1141,7 @@ fn run() -> Result<()> {
             serve(ServerConfig {
                 embeddinggemma_dir,
                 siglip2_dir,
+                tagger_dir,
                 host,
                 port,
                 unix_socket,

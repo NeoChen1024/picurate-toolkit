@@ -5,14 +5,16 @@ use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
 use crate::error::{Error, Result};
 use crate::image::{
-    GEMMA_PATCH, GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, SIGLIP_PATCH, decode_image,
-    downscale_gemma_image, downscale_siglip_image, peek_image_dimensions,
+    AlphaPolicy, GEMMA_PATCH, GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, SIGLIP_PATCH, decode_image,
+    decode_image_with_policy, downscale_gemma_image, downscale_siglip_image, peek_image_dimensions,
+    preprocess_tagger_u8_chw,
 };
 use crate::model_dir::ModelDir;
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
 use crate::siglip2::Siglip2TextModel;
 use crate::siglip2_image::Siglip2Model;
 use crate::simd::{IsaChoice, active_isa, init_isa};
+use crate::tagger::PixaiTaggerModel;
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -292,6 +294,7 @@ const TASK_NAMES: [&str; 8] = [
 pub struct ServerConfig {
     pub embeddinggemma_dir: Option<PathBuf>,
     pub siglip2_dir: Option<PathBuf>,
+    pub tagger_dir: Option<PathBuf>,
     pub host: String,
     pub port: u16,
     pub unix_socket: Option<PathBuf>,
@@ -333,20 +336,33 @@ struct LoadedSiglip {
     full: Option<Siglip2Model>,
 }
 
+struct LoadedTagger {
+    dir: ModelDir,
+    model: PixaiTaggerModel,
+    tag_names: Vec<String>,
+    tag_categories: Vec<String>,
+    rating_indices: Vec<usize>,
+    vocab_json: Value,
+}
+
 struct ModelSet {
     gemma: Option<LoadedGemma>,
     siglip: Option<LoadedSiglip>,
+    tagger: Option<LoadedTagger>,
     siglip_seq_len: usize,
 }
 
 impl ModelSet {
     fn loaded_model_kinds(&self) -> Vec<ModelKind> {
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(3);
         if self.gemma.is_some() {
             out.push(ModelKind::EmbeddingGemma2);
         }
         if self.siglip.is_some() {
             out.push(ModelKind::Siglip2);
+        }
+        if self.tagger.is_some() {
+            out.push(ModelKind::PixaiTagger);
         }
         out
     }
@@ -357,12 +373,24 @@ impl ModelSet {
             .map(ModelKind::id)
             .collect()
     }
+
+    fn loaded_embedding_model_ids(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(2);
+        if self.gemma.is_some() {
+            out.push(ModelKind::EmbeddingGemma2.id());
+        }
+        if self.siglip.is_some() {
+            out.push(ModelKind::Siglip2.id());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelKind {
     EmbeddingGemma2,
     Siglip2,
+    PixaiTagger,
 }
 
 impl ModelKind {
@@ -370,6 +398,7 @@ impl ModelKind {
         match self {
             Self::EmbeddingGemma2 => "embeddinggemma-2",
             Self::Siglip2 => "siglip2-so400m-patch16-naflex",
+            Self::PixaiTagger => "pixai-tagger-v1.0",
         }
     }
 
@@ -377,6 +406,7 @@ impl ModelKind {
         match self {
             Self::EmbeddingGemma2 => "eg2",
             Self::Siglip2 => "siglip2",
+            Self::PixaiTagger => "tagger",
         }
     }
 
@@ -384,6 +414,7 @@ impl ModelKind {
         match self {
             Self::EmbeddingGemma2 => 0,
             Self::Siglip2 => 1,
+            Self::PixaiTagger => 2,
         }
     }
 
@@ -391,6 +422,7 @@ impl ModelKind {
         match id {
             "embeddinggemma-2" => Some(Self::EmbeddingGemma2),
             "siglip2-so400m-patch16-naflex" => Some(Self::Siglip2),
+            "pixai-tagger-v1.0" => Some(Self::PixaiTagger),
             _ => None,
         }
     }
@@ -399,6 +431,7 @@ impl ModelKind {
         match self {
             Self::EmbeddingGemma2 => 768,
             Self::Siglip2 => 1152,
+            Self::PixaiTagger => 0,
         }
     }
 
@@ -406,6 +439,7 @@ impl ModelKind {
         match self {
             Self::EmbeddingGemma2 => GEMMA_DIMENSIONS.contains(&dimensions),
             Self::Siglip2 => SIGLIP_DIMENSIONS.contains(&dimensions),
+            Self::PixaiTagger => false,
         }
     }
 }
@@ -657,9 +691,9 @@ struct ServerMetrics {
     audios_preprocessed: AtomicU64,
     total_samples: AtomicU64,
     total_tokens: AtomicU64,
-    requests_by_model_kind: [AtomicU64; 8],
-    samples_by_model_kind: [AtomicU64; 8],
-    tokens_by_model_kind: [AtomicU64; 8],
+    requests_by_model_kind: [AtomicU64; 12],
+    samples_by_model_kind: [AtomicU64; 12],
+    tokens_by_model_kind: [AtomicU64; 12],
     request_duration_hist: LatencyHistogram,
     compute_duration_hist: LatencyHistogram,
 }
@@ -804,6 +838,49 @@ impl Drop for DecodeBufferGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagEncodingFormat {
+    Sparse,
+    ProbsBase64,
+}
+
+struct TagImageItem {
+    encoded: Vec<u8>,
+    chw_u8: Option<Vec<u8>>,
+    width: usize,
+    height: usize,
+    format: &'static str,
+}
+
+struct ParsedTagRequest {
+    items: Vec<TagImageItem>,
+    score_floor: f32,
+    encoding_format: TagEncodingFormat,
+}
+
+struct ComputedTags {
+    precision: String,
+    items: Vec<(usize, usize, &'static str)>,
+    probs: Vec<f32>,
+    num_classes: usize,
+    prompt_tokens: usize,
+    score_floor: f32,
+    encoding_format: TagEncodingFormat,
+    worker_group: usize,
+    batch_samples: usize,
+    queue_micros: u64,
+    compute_micros: u64,
+}
+
+struct PendingTagRequest {
+    request: ParsedTagRequest,
+    enqueued_at: Instant,
+    deadline: Option<Instant>,
+    cancelled_flag: Arc<AtomicBool>,
+    _ticket: QueueTicket,
+    response: oneshot::Sender<std::result::Result<ComputedTags, ApiError>>,
+}
+
 struct PendingRequest {
     request: ParsedRequest,
     enqueued_at: Instant,
@@ -816,6 +893,7 @@ struct PendingRequest {
 enum WorkItem {
     Text(ModelKind, PendingRequest),
     Heavy(PendingRequest),
+    Tag(PendingTagRequest),
 }
 
 #[derive(Default)]
@@ -824,9 +902,10 @@ struct QueueInner {
     siglip_text: VecDeque<PendingRequest>,
     gemma_heavy: VecDeque<PendingRequest>,
     siglip_heavy: VecDeque<PendingRequest>,
+    tagger_heavy: VecDeque<PendingTagRequest>,
     consecutive_text_turns: usize,
     prefer_siglip_text: bool,
-    prefer_siglip_heavy: bool,
+    heavy_rr: usize,
     closed: bool,
 }
 
@@ -836,6 +915,7 @@ impl QueueInner {
             || !self.siglip_text.is_empty()
             || !self.gemma_heavy.is_empty()
             || !self.siglip_heavy.is_empty()
+            || !self.tagger_heavy.is_empty()
     }
 
     fn pop_live(
@@ -844,6 +924,18 @@ impl QueueInner {
     ) -> Option<PendingRequest> {
         while let Some(req) = q.pop_front() {
             if let Some(live) = check_live_request(req, metrics) {
+                return Some(live);
+            }
+        }
+        None
+    }
+
+    fn pop_live_tag(
+        q: &mut VecDeque<PendingTagRequest>,
+        metrics: &ServerMetrics,
+    ) -> Option<PendingTagRequest> {
+        while let Some(req) = q.pop_front() {
+            if let Some(live) = check_live_tag_request(req, metrics) {
                 return Some(live);
             }
         }
@@ -860,6 +952,7 @@ impl QueueInner {
             let q = match kind {
                 ModelKind::EmbeddingGemma2 => &mut self.gemma_text,
                 ModelKind::Siglip2 => &mut self.siglip_text,
+                ModelKind::PixaiTagger => unreachable!(),
             };
             if let Some(live) = Self::pop_live(q, metrics) {
                 self.prefer_siglip_text = kind == ModelKind::EmbeddingGemma2;
@@ -871,20 +964,31 @@ impl QueueInner {
     }
 
     fn pop_heavy(&mut self, metrics: &ServerMetrics) -> Option<WorkItem> {
-        let order = if self.prefer_siglip_heavy {
-            [ModelKind::Siglip2, ModelKind::EmbeddingGemma2]
-        } else {
-            [ModelKind::EmbeddingGemma2, ModelKind::Siglip2]
-        };
-        for kind in order {
-            let q = match kind {
-                ModelKind::EmbeddingGemma2 => &mut self.gemma_heavy,
-                ModelKind::Siglip2 => &mut self.siglip_heavy,
-            };
-            if let Some(live) = Self::pop_live(q, metrics) {
-                self.prefer_siglip_heavy = kind == ModelKind::EmbeddingGemma2;
-                self.consecutive_text_turns = 0;
-                return Some(WorkItem::Heavy(live));
+        let start = self.heavy_rr % 3;
+        for step in 0..3 {
+            let slot = (start + step) % 3;
+            match slot {
+                0 => {
+                    if let Some(live) = Self::pop_live(&mut self.gemma_heavy, metrics) {
+                        self.heavy_rr = 1;
+                        self.consecutive_text_turns = 0;
+                        return Some(WorkItem::Heavy(live));
+                    }
+                }
+                1 => {
+                    if let Some(live) = Self::pop_live(&mut self.siglip_heavy, metrics) {
+                        self.heavy_rr = 2;
+                        self.consecutive_text_turns = 0;
+                        return Some(WorkItem::Heavy(live));
+                    }
+                }
+                _ => {
+                    if let Some(live) = Self::pop_live_tag(&mut self.tagger_heavy, metrics) {
+                        self.heavy_rr = 0;
+                        self.consecutive_text_turns = 0;
+                        return Some(WorkItem::Tag(live));
+                    }
+                }
             }
         }
         None
@@ -917,10 +1021,23 @@ impl SharedWorkQueue {
                 (ModelKind::EmbeddingGemma2, false) => inner.gemma_heavy.push_back(pending),
                 (ModelKind::Siglip2, true) => inner.siglip_text.push_back(pending),
                 (ModelKind::Siglip2, false) => inner.siglip_heavy.push_back(pending),
+                (ModelKind::PixaiTagger, _) => unreachable!("tagger requests use enqueue_tag"),
             }
         }
         if text_only {
             self.text_coal_notify.notify_waiters();
+        }
+        self.work_notify.notify_one();
+        true
+    }
+
+    fn enqueue_tag(&self, pending: PendingTagRequest) -> bool {
+        {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                return false;
+            }
+            inner.tagger_heavy.push_back(pending);
         }
         self.work_notify.notify_one();
         true
@@ -972,6 +1089,7 @@ impl SharedWorkQueue {
             let q = match model_kind {
                 ModelKind::EmbeddingGemma2 => &mut inner.gemma_text,
                 ModelKind::Siglip2 => &mut inner.siglip_text,
+                ModelKind::PixaiTagger => return false,
             };
             let mut oversized_waiting = false;
             while *samples < max_batch_size {
@@ -1394,6 +1512,7 @@ fn parse_input(
                         ModelKind::Siglip2 => {
                             "`input` must be a string, an image content-part object/array, or an array of strings/content-part arrays"
                         }
+                        ModelKind::PixaiTagger => unreachable!(),
                     },
                     Some("input"),
                 ));
@@ -1483,9 +1602,16 @@ fn parse_embeddings_request(
             ));
         }
     };
-    let model = ModelKind::from_id(model_name)
-        .filter(|kind| loaded_models.contains(&kind.id()))
-        .ok_or_else(|| ApiError::model_not_found(model_name, loaded_models))?;
+    let model = match ModelKind::from_id(model_name) {
+        Some(ModelKind::PixaiTagger) => {
+            return Err(ApiError::bad_request(
+                "model `pixai-tagger-v1.0` is an image tagger; use POST /v1/tag",
+                Some("model"),
+            ));
+        }
+        Some(kind) if loaded_models.contains(&kind.id()) => kind,
+        _ => return Err(ApiError::model_not_found(model_name, loaded_models)),
+    };
     let samples = parse_input(object.get("input"), model, max_samples, max_bytes)?;
     if model == ModelKind::Siglip2 {
         validate_siglip_samples(&samples)?;
@@ -1760,6 +1886,9 @@ fn compute_heavy_subbatch(
             }
             Ok((encoded.vectors, encoded.token_count))
         }
+        ModelKind::PixaiTagger => Err(ApiError::internal(
+            "tagger requests must execute on the tagger worker path",
+        )),
     }
 }
 
@@ -1892,6 +2021,9 @@ fn compute_text_batch(
             }
             Ok(results)
         }
+        ModelKind::PixaiTagger => Err(ApiError::internal(
+            "tagger requests do not support text batching",
+        )),
     }
 }
 
@@ -1962,6 +2094,7 @@ fn estimate_post_downscale_bytes(
         ModelKind::EmbeddingGemma2 => {
             req.max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING * GEMMA_PATCH * GEMMA_PATCH * 3
         }
+        ModelKind::PixaiTagger => 0,
     };
     let max_mel_frames =
         ((max_audio_seconds.max(0.1) as f64 * 16_000.0) / 160.0).ceil() as usize + 2;
@@ -2187,6 +2320,7 @@ async fn decode_and_preprocess_request_media(
                                 ModelKind::Siglip2 => {
                                     downscale_siglip_image(&full_rgb, siglip_seq_len)
                                 }
+                                ModelKind::PixaiTagger => unreachable!(),
                             }
                         });
                         let _ = tx.send(res);
@@ -2347,6 +2481,14 @@ impl RequestAuditGuard {
         self.audios = req.audio_count();
     }
 
+    fn set_tag_parsed(&mut self, image_count: usize) {
+        self.model = Some(ModelKind::PixaiTagger);
+        self.kind = Some(RequestKind::Image);
+        self.samples = image_count;
+        self.images = image_count;
+        self.audios = 0;
+    }
+
     fn finish_error(mut self, err: ApiError) -> Response {
         self.finished = true;
         let status = err.status.as_u16();
@@ -2392,16 +2534,55 @@ impl RequestAuditGuard {
         resp
     }
 
-    fn finish_ok(mut self, computed: ComputedEmbeddings) -> Response {
+    fn finish_ok(self, computed: ComputedEmbeddings) -> Response {
+        let queue_micros = computed.queue_micros;
+        let compute_micros = computed.compute_micros;
+        let tokens = computed.prompt_tokens;
+        let wg = computed.worker_group;
+        let batch_samples = computed.batch_samples;
+        let resp = embeddings_response(computed);
+        self.finish_ok_response(
+            resp,
+            queue_micros,
+            compute_micros,
+            tokens,
+            wg,
+            batch_samples,
+        )
+    }
+
+    fn finish_tag_ok(self, tagger: &LoadedTagger, computed: ComputedTags) -> Response {
+        let queue_micros = computed.queue_micros;
+        let compute_micros = computed.compute_micros;
+        let tokens = computed.prompt_tokens;
+        let wg = computed.worker_group;
+        let batch_samples = computed.batch_samples;
+        let resp = tag_response(tagger, computed);
+        self.finish_ok_response(
+            resp,
+            queue_micros,
+            compute_micros,
+            tokens,
+            wg,
+            batch_samples,
+        )
+    }
+
+    fn finish_ok_response(
+        mut self,
+        mut resp: Response,
+        queue_micros: u64,
+        compute_micros: u64,
+        tokens: usize,
+        wg: usize,
+        batch_samples: usize,
+    ) -> Response {
         self.finished = true;
         let total_micros = u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         let total_ms = total_micros as f64 / 1000.0;
         let decode_ms = self.decode_ms;
-        let queue_ms = computed.queue_micros as f64 / 1000.0;
-        let compute_ms = computed.compute_micros as f64 / 1000.0;
-        let tokens = computed.prompt_tokens;
-        let wg = computed.worker_group;
-        let batch_samples = computed.batch_samples;
+        let queue_ms = queue_micros as f64 / 1000.0;
+        let compute_ms = compute_micros as f64 / 1000.0;
         let model_kind = self.model.unwrap_or(ModelKind::EmbeddingGemma2);
         let req_kind = self.kind.unwrap_or(RequestKind::Text);
 
@@ -2415,10 +2596,9 @@ impl RequestAuditGuard {
         m.samples_by_model_kind[slot].fetch_add(self.samples as u64, Ordering::Relaxed);
         m.tokens_by_model_kind[slot].fetch_add(tokens as u64, Ordering::Relaxed);
         m.request_duration_hist.observe_micros(total_micros);
-        m.compute_duration_hist
-            .observe_micros(computed.compute_micros);
+        m.compute_duration_hist.observe_micros(compute_micros);
 
-        let compute_secs = computed.compute_micros as f64 / 1_000_000.0;
+        let compute_secs = compute_micros as f64 / 1_000_000.0;
         let tok_per_s = if compute_secs > 0.0 {
             round1(tokens as f64 / compute_secs)
         } else {
@@ -2511,7 +2691,6 @@ impl RequestAuditGuard {
             ),
         }
 
-        let mut resp = embeddings_response(computed);
         attach_request_id(&mut resp, &self.req_id);
         attach_server_timing(&mut resp, decode_ms, queue_ms, compute_ms, total_ms);
         resp
@@ -2579,7 +2758,7 @@ async fn embeddings(
     };
     drop(body);
 
-    let loaded_models = state.models.loaded_model_ids();
+    let loaded_models = state.models.loaded_embedding_model_ids();
     let mut request = match parse_embeddings_request(
         value,
         &loaded_models,
@@ -2956,7 +3135,537 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "logit_bias": siglip.text.logit_bias() as f64,
         }));
     }
+    if let Some(tagger) = &models.tagger {
+        let meta = tagger.dir.metadata();
+        let repo = meta
+            .repo
+            .as_deref()
+            .unwrap_or("pixai-labs/pixai-tagger-v1.0");
+        let rev = meta.revision.as_deref().unwrap_or("main");
+        let prec = if tagger.dir.is_w8a8_quantized() {
+            "w8a8"
+        } else {
+            meta.precision.as_str()
+        };
+        data.push(json!({
+            "id": "pixai-tagger-v1.0",
+            "object": "model",
+            "created": 0,
+            "owned_by": "picurate",
+            "endpoint": "/v1/tag",
+            "vocabulary_endpoint": "/v1/tagger/vocabulary",
+            "repo": repo,
+            "revision": rev,
+            "precision": prec,
+            "dtype_name": format!("native-{prec}"),
+            "database_model_id": format!("{repo}@{rev}"),
+            "bound_database_model_id": format!("{repo}@{rev}"),
+            "image_size": tagger.model.config().img_size,
+            "num_classes": tagger.model.config().num_classes,
+            "image_supported": true,
+            "audio_supported": false,
+        }));
+    }
     Json(json!({ "object": "list", "data": data }))
+}
+
+async fn tagger_vocabulary(State(state): State<Arc<AppState>>) -> Response {
+    debug!(
+        event = "probe",
+        path = "/v1/tagger/vocabulary",
+        status = 200u16
+    );
+    match &state.models.tagger {
+        Some(tagger) => (StatusCode::OK, Json(tagger.vocab_json.clone())).into_response(),
+        None => ApiError::model_not_found("pixai-tagger-v1.0", &state.models.loaded_model_ids())
+            .into_response(),
+    }
+}
+
+fn parse_tag_image_entry(
+    value: &Value,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, ApiError> {
+    match value {
+        Value::String(url) => parse_data_url(url, max_bytes),
+        Value::Object(obj) => {
+            if let Some(url) = obj.get("image_url") {
+                match url {
+                    Value::String(s) => parse_data_url(s, max_bytes),
+                    Value::Object(map) => {
+                        let u = map.get("url").and_then(Value::as_str).ok_or_else(|| {
+                            ApiError::bad_request(
+                                "image_url object is missing string `url`",
+                                Some("input"),
+                            )
+                        })?;
+                        parse_data_url(u, max_bytes)
+                    }
+                    _ => Err(ApiError::bad_request(
+                        "`image_url` must be a string or an object with `url`",
+                        Some("input"),
+                    )),
+                }
+            } else if let Some(Value::String(url)) = obj.get("url") {
+                parse_data_url(url, max_bytes)
+            } else {
+                Err(ApiError::bad_request(
+                    "tagger input object must contain `image_url` or `url`",
+                    Some("input"),
+                ))
+            }
+        }
+        Value::Array(parts) if parts.len() == 1 => parse_tag_image_entry(&parts[0], max_bytes),
+        _ => Err(ApiError::bad_request(
+            "tagger `input` items must be base64/data-URL strings or image_url objects",
+            Some("input"),
+        )),
+    }
+}
+
+fn parse_tag_request(
+    value: Value,
+    has_tagger: bool,
+    loaded_models: &[&str],
+    max_samples: usize,
+    max_bytes: usize,
+) -> std::result::Result<ParsedTagRequest, ApiError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("request body must be a JSON object", None))?;
+    let model_name = match object.get("model") {
+        None | Some(Value::Null) => "pixai-tagger-v1.0",
+        Some(Value::String(name)) if !name.is_empty() => name.as_str(),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`model` must be a string",
+                Some("model"),
+            ));
+        }
+    };
+    if !has_tagger || model_name != "pixai-tagger-v1.0" {
+        return Err(ApiError::model_not_found(model_name, loaded_models));
+    }
+
+    let score_floor = match object.get("score_floor") {
+        None | Some(Value::Null) => 0.05f32,
+        Some(v) => {
+            let Some(f) = v.as_f64() else {
+                return Err(ApiError::bad_request(
+                    "`score_floor` must be a number in [0.0, 1.0]",
+                    Some("score_floor"),
+                ));
+            };
+            if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                return Err(ApiError::bad_request(
+                    "`score_floor` must be in [0.0, 1.0]",
+                    Some("score_floor"),
+                ));
+            }
+            f as f32
+        }
+    };
+
+    let encoding_format = match object.get("encoding_format") {
+        None | Some(Value::Null) => TagEncodingFormat::Sparse,
+        Some(Value::String(s)) if s == "sparse" => TagEncodingFormat::Sparse,
+        Some(Value::String(s)) if s == "probs_base64" || s == "base64" => {
+            TagEncodingFormat::ProbsBase64
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`encoding_format` must be \"sparse\" or \"probs_base64\"",
+                Some("encoding_format"),
+            ));
+        }
+    };
+
+    let input = object
+        .get("input")
+        .or_else(|| object.get("images"))
+        .ok_or_else(|| ApiError::bad_request("`input` is required", Some("input")))?;
+    let raw_items: Vec<&Value> = match input {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Err(ApiError::bad_request(
+                    "`input` must not be empty",
+                    Some("input"),
+                ));
+            }
+            if arr.len() > max_samples {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "`input` has {} items; server limit is {max_samples}",
+                        arr.len()
+                    ),
+                    Some("input"),
+                ));
+            }
+            arr.iter().collect()
+        }
+        single => vec![single],
+    };
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    for entry in raw_items {
+        let bytes = parse_tag_image_entry(entry, max_bytes)?;
+        items.push(TagImageItem {
+            encoded: bytes,
+            chw_u8: None,
+            width: 0,
+            height: 0,
+            format: "UNKNOWN",
+        });
+    }
+
+    Ok(ParsedTagRequest {
+        items,
+        score_floor,
+        encoding_format,
+    })
+}
+
+async fn decode_and_preprocess_tag_request(
+    state: &AppState,
+    request: &mut ParsedTagRequest,
+    img_size: usize,
+    deadline: Option<Instant>,
+) -> std::result::Result<(), ApiError> {
+    let max_pixels = state.max_image_pixels;
+    for (idx, item) in request.items.iter_mut().enumerate() {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(ApiError::gateway_timeout(
+                "request timed out during tagger image decoding",
+            ));
+        }
+        let encoded = std::mem::take(&mut item.encoded);
+        let (w, h) = peek_image_dimensions(&encoded).map_err(|e| {
+            ApiError::bad_request(format!("image {idx} header failed: {e}"), Some("input"))
+        })?;
+        let pixels = w.saturating_mul(h);
+        if pixels > max_pixels {
+            return Err(ApiError::payload_too_large(
+                format!(
+                    "image {idx} is {w}x{h} ({pixels} pixels), exceeding server limit of {max_pixels} pixels"
+                ),
+                Some("input"),
+            ));
+        }
+        let transient_bytes = pixels
+            .saturating_mul(4)
+            .saturating_add(3 * img_size * img_size);
+        let perm_units = bytes_to_permits(transient_bytes);
+        if perm_units > bytes_to_permits(state.max_decode_buffer_bytes) {
+            return Err(ApiError::payload_too_large(
+                format!(
+                    "image {idx} transient decode footprint ({} MiB) exceeds --max-decode-buffer-bytes ({} MiB)",
+                    transient_bytes / (1024 * 1024),
+                    state.max_decode_buffer_bytes / (1024 * 1024),
+                ),
+                Some("input"),
+            ));
+        }
+        let dec_permit = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(ApiError::gateway_timeout(
+                    "request timed out waiting for decode buffer",
+                ));
+            }
+            tokio::time::timeout(
+                rem,
+                state
+                    .decode_buffer_sem
+                    .clone()
+                    .acquire_many_owned(perm_units),
+            )
+            .await
+            .map_err(|_| ApiError::gateway_timeout("request timed out waiting for decode buffer"))?
+            .map_err(|_| ApiError::draining())?
+        } else {
+            state
+                .decode_buffer_sem
+                .clone()
+                .acquire_many_owned(perm_units)
+                .await
+                .map_err(|_| ApiError::draining())?
+        };
+        let dec_guard = DecodeBufferGuard::new(dec_permit, state.metrics.clone(), transient_bytes);
+
+        let pool = state.decode_pool.clone();
+        let (tx, rx) = oneshot::channel();
+        pool.spawn(move || {
+            let _dec_guard = dec_guard;
+            let outcome =
+                decode_image_with_policy(&encoded, max_pixels, AlphaPolicy::CompositeWhite255)
+                    .and_then(|dec| {
+                        let chw = preprocess_tagger_u8_chw(&dec.image, img_size)?;
+                        Ok((dec.image.width, dec.image.height, dec.format, chw))
+                    });
+            let _ = tx.send(outcome);
+        });
+        let (orig_w, orig_h, fmt, chw) = rx
+            .await
+            .map_err(|_| ApiError::internal("decode worker cancelled"))?
+            .map_err(|e| {
+                ApiError::bad_request(format!("image {idx} decode failed: {e}"), Some("input"))
+            })?;
+        item.width = orig_w;
+        item.height = orig_h;
+        item.format = fmt;
+        item.chw_u8 = Some(chw);
+        state
+            .metrics
+            .images_downscaled
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn tag_response(tagger: &LoadedTagger, computed: ComputedTags) -> Response {
+    let num_classes = computed.num_classes;
+    let count = computed.items.len();
+    let mut data = Vec::with_capacity(count);
+    for (idx, &(width, height, format)) in computed.items.iter().enumerate() {
+        let row = &computed.probs[idx * num_classes..(idx + 1) * num_classes];
+        match computed.encoding_format {
+            TagEncodingFormat::ProbsBase64 => {
+                let b64 = encode_base64(row);
+                data.push(json!({
+                    "index": idx,
+                    "width": width,
+                    "height": height,
+                    "format": format,
+                    "probs_base64": b64,
+                }));
+            }
+            TagEncodingFormat::Sparse => {
+                let floor = computed.score_floor;
+                let mut tags = Vec::new();
+                for (tid, &prob) in row.iter().enumerate() {
+                    let is_rating = tagger.rating_indices.contains(&tid);
+                    if prob >= floor || is_rating {
+                        tags.push(json!({
+                            "id": tid,
+                            "name": tagger.tag_names[tid],
+                            "category": tagger.tag_categories[tid],
+                            "prob": prob,
+                        }));
+                    }
+                }
+                data.push(json!({
+                    "index": idx,
+                    "width": width,
+                    "height": height,
+                    "format": format,
+                    "tags": tags,
+                }));
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "object": "list",
+            "model": "pixai-tagger-v1.0",
+            "precision": computed.precision,
+            "data": data,
+            "usage": {
+                "images": count,
+                "prompt_tokens": computed.prompt_tokens,
+                "total_tokens": computed.prompt_tokens,
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn tag_images(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let started_at = Instant::now();
+    let req_id = sanitize_client_request_id(&headers).unwrap_or_else(|| {
+        let seq = state.metrics.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("r{seq:06}")
+    });
+    let mut audit = RequestAuditGuard::new(state.clone(), req_id, started_at);
+
+    if state.draining.load(Ordering::Acquire) {
+        state
+            .metrics
+            .requests_draining
+            .fetch_add(1, Ordering::Relaxed);
+        return audit.finish_error(ApiError::draining());
+    }
+    let _in_flight = InFlightGuard::enter(state.clone());
+    let deadline = if state.request_timeout_ms > 0 {
+        Some(started_at + Duration::from_millis(state.request_timeout_ms))
+    } else {
+        None
+    };
+
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(error) => {
+            state
+                .metrics
+                .requests_bad_request
+                .fetch_add(1, Ordering::Relaxed);
+            return audit.finish_error(ApiError::bad_request(
+                format!("invalid JSON body: {error}"),
+                None,
+            ));
+        }
+    };
+    drop(body);
+
+    let loaded_models = state.models.loaded_model_ids();
+    let mut request = match parse_tag_request(
+        value,
+        state.models.tagger.is_some(),
+        &loaded_models,
+        state.max_samples_per_request,
+        state.max_body_bytes,
+    ) {
+        Ok(r) => r,
+        Err(error) => {
+            state
+                .metrics
+                .requests_bad_request
+                .fetch_add(1, Ordering::Relaxed);
+            return audit.finish_error(error);
+        }
+    };
+    let Some(tagger) = &state.models.tagger else {
+        return audit.finish_error(ApiError::model_not_found(
+            "pixai-tagger-v1.0",
+            &loaded_models,
+        ));
+    };
+    let img_size = tagger.model.config().img_size;
+    let img_count = request.items.len();
+    audit.set_tag_parsed(img_count);
+
+    let est_queued_bytes = img_count.saturating_mul(3 * img_size * img_size).max(1024);
+    let ticket = match acquire_queue_ticket(&state, est_queued_bytes, deadline).await {
+        Ok(t) => t,
+        Err(error) => {
+            match error.status {
+                StatusCode::TOO_MANY_REQUESTS => {
+                    state
+                        .metrics
+                        .requests_overloaded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                StatusCode::GATEWAY_TIMEOUT => {
+                    state
+                        .metrics
+                        .requests_timed_out
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    state
+                        .metrics
+                        .requests_draining
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    state
+                        .metrics
+                        .requests_internal_error
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            return audit.finish_error(error);
+        }
+    };
+
+    let decode_started = Instant::now();
+    if let Err(error) =
+        decode_and_preprocess_tag_request(&state, &mut request, img_size, deadline).await
+    {
+        audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+        if error.status == StatusCode::GATEWAY_TIMEOUT {
+            state
+                .metrics
+                .requests_timed_out
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            state
+                .metrics
+                .requests_bad_request
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        return audit.finish_error(error);
+    }
+    audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+
+    let (response_tx, response_rx) = oneshot::channel();
+    let pending = PendingTagRequest {
+        request,
+        enqueued_at: Instant::now(),
+        deadline,
+        cancelled_flag: audit.cancelled_flag.clone(),
+        _ticket: ticket,
+        response: response_tx,
+    };
+    if !state.work_queue.enqueue_tag(pending) {
+        state
+            .metrics
+            .requests_draining
+            .fetch_add(1, Ordering::Relaxed);
+        return audit.finish_error(ApiError::draining());
+    }
+
+    let awaited = if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, response_rx).await {
+            Ok(inner) => inner,
+            Err(_) => {
+                state
+                    .metrics
+                    .requests_timed_out
+                    .fetch_add(1, Ordering::Relaxed);
+                return audit.finish_error(ApiError::gateway_timeout("request timed out"));
+            }
+        }
+    } else {
+        response_rx.await
+    };
+
+    match awaited {
+        Ok(Ok(computed)) => audit.finish_tag_ok(tagger, computed),
+        Ok(Err(error)) => {
+            if error.status == StatusCode::GATEWAY_TIMEOUT {
+                state
+                    .metrics
+                    .requests_timed_out
+                    .fetch_add(1, Ordering::Relaxed);
+            } else if error.status.is_client_error() {
+                state
+                    .metrics
+                    .requests_bad_request
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                state
+                    .metrics
+                    .requests_internal_error
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            audit.finish_error(error)
+        }
+        Err(_) => {
+            state
+                .metrics
+                .requests_internal_error
+                .fetch_add(1, Ordering::Relaxed);
+            audit.finish_error(ApiError::internal("tagger worker dropped the response"))
+        }
+    }
 }
 
 async fn not_found() -> ApiError {
@@ -2964,9 +3673,12 @@ async fn not_found() -> ApiError {
 }
 
 fn load_models(config: &ServerConfig) -> Result<ModelSet> {
-    if config.embeddinggemma_dir.is_none() && config.siglip2_dir.is_none() {
+    if config.embeddinggemma_dir.is_none()
+        && config.siglip2_dir.is_none()
+        && config.tagger_dir.is_none()
+    {
         return Err(Error::new(
-            "serve requires at least one of --embeddinggemma-dir or --siglip2-dir",
+            "serve requires at least one of --embeddinggemma-dir, --siglip2-dir, or --tagger-dir",
         ));
     }
     if config.siglip2_dir.is_some() && config.siglip_seq_len == 0 {
@@ -3040,11 +3752,123 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
         None => None,
     };
 
+    let tagger = match &config.tagger_dir {
+        Some(dir_path) => {
+            let dir = ModelDir::load_ram(dir_path)?;
+            if dir.metadata().model != "pixai_tagger" {
+                return Err(Error::new(format!(
+                    "{} is not a PixAI tagger model directory (model {:?})",
+                    dir_path.display(),
+                    dir.metadata().model
+                )));
+            }
+            let model = PixaiTaggerModel::from_dir(&dir)?;
+            let num_classes = model.config().num_classes;
+            let extra = &dir.metadata().extra;
+            let tag_names: Vec<String> = extra
+                .get("tags")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::new("pixai_tagger config.json extra is missing `tags`"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::new("pixai_tagger `tags` entries must be strings"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if tag_names.len() != num_classes {
+                return Err(Error::new(format!(
+                    "pixai_tagger tags length {} != num_classes {num_classes}",
+                    tag_names.len()
+                )));
+            }
+            let mut tag_categories = vec![String::new(); num_classes];
+            let mut rating_indices = Vec::new();
+            let mut offset = 0usize;
+            let split = extra
+                .get("tags_split")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::new("pixai_tagger config.json extra is missing `tags_split`")
+                })?;
+            for entry in split {
+                let pair = entry.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    Error::new("pixai_tagger `tags_split` entry must be [name, count]")
+                })?;
+                let cat = pair[0]
+                    .as_str()
+                    .ok_or_else(|| Error::new("pixai_tagger category name must be a string"))?;
+                let count = pair[1]
+                    .as_u64()
+                    .ok_or_else(|| Error::new("pixai_tagger category count must be an integer"))?
+                    as usize;
+                let norm_cat = if cat == "style" { "artist" } else { cat };
+                for idx in offset..(offset + count).min(num_classes) {
+                    tag_categories[idx] = norm_cat.to_owned();
+                    if norm_cat == "rating" {
+                        rating_indices.push(idx);
+                    }
+                }
+                offset += count;
+            }
+            let meta = dir.metadata();
+            let repo = meta
+                .repo
+                .as_deref()
+                .unwrap_or("pixai-labs/pixai-tagger-v1.0");
+            let rev = meta.revision.as_deref().unwrap_or("main");
+            let prec = if dir.is_w8a8_quantized() {
+                "w8a8"
+            } else {
+                meta.precision.as_str()
+            };
+            let vocab_json = json!({
+                "model": "pixai-tagger-v1.0",
+                "model_id": format!("{repo}@{rev}"),
+                "precision": prec,
+                "dtype_name": format!("native-{prec}"),
+                "image_size": model.config().img_size,
+                "num_classes": num_classes,
+                "tags": extra.get("tags").cloned().unwrap_or(Value::Null),
+                "tags_split": extra.get("tags_split").cloned().unwrap_or(Value::Null),
+                "category_best_threshold": extra.get("category_best_threshold").cloned().unwrap_or(Value::Null),
+                "tags_best_threshold": extra.get("tags_best_threshold").cloned().unwrap_or(Value::Null),
+            });
+            Some(LoadedTagger {
+                dir,
+                model,
+                tag_names,
+                tag_categories,
+                rating_indices,
+                vocab_json,
+            })
+        }
+        None => None,
+    };
+
     Ok(ModelSet {
         gemma,
         siglip,
+        tagger,
         siglip_seq_len: config.siglip_seq_len,
     })
+}
+
+fn check_live_tag_request(
+    pending: PendingTagRequest,
+    metrics: &ServerMetrics,
+) -> Option<PendingTagRequest> {
+    if pending.response.is_closed() {
+        metrics.record_cancel_once(&pending.cancelled_flag);
+        return None;
+    }
+    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let _ = pending
+            .response
+            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
+        return None;
+    }
+    Some(pending)
 }
 
 fn check_live_request(pending: PendingRequest, metrics: &ServerMetrics) -> Option<PendingRequest> {
@@ -3321,6 +4145,120 @@ async fn group_worker_loop(
                             dimensions,
                             prompt_tokens: total_tokens,
                             encoding_format,
+                            worker_group: wg_id,
+                            batch_samples: total_samples,
+                            queue_micros,
+                            compute_micros,
+                        }));
+                    }
+                    Some(Some(err)) => {
+                        let _ = response.send(Err(err));
+                    }
+                    Some(None) => {}
+                }
+            }
+            WorkItem::Tag(pending) => {
+                let PendingTagRequest {
+                    request,
+                    enqueued_at,
+                    deadline,
+                    cancelled_flag,
+                    _ticket,
+                    response,
+                } = pending;
+                let wg_id = group.id();
+                let Some(tagger_ref) = &models.tagger else {
+                    let _ = response.send(Err(ApiError::model_not_found(
+                        "pixai-tagger-v1.0",
+                        &models.loaded_model_ids(),
+                    )));
+                    continue;
+                };
+                let num_classes = tagger_ref.model.config().num_classes;
+                let num_patches = tagger_ref.model.config().num_patches();
+                let img_size = tagger_ref.model.config().img_size;
+                let plane_bytes = 3 * img_size * img_size;
+                let precision = if tagger_ref.dir.is_w8a8_quantized() {
+                    "w8a8".to_owned()
+                } else {
+                    tagger_ref.dir.metadata().precision.clone()
+                };
+
+                let total_samples = request.items.len();
+                let chunk_cap = max_batch_size.clamp(1, 2);
+                let compute_started = Instant::now();
+                let queue_micros = u64::try_from(
+                    compute_started
+                        .saturating_duration_since(enqueued_at)
+                        .as_micros(),
+                )
+                .unwrap_or(u64::MAX);
+
+                let mut all_probs = Vec::with_capacity(total_samples * num_classes);
+                let mut item_meta = Vec::with_capacity(total_samples);
+                for it in &request.items {
+                    item_meta.push((it.width, it.height, it.format));
+                }
+                let mut abort_outcome: Option<Option<ApiError>> = None;
+
+                for chunk in request.items.chunks(chunk_cap) {
+                    if response.is_closed() {
+                        metrics.record_cancel_once(&cancelled_flag);
+                        abort_outcome = Some(None);
+                        break;
+                    }
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        abort_outcome = Some(Some(ApiError::gateway_timeout(
+                            "request timed out during tagger execution",
+                        )));
+                        break;
+                    }
+                    let count = chunk.len();
+                    let mut flat_chw = Vec::with_capacity(count * plane_bytes);
+                    for it in chunk {
+                        if let Some(chw) = &it.chw_u8 {
+                            flat_chw.extend_from_slice(chw);
+                        }
+                    }
+                    let wg = group.clone();
+                    let worker_models = models.clone();
+                    let step = tokio::task::spawn_blocking(move || {
+                        wg.install(|| {
+                            let tagger = worker_models
+                                .tagger
+                                .as_ref()
+                                .ok_or_else(|| Error::new("tagger model not loaded"))?;
+                            tagger.model.encode_u8_chw_probs(&flat_chw, count)
+                        })
+                    })
+                    .await;
+                    match step {
+                        Ok(Ok(probs)) => all_probs.extend_from_slice(&probs),
+                        Ok(Err(err)) => {
+                            abort_outcome = Some(Some(map_engine_error(err)));
+                            break;
+                        }
+                        Err(join_err) => {
+                            abort_outcome = Some(Some(ApiError::internal(format!(
+                                "tagger worker failed: {join_err}"
+                            ))));
+                            break;
+                        }
+                    }
+                }
+                let compute_micros =
+                    u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                drop(_ticket);
+                match abort_outcome {
+                    None => {
+                        let _ = response.send(Ok(ComputedTags {
+                            precision,
+                            items: item_meta,
+                            probs: all_probs,
+                            num_classes,
+                            prompt_tokens: total_samples * num_patches,
+                            score_floor: request.score_floor,
+                            encoding_format: request.encoding_format,
                             worker_group: wg_id,
                             batch_samples: total_samples,
                             queue_micros,
@@ -3625,6 +4563,8 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(model_list))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/tag", post(tag_images))
+        .route("/v1/tagger/vocabulary", get(tagger_vocabulary))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(config.max_body_bytes))
         .with_state(state.clone());
@@ -3714,6 +4654,17 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         }
         None => "disabled".to_owned(),
     };
+    let tagger_summary = match &state.models.tagger {
+        Some(t) => {
+            let prec = if t.dir.is_w8a8_quantized() {
+                "w8a8"
+            } else {
+                t.dir.metadata().precision.as_str()
+            };
+            format!("{prec}(image,{})", t.model.config().img_size)
+        }
+        None => "disabled".to_owned(),
+    };
     info!(
         event = "startup",
         engine = ENGINE_NAME,
@@ -3727,6 +4678,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         numa_replicas,
         eg2 = %gemma_summary,
         siglip2 = %siglip_summary,
+        tagger = %tagger_summary,
         max_batch_size = config.max_batch_size,
         batch_window_ms = config.batch_window_ms,
         max_body_mib = config.max_body_bytes / (1024 * 1024),
@@ -3746,6 +4698,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         info!(
             event = "model_ready",
             openai_model = "embeddinggemma-2",
+            endpoint = "/v1/embeddings",
             precision = g.dir.metadata().precision.as_str(),
             modalities = modes,
             dimensions = "128,256,512,768",
@@ -3761,10 +4714,27 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         info!(
             event = "model_ready",
             openai_model = "siglip2-so400m-patch16-naflex",
+            endpoint = "/v1/embeddings",
             precision = s.dir.metadata().precision.as_str(),
             modalities = modes,
             dimensions = 1152usize,
             patch_budget = config.siglip_seq_len,
+        );
+    }
+    if let Some(t) = &state.models.tagger {
+        let prec = if t.dir.is_w8a8_quantized() {
+            "w8a8"
+        } else {
+            t.dir.metadata().precision.as_str()
+        };
+        info!(
+            event = "model_ready",
+            openai_model = "pixai-tagger-v1.0",
+            endpoint = "/v1/tag",
+            precision = prec,
+            modalities = "image",
+            image_size = t.model.config().img_size,
+            num_classes = t.model.config().num_classes,
         );
     }
 

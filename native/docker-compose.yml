@@ -9,7 +9,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./models:/models:ro
-    # Load one model or both. Remove the flag for any model you do not need.
+    # Load any non-empty subset of models. Uncomment the flags you need.
     command:
       - serve
       - --embeddinggemma-dir
@@ -18,6 +18,8 @@ services:
       # - /models/siglip2-int8
       # - --siglip-seq-len
       # - "1024"
+      # - --tagger-dir
+      # - /models/pixai-tagger-int8
       - --host
       - 0.0.0.0
       - --port
