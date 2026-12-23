@@ -808,6 +808,7 @@ impl<'a> EmbeddingGemma2TextModel<'a> {
                             panels,
                             &mut packed_k_u8[data_start..data_end],
                             &mut packed_k_scales[panel_cursor..panel_cursor + panels],
+                            true,
                         );
                         panel_cursor += panels;
                     }

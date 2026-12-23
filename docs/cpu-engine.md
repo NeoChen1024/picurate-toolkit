@@ -197,7 +197,8 @@ Attention:
 - GQA: stack Q heads that share a KV head as extra rows (2 per KV head on sliding layers, 4 on full layers).
 - Text: flash-style online softmax in FP32; size K/V tiles for L2.
 - Vision: one head’s K/V at 2,520 patches is about 645 KB in FP32, so it stays in L2. Materialize full score rows per query block and run an exact softmax.
-- INT8 QK^T uses per-row Q scales, per-16-key-panel K scales, u8 K with `_mm512_dpbusd_epi32` and a per-query-row `128 * sum(Q_i8)` correction. PV remains FP32 (with FP32 softmax/probabilities); u8 P x s8 V is a later experiment after the FP32 PV kernel is optimized.
+- INT8 QK^T uses per-row Q scales, per-16-key-panel K scales, u8 K with `_mm512_dpbusd_epi32` and a per-query-row `128 * sum(Q_i8)` correction.
+- PV remains FP32 (with FP32 softmax/probabilities). Inside the AVX512 VNNI tier, PV uses 8-query x 32-dim zmm tiles (plus a masked 16-wide tail) so V loads and probability broadcasts are shared across twice as many dims/rows as the AVX2 4x16 kernel; non-VNNI CPUs keep the AVX2 kernel. An INT8 PV experiment would quantize non-negative probabilities to u8 and V per key block / output dim to s8 with `vpdpbusd`, requiring prepacked V scales and a separate accuracy study; SageAttention itself uses FP16/FP8 PV rather than INT8 PV, so it stays a later experiment.
 
 ## Image preprocessing
 

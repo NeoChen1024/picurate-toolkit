@@ -433,6 +433,7 @@ impl<'a> Siglip2VisionModel<'a> {
                                 packed_key_panels,
                                 packed_keys_u8,
                                 packed_key_scales,
+                                false,
                             );
                         } else {
                             pack_attention_keys(
