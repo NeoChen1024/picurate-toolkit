@@ -5,6 +5,8 @@
 mod arena;
 pub mod audio;
 pub mod batch_io;
+#[cfg(feature = "cli")]
+pub mod bench;
 pub mod distance;
 pub mod embeddinggemma2;
 pub mod embeddinggemma2_audio;
@@ -33,6 +35,8 @@ pub use audio::{
     GemmaPreprocessedAudio, decode_audio_mono_16k, decode_audio_mono_16k_owned,
     extract_gemma_log_mel, preprocess_gemma_audio, preprocess_gemma_audio_owned,
 };
+#[cfg(feature = "cli")]
+pub use bench::{BenchBacking, BenchConfig, BenchOutputFormat, BenchWorkloadChoice, run_bench};
 pub use embeddinggemma2::{EmbeddingGemma2TextConfig, EmbeddingGemma2TextModel};
 pub use embeddinggemma2_audio::{EmbeddingGemma2AudioConfig, EmbeddingGemma2AudioModel};
 pub use embeddinggemma2_model::EmbeddingGemma2Model;

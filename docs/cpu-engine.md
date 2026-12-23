@@ -216,7 +216,16 @@ CLI commands (`picurate-cpu`):
 - `tokenize --model-dir <dir> --input-file <json> --output <json>`
 - `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
 - `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
+- `bench --model-dir <dir> [--workloads auto|text|image|audio|image-dir] [--isa auto] [--threads 0] [--worker-groups 0] [--batch-size 1] [--backing ram] [--image-dir <dir>] [--format table|json|csv]`
 - `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+
+Built-in benchmarking (`picurate-cpu bench`):
+
+- Runs pure in-process benchmarks on a single packed model directory without Python or HTTP overhead.
+- Supports comma-separated parameter sweeps over `--isa`, `--threads`, `--worker-groups`, `--batch-size`, `--backing` (`ram` or `mmap`), `--text-tokens`, `--seq-len`, `--soft-tokens`, and `--audio-seconds`.
+- Generates deterministic synthetic text, image, and 16 kHz audio inputs, or reads real images from `--image-dir` (up to `--max-images`) to measure decode, resize, and forward throughput end-to-end.
+- Measures multi-`WorkerGroup` concurrent throughput with NUMA-local weight replicas (`--concurrency 0` matches active groups; `--concurrency 1` measures single-stream latency).
+- Reports `pre_ms`, `cmp_ms`, `p50_ms`, `p95_ms`, aggregate `tok/s`, `sample/s`, audio real-time factor (`xRT`), minor page fault rate, system CPU share, and RSS in Markdown `table` (default), `json`, or `csv` format on `stdout` while writing progress to `stderr`.
 
 HTTP endpoints:
 

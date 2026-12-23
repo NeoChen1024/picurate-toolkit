@@ -10,9 +10,10 @@ use picurate_cpu::image::{
 };
 use picurate_cpu::ops::l2_normalize_rows;
 use picurate_cpu::{
-    ENGINE_NAME, EmbeddingGemma2Model, EmbeddingGemma2TextModel, EmbeddingGemma2Tokenizer, Error,
-    IsaChoice, LogFormat, LogLevel, LogTimestamps, ModelDir, Result, ServerConfig, Siglip2Model,
-    Siglip2TextConfig, Siglip2TextModel, Siglip2Tokenizer, VERSION, init_isa, serve,
+    BenchBacking, BenchConfig, BenchOutputFormat, BenchWorkloadChoice, ENGINE_NAME,
+    EmbeddingGemma2Model, EmbeddingGemma2TextModel, EmbeddingGemma2Tokenizer, Error, IsaChoice,
+    LogFormat, LogLevel, LogTimestamps, ModelDir, Result, ServerConfig, Siglip2Model,
+    Siglip2TextConfig, Siglip2TextModel, Siglip2Tokenizer, VERSION, init_isa, run_bench, serve,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -162,6 +163,63 @@ enum Command {
         /// Emit periodic rolling throughput/queue summary every N seconds when traffic occurred (0 disables)
         #[arg(long, default_value_t = 0)]
         stats_interval_secs: u64,
+    },
+    /// Run built-in in-process CPU benchmarks and parameter sweeps (llama-bench style)
+    Bench {
+        /// Packed model directory (EmbeddingGemma 2 or SigLIP2 NaFlex)
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Comma-separated workloads: auto, text, image, audio, or image-dir
+        #[arg(long, value_delimiter = ',', default_value = "auto")]
+        workloads: Vec<BenchWorkloadChoice>,
+        /// Comma-separated ISA sweep: auto, avx2, avx-vnni, avx512
+        #[arg(long, value_delimiter = ',', default_value = "auto")]
+        isa: Vec<IsaChoice>,
+        /// Comma-separated thread counts (0 selects all physical cores)
+        #[arg(long, value_delimiter = ',', default_value = "0")]
+        threads: Vec<usize>,
+        /// Comma-separated worker group counts (0 auto-partitions by NUMA/L3 when threads=0)
+        #[arg(long, value_delimiter = ',', default_value = "0")]
+        worker_groups: Vec<usize>,
+        /// Comma-separated batch sizes to sweep
+        #[arg(long, value_delimiter = ',', default_value = "1")]
+        batch_size: Vec<usize>,
+        /// Comma-separated weight backing modes: ram (2 MiB THP NUMA-local) or mmap
+        #[arg(long, value_delimiter = ',', default_value = "ram")]
+        backing: Vec<BenchBacking>,
+        /// Comma-separated EmbeddingGemma 2 synthetic text token lengths (SigLIP2 is fixed 64)
+        #[arg(long, value_delimiter = ',', default_value = "64,512")]
+        text_tokens: Vec<usize>,
+        /// Comma-separated SigLIP2 NaFlex patch budgets (e.g. 256,1024)
+        #[arg(long, value_delimiter = ',', default_value = "1024")]
+        seq_len: Vec<usize>,
+        /// Comma-separated EmbeddingGemma 2 vision soft-token budgets (70,140,280,560,1120)
+        #[arg(long, value_delimiter = ',', default_value = "280")]
+        soft_tokens: Vec<usize>,
+        /// Comma-separated EmbeddingGemma 2 synthetic audio durations in seconds (<= 30.0)
+        #[arg(long, value_delimiter = ',', default_value = "5,15")]
+        audio_seconds: Vec<f32>,
+        /// Directory of real images to benchmark end-to-end decode + preprocess + forward
+        #[arg(long)]
+        image_dir: Option<PathBuf>,
+        /// Maximum images to load from --image-dir (0 loads all supported images)
+        #[arg(long, default_value_t = 128)]
+        max_images: usize,
+        /// Concurrent jobs across worker groups (0 matches active worker_groups; 1 measures single-stream latency)
+        #[arg(long, default_value_t = 0)]
+        concurrency: usize,
+        /// Warmup rounds per sweep cell (default: 2 for synthetic, 1 batch per group for image-dir)
+        #[arg(long)]
+        warmup: Option<usize>,
+        /// Timed iterations per sweep cell (default: 5 for synthetic, 1 full pass for image-dir)
+        #[arg(long)]
+        iters: Option<usize>,
+        /// Minimum timed duration in seconds per cell (0.0 runs exact --iters only)
+        #[arg(long, default_value_t = 0.0)]
+        min_seconds: f64,
+        /// Output format on stdout: table (Markdown), json, or csv
+        #[arg(long, default_value_t = BenchOutputFormat::Table)]
+        format: BenchOutputFormat,
     },
 }
 
@@ -1026,6 +1084,47 @@ fn run() -> Result<()> {
                 log_timestamps,
                 slow_request_ms,
                 stats_interval_secs,
+            })?;
+        }
+        Command::Bench {
+            model_dir,
+            workloads,
+            isa,
+            threads,
+            worker_groups,
+            batch_size,
+            backing,
+            text_tokens,
+            seq_len,
+            soft_tokens,
+            audio_seconds,
+            image_dir,
+            max_images,
+            concurrency,
+            warmup,
+            iters,
+            min_seconds,
+            format,
+        } => {
+            run_bench(BenchConfig {
+                model_dir,
+                workloads,
+                isas: isa,
+                threads,
+                worker_groups,
+                batch_sizes: batch_size,
+                backings: backing,
+                text_tokens,
+                seq_lens: seq_len,
+                soft_tokens,
+                audio_seconds,
+                image_dir,
+                max_images,
+                concurrency,
+                warmup,
+                iters,
+                min_seconds,
+                format,
             })?;
         }
     }
