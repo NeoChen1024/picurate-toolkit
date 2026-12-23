@@ -88,7 +88,7 @@ an existing library before importing them:
 
 ```shell
 picurate dedupe run library --review-threshold 1.5
-picurate gui library --mode curate
+picurate gui library --workspace duplicates
 picurate dedupe import -i incoming library --trash-dir trash
 ```
 

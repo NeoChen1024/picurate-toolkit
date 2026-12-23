@@ -20,8 +20,6 @@ from .common.config import (
     global_config_path,
     load_global_config,
     load_project_backend_config,
-    record_recent_project,
-    resolve_siglip_backend,
     set_backend_config,
 )
 from .common.log import setup_logging
@@ -126,11 +124,12 @@ def config_unset(key: str, project_dir: str | None) -> None:
 @cli.command("gui")
 @click.argument("project_dir", required=False, type=click.Path(exists=True, file_okay=False))
 @click.option(
-    "--mode",
-    type=click.Choice(("editor", "curate")),
-    default="editor",
+    "--workspace",
+    "-w",
+    type=click.Choice(("overview", "duplicates", "culling", "tagging", "editor")),
+    default="overview",
     show_default=True,
-    help="Workspace window to launch (Stage 2 merges both into a single unified window).",
+    help="Initial workspace when opening PROJECT_DIR.",
 )
 @click.option(
     "--keeping-config",
@@ -153,7 +152,7 @@ def config_unset(key: str, project_dir: str | None) -> None:
 @click.option("--verbose", "-v", is_flag=True, help="Debug logging.")
 def gui_cmd(
     project_dir: str | None,
-    mode: str,
+    workspace: str,
     keeping_config: str | None,
     prefetch: int,
     native_model_dir: str | None,
@@ -161,48 +160,33 @@ def gui_cmd(
     native_endpoint: str | None,
     verbose: bool,
 ) -> None:
-    """Launch the Picurate desktop GUI on PROJECT_DIR."""
+    """Launch the unified Picurate desktop workstation."""
     setup_logging(verbose)
-    if project_dir:
-        try:
-            record_recent_project(project_dir)
-        except OSError:
-            pass
 
     from PySide6.QtWidgets import QApplication
 
+    from .dedupe.keeping import PolicyError, load_policies
+    from .gui.theme import apply_dark_theme
+    from .gui.window import PicurateWindow
+
+    try:
+        policies = load_policies(keeping_config)
+    except (PolicyError, OSError) as exc:
+        raise click.ClickException(f"Cannot load keeping policies: {exc}") from exc
+
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("picurate")
+    apply_dark_theme(app)
 
-    if mode == "curate":
-        if not project_dir:
-            raise click.UsageError("PROJECT_DIR is required when launching with --mode curate")
-        from .curate.window import CurateWindow
-        from .dedupe.keeping import PolicyError, load_policies
-
-        try:
-            resolved = resolve_siglip_backend(
-                project_dir,
-                native_model_dir=native_model_dir,
-                native_endpoint=native_endpoint,
-                native_isa=native_isa,
-            )
-            policies = load_policies(keeping_config)
-            window = CurateWindow(
-                project_dir,
-                policies=policies,
-                prefetch=prefetch,
-                native_model_dir=resolved.native_model_dir,
-                native_isa=resolved.native_isa,
-                native_endpoint=resolved.native_endpoint,
-            )
-        except (ValueError, PolicyError, OSError) as exc:
-            raise click.ClickException(str(exc)) from exc
-    else:
-        from .dataset_editor.window import Window
-
-        window = Window(project_dir)
-
+    window = PicurateWindow(
+        project_dir,
+        policies=policies,
+        prefetch=prefetch,
+        native_model_dir=native_model_dir,
+        native_isa=native_isa,
+        native_endpoint=native_endpoint,
+        initial_workspace=workspace,
+    )
     window.show()
     sys.exit(app.exec())
 

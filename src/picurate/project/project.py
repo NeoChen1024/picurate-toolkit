@@ -157,6 +157,7 @@ class Project:
             raise ValueError(f"{database} is missing")
         self._lock = threading.RLock()
         self._lock_files = {}
+        self._lock_counts: dict[str, int] = {}
         self.db = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.execute("PRAGMA synchronous = NORMAL")
@@ -187,10 +188,25 @@ class Project:
         safe_relative(row[7])
         return dict(zip(ITEM_COLUMNS, row))
 
+    def reload_from_disk(self) -> None:
+        """Re-read ``project.json``, source modes, items, and trash state after an external/subprocess update."""
+        with self._lock:
+            self.settings = json.loads((self.directory / "project.json").read_text(encoding="utf-8"))
+            self.sources = {bytes.fromhex(key): Path(value["path"]) for key, value in self.settings["sources"].items()}
+            self.source_modes = {
+                bytes.fromhex(key): {k: v for k, v in value.items() if k != "path"}
+                for key, value in self.settings["sources"].items()
+            }
+            self.items = {}
+            for row in self.db.execute(f"SELECT {', '.join(ITEM_COLUMNS)} FROM items ORDER BY rowid"):
+                self.items[row[0]] = self._item(row)
+            self.trashed = {row[0] for row in self.db.execute("SELECT item FROM state WHERE field = ?", (TRASHED,))}
+
     def lock(self, name: str = "project") -> None:
-        """Hold the project's decisions (``project``) or its review database (``review``) for one writer. The OS
-        releases the lock when the process ends, however it ends."""
+        """Hold the project's decisions (``project``) or its review database (``review``) for one writer. Re-entrant
+        within the same process via reference counting. The OS releases the lock when the process ends."""
         if name in self._lock_files:
+            self._lock_counts[name] = self._lock_counts.get(name, 1) + 1
             return
         stream = open(self.directory / f"{name}.lock", "a")
         try:
@@ -199,15 +215,23 @@ class Project:
             stream.close()
             raise ValueError(LOCKS[name]) from None
         self._lock_files[name] = stream
+        self._lock_counts[name] = 1
 
-    def unlock(self, name: str) -> None:
+    def unlock(self, name: str, *, force: bool = False) -> None:
+        if name not in self._lock_files:
+            return
+        remaining = 0 if force else self._lock_counts.get(name, 1) - 1
+        if remaining > 0:
+            self._lock_counts[name] = remaining
+            return
+        self._lock_counts.pop(name, None)
         stream = self._lock_files.pop(name, None)
         if stream is not None:
             stream.close()
 
     def close(self) -> None:
         for name in list(self._lock_files):
-            self.unlock(name)
+            self.unlock(name, force=True)
         self.db.close()
 
     def save_settings(self) -> None:

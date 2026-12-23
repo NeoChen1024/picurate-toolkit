@@ -54,10 +54,13 @@ STALE_TAGS = "Caption rendered from tag scores of an earlier version of this ima
 class Window(QMainWindow):
     """One project; captions and edits auto-save 500 ms after a change, before navigation and on close."""
 
-    def __init__(self, project_dir=None):
+    def __init__(self, project_dir=None, *, embedded: bool = False):
         super().__init__()
+        self.embedded = embedded
+        self._owns_project = not embedded
         self.setWindowTitle("Dataset Editor")
-        self.resize(1450, 950)
+        if not embedded:
+            self.resize(1450, 950)
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(4)
         self.project = None
@@ -66,6 +69,7 @@ class Window(QMainWindow):
         self.state = None
         self.im = None
         self.paths = []
+        self.item_ids = []
         self.history, self.future = [], []
         self.generation = 0
         self.saving = QTimer(self)
@@ -73,14 +77,19 @@ class Window(QMainWindow):
         self.saving.setInterval(500)
         self.saving.timeout.connect(self.save)
         toolbar = QToolBar()
+        toolbar.setMovable(False)
         self.addToolBar(toolbar)
-        self.action(toolbar, "New Project", self.new_project, "Ctrl+N")
-        self.action(toolbar, "Open Project", self.open_project, "Ctrl+O")
-        self.action(toolbar, "Import Images", self.import_images)
-        self.action(toolbar, "Relink Sources", self.relink_sources)
-        self.action(toolbar, "Save", self.save, "Ctrl+S")
-        self.action(toolbar, "Settings", self.project_settings)
-        toolbar.addSeparator()
+        if not embedded:
+            self.action(toolbar, "New Project", self.new_project, "Ctrl+N")
+            self.action(toolbar, "Open Project", self.open_project, "Ctrl+O")
+            self.action(toolbar, "Import Images", self.import_images)
+            self.action(toolbar, "Relink Sources", self.relink_sources)
+            self.action(toolbar, "Save", self.save, "Ctrl+S")
+            self.action(toolbar, "Settings", self.project_settings)
+            toolbar.addSeparator()
+        else:
+            self.action(toolbar, "Save", self.save, "Ctrl+S")
+            toolbar.addSeparator()
         self.edit_mode = "crop"
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusive(True)
@@ -227,7 +236,7 @@ class Window(QMainWindow):
         return action
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.KeyPress and QApplication.activeWindow() is self:
+        if event.type() == QEvent.Type.KeyPress and self.isVisible() and QApplication.activeWindow() is self.window():
             focus = QApplication.focusWidget()
             widget = focus
             while widget is not None:
@@ -411,6 +420,55 @@ class Window(QMainWindow):
         directory = QFileDialog.getExistingDirectory(self, "Open project directory")
         if directory:
             self.start_project(directory)
+
+    def attach_shared_project(self, project: Project | None) -> None:
+        """Attach a ``Project`` owned by the parent unified shell without taking or closing its lock."""
+        if self.project is not None and not self.save():
+            return
+        self._owns_project = False
+        self.generation += 1
+        self.project = project
+        self.op = None
+        self.state = None
+        self.dirty = False
+        if project is None:
+            self.paths = []
+            self.item_ids = []
+            self.caption.blockSignals(True)
+            self.caption.setPlainText("")
+            self.caption.blockSignals(False)
+            self.caption.setEnabled(False)
+            self.canvas.pix.setPixmap(QPixmap())
+            self.canvas.setEnabled(False)
+            self.set_editable(False)
+            return
+        self.spaces.blockSignals(True)
+        self.escape.blockSignals(True)
+        self.spaces.setChecked(project.settings["spaces"])
+        self.escape.setChecked(project.settings["escape"])
+        self.spaces.blockSignals(False)
+        self.escape.blockSignals(False)
+        self.caption.spaces = project.settings["spaces"]
+        self.caption.escape = project.settings["escape"]
+        self.fill_method.setCurrentText(project.settings.get("fill_method", "Mean Color"))
+        self.rebuild_items()
+
+    def select_item(self, item_id: bytes) -> bool:
+        """Select and display a specific item by its item_id (used when jumping from Culling)."""
+        if not self.item_ids:
+            return False
+        try:
+            idx = self.item_ids.index(item_id)
+        except ValueError:
+            return False
+        self.thumbs.setCurrentIndex(self.model.index(idx))
+        return True
+
+    def shutdown_embedded(self) -> None:
+        self.save()
+        QApplication.instance().removeEventFilter(self)
+        self.caption.dismiss()
+        self.pool.waitForDone()
 
     def start_project(self, directory, create=False):
         if not self.save():
@@ -624,6 +682,8 @@ class Window(QMainWindow):
         image, state, *warning = result
         self.im = image
         if state is None:
+            if self.state is None:
+                return
             self.canvas.setEnabled(True)
             self.set_editable(True)
             self.filename.setText(f"{self.state['image']}\n{self.im.width} × {self.im.height}")
@@ -958,6 +1018,6 @@ class Window(QMainWindow):
         QApplication.instance().removeEventFilter(self)
         self.caption.dismiss()
         self.pool.waitForDone()
-        if self.project:
+        if self.project and self._owns_project:
             self.project.close()
         event.accept()
