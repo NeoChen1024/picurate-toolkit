@@ -26,6 +26,7 @@ from _common import (
     SIGLIP2_REVISION,
     SIGLIP2_TEXTS,
     host_info,
+    make_audio,
     make_image,
     package_versions,
     save_sample,
@@ -71,6 +72,8 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
     samples = []
     landscape = make_image("landscape_320x240")
     portrait = make_image("portrait_180x320")
+    chirp_2s = make_audio("chirp_2s")
+    chord_1s = make_audio("chord_1s")
     cases = [
         {
             "name": "text_raw",
@@ -114,6 +117,33 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
                 "max_soft_tokens": 70,
             },
         },
+        {
+            "name": "audio_chirp_2s",
+            "inputs": [{"audio": chirp_2s}],
+            "manifest": {"audio": "chirp_2s"},
+        },
+        {
+            "name": "audio_batch_padded",
+            "inputs": [{"audio": chirp_2s}, {"audio": chord_1s}],
+            "manifest": {"audios": ["chirp_2s", "chord_1s"]},
+        },
+        {
+            "name": "interleaved_image_audio",
+            "inputs": [
+                {
+                    "text": "Compare <|image|> with <|audio|> in the test.",
+                    "image": [landscape],
+                    "audio": [chord_1s],
+                }
+            ],
+            "processing_kwargs": {"image": {"max_soft_tokens": 70}},
+            "manifest": {
+                "text": "Compare <|image|> with <|audio|> in the test.",
+                "images": ["landscape_320x240"],
+                "audios": ["chord_1s"],
+                "max_soft_tokens": 70,
+            },
+        },
     ]
 
     print("Loading EmbeddingGemma 2 (official reference, CPU FP32)...", flush=True)
@@ -122,7 +152,6 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
         revision=EMBEDDINGGEMMA2_REVISION,
         device="cpu",
         model_kwargs={"dtype": torch.float32},
-        config_kwargs={"audio_config": None},
         processor_kwargs={"revision": EMBEDDINGGEMMA2_REVISION},
     )
     transformer = cast(Any, model[0])
@@ -134,12 +163,22 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
             prompt = model.prompts[case["prompt_name"]]
         features = transformer.preprocess(case["inputs"], prompt=prompt, processing_kwargs=case.get("processing_kwargs"))
         model_kwargs = {
-            key: features[key] for key in ("input_ids", "attention_mask", "pixel_values", "image_position_ids") if key in features
+            key: features[key]
+            for key in (
+                "input_ids",
+                "attention_mask",
+                "pixel_values",
+                "image_position_ids",
+                "input_features",
+                "input_features_mask",
+            )
+            if key in features
         }
         arrays: dict[str, np.ndarray] = {}
         for key, value in model_kwargs.items():
             arrays[key] = _tensor_numpy(value)
         has_image = "pixel_values" in model_kwargs
+        has_audio = "input_features" in model_kwargs
 
         captures: dict[str, np.ndarray] = {}
         handles = []
@@ -162,11 +201,27 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
 
                 handles.append(gemma.vision_tower.register_forward_hook(store_vision_output))
                 handles.append(gemma.embed_vision.register_forward_hook(_store_hook(captures, "vision_soft_tokens")))
+            if has_audio:
+
+                def store_audio_sscp(_module, _args, output):
+                    captures["audio_subsample"] = _tensor_numpy(output[0])
+                    captures["audio_output_mask"] = _tensor_numpy(output[1])
+
+                handles.append(gemma.audio_tower.subsample_conv_projection.register_forward_hook(store_audio_sscp))
+                for i, layer in enumerate(gemma.audio_tower.layers):
+                    handles.append(layer.register_forward_hook(_store_hook(captures, f"audio_layer_{i:02d}")))
+                handles.append(gemma.audio_tower.output_proj.register_forward_hook(_store_hook(captures, "audio_output_proj")))
+                handles.append(gemma.embed_audio.register_forward_hook(_store_hook(captures, "audio_projected_all")))
             with torch.no_grad():
                 output = gemma(**model_kwargs)
         finally:
             for handle in handles:
                 handle.remove()
+
+        if has_audio and "audio_projected_all" in captures and "audio_output_mask" in captures:
+            mask_bool = captures["audio_output_mask"].astype(bool)
+            captures["audio_soft_tokens"] = captures["audio_projected_all"][mask_bool]
+            arrays["audio_num_soft_tokens"] = mask_bool.sum(axis=-1).astype(np.int64)
 
         projected = output.last_hidden_state.float()
         attention_mask = model_kwargs["attention_mask"].to(projected.device, torch.float32)
@@ -202,7 +257,14 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
             "file": str(path.relative_to(out_dir)),
             "shapes": {
                 key: arrays[key].shape
-                for key in ("input_ids", "attention_mask", "pixel_values", "image_position_ids")
+                for key in (
+                    "input_ids",
+                    "attention_mask",
+                    "pixel_values",
+                    "image_position_ids",
+                    "input_features",
+                    "input_features_mask",
+                )
                 if key in arrays
             },
             "final_normalized_l2": final_normalized.norm(dim=-1).tolist(),
@@ -211,10 +273,13 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
         if "image_num_soft_tokens" in arrays:
             sample_meta["image_num_soft_tokens"] = arrays["image_num_soft_tokens"].tolist()
             sample_meta["image_spatial_shapes"] = arrays["image_spatial_shapes"].tolist()
+        if "audio_num_soft_tokens" in arrays:
+            sample_meta["audio_num_soft_tokens"] = arrays["audio_num_soft_tokens"].tolist()
         samples.append(sample_meta)
         print(
             f"  {case['name']}: input_ids={tuple(arrays['input_ids'].shape)} "
-            f"soft={sample_meta.get('image_num_soft_tokens')} layers={len(captures)}",
+            f"img_soft={sample_meta.get('image_num_soft_tokens')} "
+            f"aud_soft={sample_meta.get('audio_num_soft_tokens')} layers={len(captures)}",
             flush=True,
         )
 

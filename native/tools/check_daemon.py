@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from _common import make_audio, write_wav_f32
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -219,6 +220,12 @@ def main() -> int:
         img_port_path = tmp / "port.png"
         img_land_path.write_bytes(img_land_bytes)
         img_port_path.write_bytes(img_port_bytes)
+        chirp_wav_path = tmp / "chirp_2s.wav"
+        write_wav_f32(chirp_wav_path, make_audio("chirp_2s"))
+        chirp_wav_bytes = chirp_wav_path.read_bytes()
+        short_wav_path = tmp / "short_0p5s.wav"
+        write_wav_f32(short_wav_path, make_audio("chirp_2s")[:8000])
+        short_wav_bytes = short_wav_path.read_bytes()
 
         # > 6.7 MiB raw uncompressed BMP (~9.0 MiB base64 JSON payload > legacy 2 MiB limit)
         large_bmp_bytes = _make_test_image(1600, 1400, "BMP", seed=33)
@@ -270,8 +277,10 @@ def main() -> int:
                 st == 200
                 and sig_m.get("database_model_id") == "naflexvit_so400m_patch16_siglip.v2_webli"
                 and sig_m.get("bound_database_model_id") == f"naflexvit_so400m_patch16_siglip.v2_webli:native-{sig_prec}@1024"
-                and gem_m.get("bound_database_model_id") == f"embeddinggemma-2:native-{gem_prec}",
-                f"/v1/models reports precision ({sig_prec}) and bound_database_model_id ({sig_m.get('bound_database_model_id')})",
+                and gem_m.get("bound_database_model_id") == f"embeddinggemma-2:native-{gem_prec}"
+                and gem_m.get("audio_supported") is True
+                and sig_m.get("audio_supported") is False,
+                f"/v1/models reports precision ({sig_prec}), bound_database_model_id, and audio_supported",
             )
 
             # 1a. SigLIP2 unnormalized text parity
@@ -372,6 +381,40 @@ def main() -> int:
                 "EmbeddingGemma 2 image Stage-1 downscale + normalize=False matches CLI bit-for-bit",
             )
 
+            # 1c-audio. EmbeddingGemma 2 audio Stage-1 decode + Log-Mel + normalize=False vs CLI
+            cli_gem_aud = _cli_encode(
+                args.binary,
+                args.gemma_dir,
+                [{"audios": [str(chirp_wav_path)]}],
+                tmp,
+                "gem_aud",
+                isa=args.isa,
+            ).reshape(1, 768)
+            st, _, body_gaud = _request_json(
+                tcp_ep,
+                "POST",
+                "/v1/embeddings",
+                {
+                    "model": "embeddinggemma-2",
+                    "input": [
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": base64.b64encode(chirp_wav_bytes).decode("ascii"),
+                                "format": "wav",
+                            },
+                        }
+                    ],
+                    "normalize": False,
+                    "encoding_format": "base64",
+                },
+            )
+            srv_gem_aud = _decode_b64_embeddings(body_gaud, 768)
+            check(
+                st == 200 and srv_gem_aud.tobytes() == cli_gem_aud.tobytes(),
+                "EmbeddingGemma 2 audio Stage-1 Log-Mel + normalize=False matches CLI bit-for-bit",
+            )
+
             # 1d. > 6.7 MiB BMP (~9 MiB JSON body) under 256 MiB body limit
             st, _, body_big = _request_json(
                 tcp_ep,
@@ -392,9 +435,10 @@ def main() -> int:
                 and st_m == 200
                 and bool(np.all(np.isfinite(big_vec)))
                 and prom.get("picurate_cpu_images_downscaled_total", 0) == 4.0
+                and prom.get("picurate_cpu_audios_preprocessed_total", 0) == 1.0
                 and prom.get("picurate_cpu_decode_buffer_bytes", -1) == 0.0
                 and prom.get("picurate_cpu_queued_bytes", -1) == 0.0,
-                f">6.7 MiB BMP succeeded; /metrics downscaled_total=4, decode_bytes=0, queued_bytes=0",
+                f">6.7 MiB BMP succeeded; /metrics downscaled_total=4, audios_preprocessed_total=1, decode_bytes=0, queued_bytes=0",
             )
         finally:
             srv.send_signal(signal.SIGTERM)
@@ -431,6 +475,8 @@ def main() -> int:
                 "2",
                 "--max-image-pixels",
                 "500000",
+                "--max-audio-seconds",
+                "1.0",
                 "--max-samples-per-request",
                 "4",
                 "--max-queue-depth",
@@ -468,6 +514,31 @@ def main() -> int:
             check(
                 st == 413 and err_body.get("error", {}).get("code") == "payload_too_large",
                 f"--max-image-pixels enforced over UDS with HTTP {st} (code={err_body.get('error', {}).get('code')})",
+            )
+
+            # 2a-audio. --max-audio-seconds 1.0 -> 2.0s audio rejected with 413, 0.5s audio accepted with 200
+            st_a413, _, err_a413 = _request_json(
+                uds_ep,
+                "POST",
+                "/v1/embeddings",
+                {
+                    "model": "embeddinggemma-2",
+                    "input": [{"type": "audio_url", "audio_url": _data_url(chirp_wav_bytes, "audio/wav")}],
+                },
+            )
+            st_a200, _, _ = _request_json(
+                uds_ep,
+                "POST",
+                "/v1/embeddings",
+                {
+                    "model": "embeddinggemma-2",
+                    "input": [{"type": "audio_url", "audio_url": _data_url(short_wav_bytes, "audio/wav")}],
+                    "normalize": False,
+                },
+            )
+            check(
+                st_a413 == 413 and err_a413.get("error", {}).get("code") == "payload_too_large" and st_a200 == 200,
+                f"--max-audio-seconds=1.0 enforced over UDS (2.0s -> HTTP {st_a413}, 0.5s -> HTTP {st_a200})",
             )
 
             # 2b. --max-samples-per-request -> 400

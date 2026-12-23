@@ -31,6 +31,7 @@ from _common import (
     SIGLIP2_REPO,
     SIGLIP2_REVISION,
     SIGLIP2_TEXTS,
+    make_audio,
     make_image,
 )
 from huggingface_hub import snapshot_download
@@ -64,13 +65,32 @@ WIKIPEDIA_REPO = "wikimedia/wikipedia"
 WIKIPEDIA_REVISION = "b04c8d1ceb2f5cd4588862100d08de323dccfbaa"
 WIKIPEDIA_LANGS: tuple[str, ...] = ("20231101.en", "20231101.zh", "20231101.ja")
 
+FLEURS_REPO = "google/fleurs"
+FLEURS_REVISION = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
+FLEURS_PATTERNS: tuple[str, ...] = (
+    "parquet-data/en_us/validation-*.parquet",
+    "parquet-data/cmn_hans_cn/validation-*.parquet",
+    "parquet-data/ja_jp/validation-*.parquet",
+)
+
+ESC50_REPO = "ashraq/esc50"
+ESC50_REVISION = "e3e2a63ffff66b9a9735524551e3818e96af03ee"
+ESC50_PATTERNS: tuple[str, ...] = ("data/*.parquet",)
+
+LIBRISPEECH_REPO = "openslr/librispeech_asr"
+LIBRISPEECH_REVISION = "71cacbfb7e2354c4226d01e70d77d5fca3d04ba1"
+LIBRISPEECH_PATTERNS: tuple[str, ...] = ("all/test.other/*.parquet",)
+
 _QKV_RE = re.compile(r"^(?P<prefix>.+)\.self_attn\.(?P<proj>q_proj|k_proj|v_proj)(?P<linear>\.linear)?$")
 _GATE_UP_RE = re.compile(r"^(?P<prefix>.+)\.mlp\.(?P<proj>gate_proj|up_proj)(?P<linear>\.linear)?$")
 _EG2_OTHER_RE = re.compile(
     r"^(?:language_model\.layers\.\d+\.(?:self_attn\.o_proj|mlp\.down_proj|"
     r"ple_block\.per_layer_input_gate|ple_block\.per_layer_projection)|"
     r"vision_tower\.encoder\.layers\.\d+\.(?:self_attn\.o_proj\.linear|mlp\.down_proj\.linear)|"
-    r"language_model\.ple\.per_layer_model_projection)$"
+    r"language_model\.ple\.per_layer_model_projection|"
+    r"audio_tower\.layers\.\d+\.(?:feed_forward[12]\.ffw_layer_[12]\.linear|"
+    r"self_attn\.(?:q_proj|k_proj|v_proj|post)\.linear|"
+    r"lconv1d\.(?:linear_start|linear_end)\.linear))$"
 )
 _SIGLIP_TEXT_LAYER_RE = re.compile(r"^layers\.(\d+)\.(self_attn|mlp)\.(q_proj|k_proj|v_proj|out_proj|fc1|fc2)$")
 _SIGLIP_IMAGE_LAYER_RE = re.compile(r"^blocks\.(\d+)\.(attn|mlp)\.(qkv|proj|fc1|fc2)$")
@@ -263,6 +283,101 @@ def _sample_wiki_from_parquet(
     if len(texts) < quota:
         raise SystemExit(f"sampled only {len(texts)}/{quota} texts from {shards[0].parent}")
     return texts
+
+
+def _decode_audio_16k_mono(raw_bytes: bytes) -> np.ndarray | None:
+    """Decode WAV/FLAC/OGG bytes to 16 kHz mono float32 waveform (0.25s..30.0s)."""
+    import scipy.signal
+    import soundfile as sf
+
+    try:
+        data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+    except Exception:
+        return None
+    if data.shape[0] == 0:
+        return None
+    mono = data.mean(axis=1, dtype=np.float32) if data.shape[1] > 1 else data[:, 0].astype(np.float32, copy=False)
+    if sr != 16000:
+        g = math.gcd(int(sr), 16000)
+        mono = scipy.signal.resample_poly(mono, 16000 // g, int(sr) // g).astype(np.float32, copy=False)
+    if mono.shape[0] < 4000 or not np.isfinite(mono).all():
+        return None
+    if mono.shape[0] > 480_000:
+        mono = mono[:480_000].copy()
+    return np.ascontiguousarray(mono, dtype=np.float32)
+
+
+def _sample_audios_from_parquet(
+    shards: list[Path],
+    quota: int,
+    rng: np.random.Generator,
+) -> list[np.ndarray]:
+    """Uniformly sample 16 kHz mono waveforms across local Parquet audio shards."""
+    if quota <= 0:
+        return []
+    pfs = [pq.ParquetFile(p) for p in shards]
+    rg_pairs = [(pf_i, rg_i) for pf_i, pf in enumerate(pfs) for rg_i in range(pf.num_row_groups)]
+    rg_order = rng.permutation(len(rg_pairs))
+    target_groups = min(len(rg_pairs), max(4, quota // 8))
+    per_group_cap = max(4, math.ceil(quota / max(target_groups, 1)) + 2)
+
+    audios: list[np.ndarray] = []
+    for ord_idx in rg_order:
+        pf_i, rg_i = rg_pairs[int(ord_idx)]
+        tbl = pfs[pf_i].read_row_group(rg_i, columns=["audio"]).to_pydict()
+        n_rows = len(tbl["audio"])
+        row_order = rng.permutation(n_rows)
+        taken_here = 0
+        for r_idx in row_order:
+            entry = tbl["audio"][int(r_idx)]
+            raw_bytes = entry.get("bytes") if isinstance(entry, dict) else None
+            if not isinstance(raw_bytes, (bytes, bytearray)):
+                continue
+            wav = _decode_audio_16k_mono(bytes(raw_bytes))
+            if wav is None:
+                continue
+            audios.append(wav)
+            taken_here += 1
+            if len(audios) >= quota or taken_here >= per_group_cap:
+                break
+        if len(audios) >= quota:
+            break
+    if len(audios) < quota:
+        raise SystemExit(f"sampled only {len(audios)}/{quota} valid audio clips from {shards[0].parent}")
+    return audios
+
+
+def load_audio_calibration_and_holdout_data(
+    *,
+    num_calib_audios: int = 96,
+    num_val_audios: int = 32,
+    seed: int = 42,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Sample disjoint multilingual speech (FLEURS EN/ZH/JA + LibriSpeech) and environmental audio (ESC-50)."""
+    need = num_calib_audios + num_val_audios
+    if need <= 0:
+        return [], []
+    rng = np.random.default_rng(seed + 101)
+    fleurs_shards = _ensure_parquet_shards(FLEURS_REPO, FLEURS_REVISION, FLEURS_PATTERNS, expected_min=3)
+    esc_shards = _ensure_parquet_shards(ESC50_REPO, ESC50_REVISION, ESC50_PATTERNS, expected_min=2)
+    libri_shards = _ensure_parquet_shards(LIBRISPEECH_REPO, LIBRISPEECH_REVISION, LIBRISPEECH_PATTERNS, expected_min=1)
+
+    q_fleurs = need // 2
+    q_esc = (need - q_fleurs) // 2
+    q_libri = need - q_fleurs - q_esc
+
+    per_fleurs = math.ceil(q_fleurs / len(fleurs_shards))
+    pool: list[np.ndarray] = []
+    for sh in fleurs_shards:
+        take = min(per_fleurs, q_fleurs - len(pool))
+        if take > 0:
+            pool.extend(_sample_audios_from_parquet([sh], take, rng))
+    pool.extend(_sample_audios_from_parquet(esc_shards, q_esc, rng))
+    pool.extend(_sample_audios_from_parquet(libri_shards, q_libri, rng))
+
+    perm = rng.permutation(len(pool))
+    shuffled = [pool[int(i)] for i in perm[:need]]
+    return shuffled[:num_calib_audios], shuffled[num_calib_audios : num_calib_audios + num_val_audios]
 
 
 def load_calibration_and_holdout_data(
@@ -772,6 +887,8 @@ def calibrate_w8a8(
     num_val_images: int = 32,
     num_calib_texts: int = 128,
     num_val_texts: int = 32,
+    num_calib_audios: int = 96,
+    num_val_audios: int = 32,
     calib_image_dir: Path | None = None,
     use_gptq: bool = True,
     use_compile: bool = True,
@@ -779,9 +896,11 @@ def calibrate_w8a8(
     seed: int = 42,
 ) -> CalibrationResult:
     """Calibrate SmoothQuant + Weight Clipping + GPTQ + Pre-Norm folding on GPU and verify on disjoint holdout."""
+    is_text_only = model_name in ("embeddinggemma2-text", "embeddinggemma2_text", "siglip2-text", "siglip2_text")
     base_model = model_name.removesuffix("-text").removesuffix("_text")
     if base_model not in ("embeddinggemma2", "siglip2"):
         raise ValueError(f"unsupported model {model_name!r}")
+    want_audio = base_model == "embeddinggemma2" and not is_text_only
 
     torch.set_grad_enabled(False)
     device = torch.device(device_str if (device_str != "cuda" or torch.cuda.is_available()) else "cpu")
@@ -792,8 +911,11 @@ def calibrate_w8a8(
 
     t_start = time.perf_counter()
     print(
-        f"[calibrate] loading disjoint calibration ({num_calib_images} img, {num_calib_texts} txt) "
-        f"& holdout ({num_val_images} img, {num_val_texts} txt) datasets...",
+        f"[calibrate] loading disjoint calibration ({num_calib_images} img, {num_calib_texts} txt"
+        + (f", {num_calib_audios} aud" if want_audio else "")
+        + f") & holdout ({num_val_images} img, {num_val_texts} txt"
+        + (f", {num_val_audios} aud" if want_audio else "")
+        + ") datasets...",
         flush=True,
     )
     calib_imgs, val_imgs, calib_txts, val_txts = load_calibration_and_holdout_data(
@@ -804,24 +926,34 @@ def calibrate_w8a8(
         calib_image_dir=calib_image_dir,
         seed=seed,
     )
+    calib_audios, val_audios = (
+        load_audio_calibration_and_holdout_data(
+            num_calib_audios=num_calib_audios,
+            num_val_audios=num_val_audios,
+            seed=seed,
+        )
+        if want_audio
+        else ([], [])
+    )
 
-    active_masks: dict[str, torch.Tensor | None] = {"text": None, "vision": None}
+    active_masks: dict[str, torch.Tensor | None] = {"text": None, "vision": None, "audio": None}
 
     if base_model == "embeddinggemma2":
         repo = repo or EMBEDDINGGEMMA2_REPO
         revision = revision or EMBEDDINGGEMMA2_REVISION
+        cfg_kwargs = {"vision_config": None, "audio_config": None} if is_text_only else {}
         eg2 = SentenceTransformer(
             repo,
             revision=revision,
             device=str(device),
             model_kwargs={"dtype": torch.float32},
-            config_kwargs={"audio_config": None},
+            config_kwargs=cfg_kwargs,
             processor_kwargs={"revision": revision},
         )
         eg2_mod = eg2[0].model
         groups = _build_eg2_groups(eg2)
 
-        # Capture token validity masks from language_model and vision_tower inputs.
+        # Capture token validity masks from language_model, vision_tower, and audio_tower inputs.
         mask_hooks: list[Any] = []
 
         def lm_pre(_m: nn.Module, _args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
@@ -832,7 +964,7 @@ def calibrate_w8a8(
                 active_masks["text"] = None
 
         def vt_pre(_m: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-            pos = kwargs.get("position_ids")
+            pos = kwargs.get("position_ids") or kwargs.get("pixel_position_ids")
             if pos is None and len(args) >= 2 and isinstance(args[1], torch.Tensor):
                 pos = args[1]
             if isinstance(pos, torch.Tensor) and pos.ndim == 3:
@@ -840,11 +972,24 @@ def calibrate_w8a8(
             else:
                 active_masks["vision"] = None
 
+        def at_sscp_post(_m: nn.Module, _args: tuple[Any, ...], output: Any) -> None:
+            if isinstance(output, tuple) and len(output) >= 2 and isinstance(output[1], torch.Tensor):
+                active_masks["audio"] = output[1].detach().bool().reshape(-1)
+            else:
+                active_masks["audio"] = None
+
         mask_hooks.append(eg2_mod.language_model.register_forward_pre_hook(lm_pre, with_kwargs=True))
-        mask_hooks.append(eg2_mod.vision_tower.register_forward_pre_hook(vt_pre, with_kwargs=True))
+        if getattr(eg2_mod, "vision_tower", None) is not None:
+            mask_hooks.append(eg2_mod.vision_tower.register_forward_pre_hook(vt_pre, with_kwargs=True))
+        if getattr(eg2_mod, "audio_tower", None) is not None:
+            mask_hooks.append(eg2_mod.audio_tower.subsample_conv_projection.register_forward_hook(at_sscp_post))
 
         def eg2_mask_getter(gname: str, _x: torch.Tensor) -> torch.Tensor | None:
-            return active_masks["vision"] if gname.startswith("vision_tower.") else active_masks["text"]
+            if gname.startswith("vision_tower."):
+                return active_masks["vision"]
+            if gname.startswith("audio_tower."):
+                return active_masks["audio"]
+            return active_masks["text"]
 
         def run_calib() -> None:
             formatted: list[str] = []
@@ -854,29 +999,42 @@ def calibrate_w8a8(
                 else:
                     formatted.append(txt)
             eg2.encode(formatted, normalize_embeddings=True, convert_to_numpy=True, batch_size=16)
-            half_im = len(calib_imgs) // 2
-            if half_im > 0:
+            if not is_text_only:
+                half_im = len(calib_imgs) // 2
+                if half_im > 0:
+                    eg2.encode(
+                        [{"image": im} for im in calib_imgs[:half_im]],
+                        processing_kwargs={"image": {"max_soft_tokens": 70}},
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        batch_size=8,
+                    )
+                if len(calib_imgs) > half_im:
+                    eg2.encode(
+                        [{"image": im} for im in calib_imgs[half_im:]],
+                        processing_kwargs={"image": {"max_soft_tokens": 280}},
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        batch_size=4,
+                    )
+            if calib_audios:
                 eg2.encode(
-                    [{"image": im} for im in calib_imgs[:half_im]],
-                    processing_kwargs={"image": {"max_soft_tokens": 70}},
+                    [{"audio": wav} for wav in calib_audios],
                     normalize_embeddings=True,
                     convert_to_numpy=True,
                     batch_size=8,
                 )
-            if len(calib_imgs) > half_im:
-                eg2.encode(
-                    [{"image": im} for im in calib_imgs[half_im:]],
-                    processing_kwargs={"image": {"max_soft_tokens": 280}},
-                    normalize_embeddings=True,
-                    convert_to_numpy=True,
-                    batch_size=4,
-                )
 
         def run_holdout() -> dict[str, np.ndarray]:
-            half_v = len(val_imgs) // 2
-            return {
+            out: dict[str, np.ndarray] = {
                 "holdout_text": np.asarray(eg2.encode(val_txts, normalize_embeddings=True, convert_to_numpy=True, batch_size=16)),
-                "holdout_img_b70": np.asarray(
+            }
+            smoke_parts = [
+                eg2.encode([EG2_QUERY_TEXT, EG2_LONG_TEXT, EG2_ZH_TEXT], normalize_embeddings=True, convert_to_numpy=True),
+            ]
+            if not is_text_only:
+                half_v = len(val_imgs) // 2
+                out["holdout_img_b70"] = np.asarray(
                     eg2.encode(
                         [{"image": im} for im in val_imgs[:half_v]],
                         processing_kwargs={"image": {"max_soft_tokens": 70}},
@@ -884,8 +1042,8 @@ def calibrate_w8a8(
                         convert_to_numpy=True,
                         batch_size=8,
                     )
-                ),
-                "holdout_img_b280": np.asarray(
+                )
+                out["holdout_img_b280"] = np.asarray(
                     eg2.encode(
                         [{"image": im} for im in val_imgs[half_v:]],
                         processing_kwargs={"image": {"max_soft_tokens": 280}},
@@ -893,19 +1051,33 @@ def calibrate_w8a8(
                         convert_to_numpy=True,
                         batch_size=4,
                     )
-                ),
-                "smoke_fixed": np.vstack(
-                    [
-                        eg2.encode([EG2_QUERY_TEXT, EG2_LONG_TEXT, EG2_ZH_TEXT], normalize_embeddings=True, convert_to_numpy=True),
-                        eg2.encode(
-                            [{"image": make_image("landscape_320x240")}],
-                            processing_kwargs={"image": {"max_soft_tokens": 280}},
-                            normalize_embeddings=True,
-                            convert_to_numpy=True,
-                        ),
-                    ]
-                ),
-            }
+                )
+                smoke_parts.append(
+                    eg2.encode(
+                        [{"image": make_image("landscape_320x240")}],
+                        processing_kwargs={"image": {"max_soft_tokens": 280}},
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                    )
+                )
+            if val_audios:
+                out["holdout_audio"] = np.asarray(
+                    eg2.encode(
+                        [{"audio": wav} for wav in val_audios],
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                        batch_size=8,
+                    )
+                )
+                smoke_parts.append(
+                    eg2.encode(
+                        [{"audio": make_audio("chirp_2s")}],
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                    )
+                )
+            out["smoke_fixed"] = np.vstack(smoke_parts)
+            return out
 
         mask_getter = eg2_mask_getter
         cleanup_hooks = mask_hooks
@@ -1189,6 +1361,17 @@ def calibrate_w8a8(
             "val_images": num_val_images,
             "calib_texts": num_calib_texts,
             "val_texts": num_val_texts,
+            "audios": (
+                [
+                    f"{FLEURS_REPO}@{FLEURS_REVISION[:12]}(en,zh,ja)",
+                    f"{ESC50_REPO}@{ESC50_REVISION[:12]}",
+                    f"{LIBRISPEECH_REPO}@{LIBRISPEECH_REVISION[:12]}",
+                ]
+                if want_audio
+                else []
+            ),
+            "calib_audios": num_calib_audios if want_audio else 0,
+            "val_audios": num_val_audios if want_audio else 0,
             "seed": seed,
         },
         "solver": {
@@ -1286,6 +1469,8 @@ def main() -> None:
     parser.add_argument("--val-images", type=int, default=32)
     parser.add_argument("--calib-texts", type=int, default=128)
     parser.add_argument("--val-texts", type=int, default=32)
+    parser.add_argument("--calib-audios", type=int, default=96)
+    parser.add_argument("--val-audios", type=int, default=32)
     parser.add_argument("--calib-image-dir", type=Path, default=None)
     parser.add_argument("--no-gptq", action="store_true")
     parser.add_argument("--no-compile", action="store_true")
@@ -1300,6 +1485,8 @@ def main() -> None:
         num_val_images=args.val_images,
         num_calib_texts=args.calib_texts,
         num_val_texts=args.val_texts,
+        num_calib_audios=args.calib_audios,
+        num_val_audios=args.val_audios,
         calib_image_dir=args.calib_image_dir,
         use_gptq=not args.no_gptq,
         use_compile=not args.no_compile,

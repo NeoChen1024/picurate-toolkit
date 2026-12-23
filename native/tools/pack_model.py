@@ -127,6 +127,9 @@ def _embeddinggemma2_text_config(raw: dict) -> dict:
         "full_rope_theta": float(rope.get("full_attention", {}).get("rope_theta", 1000000.0)),
         "max_length": 8192,
         "image_token_id": int(raw.get("image_token_id", 258880)),
+        "audio_token_id": int(raw.get("audio_token_id", 258881)),
+        "boa_token_id": int(raw.get("boa_token_id", 256000)),
+        "eoa_token_id": int(raw.get("eoa_token_index", raw.get("eoa_token_id", 258883))),
         "pad_token_id": int(raw.get("pad_token_id", 0)),
     }
 
@@ -149,6 +152,38 @@ def _embeddinggemma2_vision_config(raw: dict) -> dict:
         "hidden_activation": str(vision.get("hidden_activation", "gelu_pytorch_tanh")),
         "standardize": bool(vision.get("standardize", False)),
         "default_output_length": int(vision.get("default_output_length", 280)),
+    }
+
+
+def _embeddinggemma2_audio_config(raw: dict, preproc: dict | None = None) -> dict:
+    audio = raw.get("audio_config", {}) or {}
+    fe = preproc or {}
+    sub_ch = list(audio.get("subsampling_conv_channels", [128, 32]))
+    return {
+        "hidden_size": int(audio.get("hidden_size", 1024)),
+        "num_hidden_layers": int(audio.get("num_hidden_layers", 12)),
+        "num_attention_heads": int(audio.get("num_attention_heads", 8)),
+        "attention_chunk_size": int(audio.get("attention_chunk_size", 12)),
+        "attention_context_left": int(audio.get("attention_context_left", 13)),
+        "attention_context_right": int(audio.get("attention_context_right", 0)),
+        "attention_logit_cap": float(audio.get("attention_logit_cap", 50.0)),
+        "attention_invalid_logits_value": float(audio.get("attention_invalid_logits_value", -1.0e9)),
+        "conv_kernel_size": int(audio.get("conv_kernel_size", 5)),
+        "gradient_clipping": float(audio.get("gradient_clipping", 1.0e10)),
+        "hidden_act": str(audio.get("hidden_act", "silu")),
+        "output_proj_dims": int(audio.get("output_proj_dims", 1536)),
+        "residual_weight": float(audio.get("residual_weight", 0.5)),
+        "rms_norm_eps": float(audio.get("rms_norm_eps", 1e-6)),
+        "subsampling_conv_channels": [int(c) for c in sub_ch],
+        "use_clipped_linears": bool(audio.get("use_clipped_linears", True)),
+        "sampling_rate": int(fe.get("sampling_rate", 16000)),
+        "feature_size": int(fe.get("feature_size", 128)),
+        "fft_length": int(fe.get("fft_length", 512)),
+        "frame_length": int(fe.get("frame_length", 320)),
+        "hop_length": int(fe.get("hop_length", 160)),
+        "min_frequency": float(fe.get("min_frequency", 0.0)),
+        "max_frequency": float(fe.get("max_frequency", 8000.0)),
+        "mel_floor": float(fe.get("mel_floor", 0.001)),
     }
 
 
@@ -406,9 +441,15 @@ def _pack_common(
         prefixes = ("language_model.",)
         has_logit_extra = False
     else:
+        preproc_path = Path(hf_hub_download(repo, "preprocessor_config.json", revision=revision))
+        preproc = json.loads(preproc_path.read_text(encoding="utf-8"))
         model_name = "embeddinggemma2"
-        config = {"text": _embeddinggemma2_text_config(raw), "vision": _embeddinggemma2_vision_config(raw)}
-        prefixes = ("language_model.", "vision_tower.", "embed_vision.")
+        config = {
+            "text": _embeddinggemma2_text_config(raw),
+            "vision": _embeddinggemma2_vision_config(raw),
+            "audio": _embeddinggemma2_audio_config(raw, preproc),
+        }
+        prefixes = ("language_model.", "vision_tower.", "embed_vision.", "audio_tower.", "embed_audio.")
         has_logit_extra = False
 
     with safe_open(model_path, framework="pt") as checkpoint:
@@ -452,6 +493,8 @@ def main() -> None:
     parser.add_argument("--val-images", type=int, default=32)
     parser.add_argument("--calib-texts", type=int, default=128)
     parser.add_argument("--val-texts", type=int, default=32)
+    parser.add_argument("--calib-audios", type=int, default=96)
+    parser.add_argument("--val-audios", type=int, default=32)
     parser.add_argument("--calib-image-dir", type=Path, default=None)
     parser.add_argument("--no-gptq", action="store_true")
     parser.add_argument("--no-compile", action="store_true")
@@ -480,6 +523,8 @@ def main() -> None:
             num_val_images=args.val_images,
             num_calib_texts=args.calib_texts,
             num_val_texts=args.val_texts,
+            num_calib_audios=args.calib_audios,
+            num_val_audios=args.val_audios,
             calib_image_dir=args.calib_image_dir,
             use_gptq=not args.no_gptq,
             use_compile=not args.no_compile,

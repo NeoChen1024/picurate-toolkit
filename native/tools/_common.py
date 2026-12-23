@@ -21,6 +21,11 @@ IMAGE_SPECS = {
     "portrait_180x320": {"width": 180, "height": 320, "seed": 2},
 }
 
+AUDIO_SPECS = {
+    "chirp_2s": {"samples": 32000, "sample_rate": 16000, "seed": 1},
+    "chord_1s": {"samples": 16010, "sample_rate": 16000, "seed": 2},
+}
+
 EG2_QUERY_TEXT = "What causes the northern lights?"
 EG2_DOCUMENT_TEXT = "The northern lights are caused by charged particles from the sun."
 EG2_ZH_TEXT = "程式碼 def foo(x): return x + 1"
@@ -77,6 +82,56 @@ def make_image(name: str) -> PIL.Image.Image:
     texture = ((xx * 7 + yy * 11 + seed * 13) % 23 - 11) * 4
     arr = np.stack([r, g, b], axis=-1).astype(np.int64) + texture[..., None]
     return PIL.Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+
+def make_audio(name: str) -> np.ndarray:
+    """Build one deterministic synthetic 16 kHz mono float32 waveform in [-0.85, 0.85]."""
+    spec = AUDIO_SPECS[name]
+    n = int(spec["samples"])
+    sr = float(spec["sample_rate"])
+    seed = int(spec["seed"])
+    t = np.arange(n, dtype=np.float64) / sr
+    if seed == 1:
+        # Multi-harmonic FM chirp + amplitude envelope across speech/acoustic formants (160..3400 Hz).
+        phase = 2.0 * np.pi * (180.0 * t + 650.0 * (t**2) + 12.0 * np.sin(2.0 * np.pi * 3.5 * t))
+        env = 0.35 + 0.45 * np.sin(np.pi * np.clip(t / max(t[-1], 1e-6), 0.0, 1.0)) ** 2
+        sig = env * (0.60 * np.sin(phase) + 0.25 * np.sin(2.3 * phase + 0.4) + 0.15 * np.cos(4.1 * phase - 0.7))
+    else:
+        # Multi-tone chord with transient pulse envelope (16,010 samples exercises pad_to_multiple_of=128).
+        env = np.exp(-1.8 * ((t - 0.35) ** 2) / 0.18) * 0.55 + 0.25 * (1.0 - 0.4 * t)
+        sig = env * (
+            0.45 * np.sin(2.0 * np.pi * 261.63 * t)
+            + 0.30 * np.sin(2.0 * np.pi * 329.63 * t + 0.3)
+            + 0.25 * np.sin(2.0 * np.pi * 1174.66 * t + 1.1)
+        )
+    return np.clip(sig, -0.85, 0.85).astype(np.float32)
+
+
+def write_wav_f32(path: Path, samples: np.ndarray, sample_rate: int = 16000) -> None:
+    """Write a 32-bit IEEE float mono WAV file without third-party dependencies (bit-exact f32 payload)."""
+    import struct
+
+    pcm = np.ascontiguousarray(samples, dtype="<f4").reshape(-1)
+    data_bytes = pcm.tobytes()
+    byte_rate = sample_rate * 4
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + len(data_bytes),
+        b"WAVE",
+        b"fmt ",
+        16,
+        3,  # WAVE_FORMAT_IEEE_FLOAT
+        1,  # mono
+        sample_rate,
+        byte_rate,
+        4,  # block_align
+        32,  # bits_per_sample
+        b"data",
+        len(data_bytes),
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + data_bytes)
 
 
 def package_versions() -> dict[str, str | None]:

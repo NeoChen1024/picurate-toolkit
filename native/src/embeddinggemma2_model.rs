@@ -1,6 +1,7 @@
-//! Full EmbeddingGemma 2 model: text tower plus vision tower and multimodal projector.
+//! Full EmbeddingGemma 2 model: text backbone plus vision and USM Conformer audio towers.
 
 use crate::embeddinggemma2::EmbeddingGemma2TextModel;
+use crate::embeddinggemma2_audio::EmbeddingGemma2AudioModel;
 use crate::embeddinggemma2_vision::EmbeddingGemma2VisionModel;
 use crate::error::{Error, Result};
 use crate::model_dir::ModelDir;
@@ -9,6 +10,7 @@ use crate::model_dir::ModelDir;
 pub struct EmbeddingGemma2Model {
     pub text: EmbeddingGemma2TextModel,
     pub vision: EmbeddingGemma2VisionModel,
+    pub audio: EmbeddingGemma2AudioModel,
 }
 
 impl EmbeddingGemma2Model {
@@ -21,7 +23,13 @@ impl EmbeddingGemma2Model {
             )));
         }
         let text = EmbeddingGemma2TextModel::from_dir(dir)?;
-        let vision = EmbeddingGemma2VisionModel::from_dir(dir, text.config().hidden_size)?;
-        Ok(Self { text, vision })
+        let hidden = text.config().hidden_size;
+        let vision = EmbeddingGemma2VisionModel::from_dir(dir, hidden)?;
+        let audio = EmbeddingGemma2AudioModel::from_dir(dir, hidden)?;
+        Ok(Self {
+            text,
+            vision,
+            audio,
+        })
     }
 }

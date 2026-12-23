@@ -31,12 +31,30 @@ pub struct EmbeddingGemma2TextConfig {
     pub max_length: usize,
     #[serde(default = "default_image_token_id")]
     pub image_token_id: u32,
+    #[serde(default = "default_audio_token_id")]
+    pub audio_token_id: u32,
+    #[serde(default = "default_boa_token_id")]
+    pub boa_token_id: u32,
+    #[serde(default = "default_eoa_token_id")]
+    pub eoa_token_id: u32,
     #[serde(default = "default_pad_token_id")]
     pub pad_token_id: usize,
 }
 
 fn default_image_token_id() -> u32 {
     258880
+}
+
+fn default_audio_token_id() -> u32 {
+    258881
+}
+
+fn default_boa_token_id() -> u32 {
+    256000
+}
+
+fn default_eoa_token_id() -> u32 {
+    258883
 }
 
 fn default_pad_token_id() -> usize {
@@ -505,6 +523,31 @@ impl EmbeddingGemma2TextModel {
         batch: usize,
         seq_len: usize,
         image_embeddings: Option<&[f32]>,
+        trace: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(&str, &[f32], &[usize]) -> Result<()>,
+    {
+        self.encode_ids_with_multimodal_and_trace(
+            token_ids,
+            attention_mask,
+            batch,
+            seq_len,
+            image_embeddings,
+            None,
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_ids_with_multimodal_and_trace<F>(
+        &self,
+        token_ids: &[u32],
+        attention_mask: &[u8],
+        batch: usize,
+        seq_len: usize,
+        image_embeddings: Option<&[f32]>,
+        audio_embeddings: Option<&[f32]>,
         mut trace: F,
     ) -> Result<Vec<f32>>
     where
@@ -541,12 +584,13 @@ impl EmbeddingGemma2TextModel {
             Some(attention_mask),
             Some((batch, seq_len)),
             image_embeddings,
+            audio_embeddings,
             &mut trace,
         )
     }
 
     pub fn encode_packed(&self, token_ids: &[u32], cu_seqlens: &[usize]) -> Result<Vec<f32>> {
-        self.encode_packed_with_images(token_ids, cu_seqlens, None)
+        self.encode_packed_with_multimodal(token_ids, cu_seqlens, None, None)
     }
 
     pub fn encode_packed_with_images(
@@ -554,6 +598,16 @@ impl EmbeddingGemma2TextModel {
         token_ids: &[u32],
         cu_seqlens: &[usize],
         image_embeddings: Option<&[f32]>,
+    ) -> Result<Vec<f32>> {
+        self.encode_packed_with_multimodal(token_ids, cu_seqlens, image_embeddings, None)
+    }
+
+    pub fn encode_packed_with_multimodal(
+        &self,
+        token_ids: &[u32],
+        cu_seqlens: &[usize],
+        image_embeddings: Option<&[f32]>,
+        audio_embeddings: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
         if cu_seqlens.len() < 2 || token_ids.is_empty() {
             return Err(Error::new(
@@ -595,6 +649,7 @@ impl EmbeddingGemma2TextModel {
             None,
             None,
             image_embeddings,
+            audio_embeddings,
             &mut |_, _, _| Ok(()),
         )
     }
@@ -608,6 +663,7 @@ impl EmbeddingGemma2TextModel {
         key_valid: Option<&[u8]>,
         trace_layout: Option<(usize, usize)>,
         image_embeddings: Option<&[f32]>,
+        audio_embeddings: Option<&[f32]>,
         trace: &mut F,
     ) -> Result<Vec<f32>>
     where
@@ -647,9 +703,13 @@ impl EmbeddingGemma2TextModel {
         let embed_scale = (hidden as f32).sqrt();
         let mut x = ScratchVec::zeroed(total * hidden);
         let mut image_token_positions = Vec::new();
+        let mut audio_token_positions = Vec::new();
         for (token_index, &token_id) in token_ids.iter().enumerate() {
             let token = if token_id == cfg.image_token_id {
                 image_token_positions.push(token_index);
+                cfg.pad_token_id
+            } else if token_id == cfg.audio_token_id {
+                audio_token_positions.push(token_index);
                 cfg.pad_token_id
             } else {
                 token_id as usize
@@ -688,6 +748,29 @@ impl EmbeddingGemma2TextModel {
                 return Err(Error::new(format!(
                     "input contains {} image token placeholders but no image embeddings were provided",
                     image_token_positions.len()
+                )));
+            }
+            None => {}
+        }
+        match audio_embeddings {
+            Some(features) => {
+                let expected = audio_token_positions.len() * hidden;
+                if features.len() != expected {
+                    return Err(Error::new(format!(
+                        "audio soft token count mismatch: {} positions need {expected} floats, got {}",
+                        audio_token_positions.len(),
+                        features.len()
+                    )));
+                }
+                for (slot, &pos) in audio_token_positions.iter().enumerate() {
+                    x[pos * hidden..(pos + 1) * hidden]
+                        .copy_from_slice(&features[slot * hidden..(slot + 1) * hidden]);
+                }
+            }
+            None if !audio_token_positions.is_empty() => {
+                return Err(Error::new(format!(
+                    "input contains {} audio token placeholders but no audio embeddings were provided",
+                    audio_token_positions.len()
                 )));
             }
             None => {}

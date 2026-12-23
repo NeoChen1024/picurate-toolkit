@@ -1,4 +1,5 @@
 use crate::ENGINE_NAME;
+use crate::audio::{AudioDecodeError, AudioFrontendConfig, preprocess_gemma_audio_owned};
 use crate::embeddinggemma2::EmbeddingGemma2TextModel;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
@@ -75,6 +76,7 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     pub max_decode_buffer_bytes: usize,
     pub max_image_pixels: usize,
+    pub max_audio_seconds: f32,
     pub max_queue_depth: usize,
     pub max_queued_bytes: usize,
     pub max_samples_per_request: usize,
@@ -201,11 +203,23 @@ impl ParsedRequest {
         self.samples.iter().any(InputSample::has_image)
     }
 
+    fn has_audios(&self) -> bool {
+        self.samples.iter().any(InputSample::has_audio)
+    }
+
     fn image_count(&self) -> usize {
         self.samples
             .iter()
             .flat_map(|s| &s.parts)
             .filter(|p| matches!(p, InputPart::Image(_) | InputPart::DownscaledImage(_)))
+            .count()
+    }
+
+    fn audio_count(&self) -> usize {
+        self.samples
+            .iter()
+            .flat_map(|s| &s.parts)
+            .filter(|p| matches!(p, InputPart::Audio { .. } | InputPart::PreprocessedAudio(_)))
             .count()
     }
 
@@ -244,6 +258,7 @@ struct ServerMetrics {
     requests_cancelled: AtomicU64,
     requests_internal_error: AtomicU64,
     images_downscaled: AtomicU64,
+    audios_preprocessed: AtomicU64,
     latency_micros_sum: AtomicU64,
     latency_count: AtomicU64,
 }
@@ -556,6 +571,7 @@ struct AppState {
     max_body_bytes: usize,
     max_decode_buffer_bytes: usize,
     max_image_pixels: usize,
+    max_audio_seconds: f32,
     max_queue_depth: usize,
     max_queued_bytes: usize,
     max_samples_per_request: usize,
@@ -689,36 +705,59 @@ fn bytes_to_permits(bytes: usize) -> u32 {
     u32::try_from(units).unwrap_or(u32::MAX)
 }
 
-fn parse_data_url(url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, ApiError> {
+fn parse_base64_or_data_url(
+    url: &str,
+    max_bytes: usize,
+    kind_label: &str,
+) -> std::result::Result<(Vec<u8>, Option<String>), ApiError> {
     if url.len() > max_bytes {
         return Err(ApiError::payload_too_large(
-            "image data URL exceeds server body limit",
+            format!("{kind_label} data URL exceeds server body limit"),
             Some("input"),
         ));
     }
-    let payload = if let Some(rest) = url.strip_prefix("data:") {
+    let (payload, mime_hint) = if let Some(rest) = url.strip_prefix("data:") {
         let comma = rest.find(',').ok_or_else(|| {
-            ApiError::bad_request("image data URL is missing a comma separator", Some("input"))
+            ApiError::bad_request(
+                format!("{kind_label} data URL is missing a comma separator"),
+                Some("input"),
+            )
         })?;
-        if !rest[..comma].to_ascii_lowercase().contains(";base64") {
+        let meta = &rest[..comma];
+        if !meta.to_ascii_lowercase().contains(";base64") {
             return Err(ApiError::bad_request(
-                "image data URL must be base64 encoded",
+                format!("{kind_label} data URL must be base64 encoded"),
                 Some("input"),
             ));
         }
-        &rest[comma + 1..]
+        let mime = meta
+            .split(';')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        (&rest[comma + 1..], mime.map(str::to_owned))
     } else {
-        url
+        (url, None)
     };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.trim())
         .map_err(|error| {
-            ApiError::bad_request(format!("invalid base64 image data: {error}"), Some("input"))
+            ApiError::bad_request(
+                format!("invalid base64 {kind_label} data: {error}"),
+                Some("input"),
+            )
         })?;
     if bytes.is_empty() {
-        return Err(ApiError::bad_request("image data is empty", Some("input")));
+        return Err(ApiError::bad_request(
+            format!("{kind_label} data is empty"),
+            Some("input"),
+        ));
     }
-    Ok(bytes)
+    Ok((bytes, mime_hint))
+}
+
+fn parse_data_url(url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, ApiError> {
+    parse_base64_or_data_url(url, max_bytes, "image").map(|(b, _)| b)
 }
 
 fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<InputPart, ApiError> {
@@ -756,8 +795,83 @@ fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<In
             };
             Ok(InputPart::Image(parse_data_url(url, max_bytes)?))
         }
+        "input_audio" => {
+            let ia = object
+                .get("input_audio")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "input_audio content part requires an `input_audio` object",
+                        Some("input"),
+                    )
+                })?;
+            let data = ia.get("data").and_then(Value::as_str).ok_or_else(|| {
+                ApiError::bad_request(
+                    "`input_audio` object is missing string `data`",
+                    Some("input"),
+                )
+            })?;
+            let explicit_fmt = match ia.get("format") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err(ApiError::bad_request(
+                        "`input_audio.format` must be a string",
+                        Some("input"),
+                    ));
+                }
+            };
+            let (bytes, mime_hint) = parse_base64_or_data_url(data, max_bytes, "audio")?;
+            Ok(InputPart::Audio {
+                bytes,
+                format_hint: explicit_fmt.or(mime_hint),
+            })
+        }
+        "audio_url" => {
+            let audio_url = object.get("audio_url").ok_or_else(|| {
+                ApiError::bad_request(
+                    "audio_url content part is missing `audio_url`",
+                    Some("input"),
+                )
+            })?;
+            let (url, explicit_fmt) = match audio_url {
+                Value::String(url) => (url.as_str(), None),
+                Value::Object(map) => {
+                    let u = map.get("url").and_then(Value::as_str).ok_or_else(|| {
+                        ApiError::bad_request(
+                            "audio_url object is missing string `url`",
+                            Some("input"),
+                        )
+                    })?;
+                    let fmt = match map.get("format") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => {
+                            return Err(ApiError::bad_request(
+                                "`audio_url.format` must be a string",
+                                Some("input"),
+                            ));
+                        }
+                    };
+                    (u, fmt)
+                }
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "`audio_url` must be a string or an object with `url`",
+                        Some("input"),
+                    ));
+                }
+            };
+            let (bytes, mime_hint) = parse_base64_or_data_url(url, max_bytes, "audio")?;
+            Ok(InputPart::Audio {
+                bytes,
+                format_hint: explicit_fmt.or(mime_hint),
+            })
+        }
         other => Err(ApiError::bad_request(
-            format!("unsupported content part type {other:?}; use \"text\" or \"image_url\""),
+            format!(
+                "unsupported content part type {other:?}; use \"text\", \"image_url\", \"input_audio\", or \"audio_url\""
+            ),
             Some("input"),
         )),
     }
@@ -865,6 +979,14 @@ fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), A
             match part {
                 InputPart::Text(_) => text_count += 1,
                 InputPart::Image(_) | InputPart::DownscaledImage(_) => image_count += 1,
+                InputPart::Audio { .. } | InputPart::PreprocessedAudio(_) => {
+                    return Err(ApiError::bad_request(
+                        format!(
+                            "SigLIP2 input entry {index} contains audio; SigLIP2 supports only text or single-image inputs"
+                        ),
+                        Some("input"),
+                    ));
+                }
             }
         }
         if text_count > 0 && image_count > 0 {
@@ -1062,7 +1184,10 @@ fn text_only_strings(samples: &[InputSample]) -> Option<Vec<String>> {
         }
         match &sample.parts[0] {
             InputPart::Text(text) => texts.push(text.clone()),
-            InputPart::Image(_) | InputPart::DownscaledImage(_) => return None,
+            InputPart::Image(_)
+            | InputPart::DownscaledImage(_)
+            | InputPart::Audio { .. }
+            | InputPart::PreprocessedAudio(_) => return None,
         }
     }
     Some(texts)
@@ -1076,6 +1201,7 @@ fn map_engine_error(error: Error) -> ApiError {
         "context limit",
         "placeholder",
         "image",
+        "audio",
         "SigLIP2",
         "sample ",
         "input ",
@@ -1126,7 +1252,7 @@ fn compute_heavy_subbatch(
         ModelKind::EmbeddingGemma2 => {
             let Some(full) = &models.gemma_full else {
                 return Err(ApiError::bad_request(
-                    "image inputs require a server loaded with a full embeddinggemma2 model",
+                    "multimodal image/audio inputs require a server loaded with a full embeddinggemma2 model",
                     Some("input"),
                 ));
             };
@@ -1339,14 +1465,24 @@ fn embeddings_response(computed: ComputedEmbeddings) -> Response {
     .into_response()
 }
 
-fn estimate_post_downscale_bytes(req: &ParsedRequest, siglip_seq_len: usize) -> usize {
+fn estimate_post_downscale_bytes(
+    req: &ParsedRequest,
+    siglip_seq_len: usize,
+    max_audio_seconds: f32,
+) -> usize {
     let per_image_max = match req.model {
         ModelKind::Siglip2 => siglip_seq_len * SIGLIP_PATCH * SIGLIP_PATCH * 3,
         ModelKind::EmbeddingGemma2 => {
             req.max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING * GEMMA_PATCH * GEMMA_PATCH * 3
         }
     };
-    (req.text_bytes() + req.image_count().saturating_mul(per_image_max)).max(BYTE_PERMIT_UNIT)
+    let max_mel_frames =
+        ((max_audio_seconds.max(0.1) as f64 * 16_000.0) / 160.0).ceil() as usize + 2;
+    let per_audio_max = max_mel_frames * 128 * std::mem::size_of::<f32>() + max_mel_frames + 64;
+    (req.text_bytes()
+        + req.image_count().saturating_mul(per_image_max)
+        + req.audio_count().saturating_mul(per_audio_max))
+    .max(BYTE_PERMIT_UNIT)
 }
 
 async fn acquire_queue_ticket(
@@ -1422,20 +1558,29 @@ async fn acquire_queue_ticket(
     ))
 }
 
-/// Stage 1: Decode each image under `decode_buffer_sem` on the isolated `decode_pool`, downscale
-/// immediately to exact model target `u8` resolution, and drop both compressed and full-res buffers.
-async fn decode_and_downscale_request_images(
+/// Stage 1: Decode each image or audio clip under `decode_buffer_sem` on the isolated `decode_pool`,
+/// immediately convert images to model target `u8` resolution and audio to `[T_mel, 128]` Log-Mel + mask,
+/// and drop all compressed and transient full-resolution/PCM buffers before enqueueing.
+async fn decode_and_preprocess_request_media(
     state: &AppState,
     request: &mut ParsedRequest,
     deadline: Option<Instant>,
 ) -> std::result::Result<(), ApiError> {
-    if !request.has_images() {
+    let has_img = request.has_images();
+    let has_aud = request.has_audios();
+    if !has_img && !has_aud {
         return Ok(());
     }
     match request.model {
         ModelKind::EmbeddingGemma2 if state.models.gemma_full.is_none() => {
             return Err(ApiError::bad_request(
-                "image inputs require a server loaded with a full embeddinggemma2 model",
+                "multimodal image/audio inputs require a server loaded with a full embeddinggemma2 model",
+                Some("input"),
+            ));
+        }
+        ModelKind::Siglip2 if has_aud => {
+            return Err(ApiError::bad_request(
+                "SigLIP2 does not support audio inputs; use model \"embeddinggemma-2\"",
                 Some("input"),
             ));
         }
@@ -1452,106 +1597,216 @@ async fn decode_and_downscale_request_images(
     let max_soft_tokens = request.max_soft_tokens;
     let siglip_seq_len = state.siglip_seq_len;
     let max_pixels = state.max_image_pixels;
+    let max_audio_seconds = state.max_audio_seconds;
+    let audio_frontend = state
+        .models
+        .gemma_full
+        .as_ref()
+        .map(|m| m.audio.config().frontend_config())
+        .unwrap_or_else(AudioFrontendConfig::default);
 
     for (sample_idx, sample) in request.samples.iter_mut().enumerate() {
         for part in &mut sample.parts {
-            let InputPart::Image(encoded_ref) = part else {
-                continue;
-            };
-            if let Some(dl) = deadline
-                && Instant::now() >= dl
-            {
-                return Err(ApiError::gateway_timeout(
-                    "request timed out during image decoding",
-                ));
-            }
-            let (width, height) = peek_image_dimensions(encoded_ref).map_err(|err| {
-                ApiError::bad_request(
-                    format!("sample {sample_idx} image header failed: {err}"),
-                    Some("input"),
-                )
-            })?;
-            let pixels = width.checked_mul(height).ok_or_else(|| {
-                ApiError::payload_too_large("image dimensions overflow", Some("input"))
-            })?;
-            if pixels > max_pixels {
-                return Err(ApiError::payload_too_large(
-                    format!(
-                        "sample {sample_idx} image has {pixels} pixels, exceeding server limit {max_pixels}"
-                    ),
-                    Some("input"),
-                ));
-            }
-            let est_decode_bytes = pixels
-                .saturating_mul(6)
-                .max(encoded_ref.len().saturating_mul(2))
-                .max(BYTE_PERMIT_UNIT);
-            if est_decode_bytes > state.max_decode_buffer_bytes {
-                return Err(ApiError::payload_too_large(
-                    format!(
-                        "sample {sample_idx} transient decode footprint ({est_decode_bytes} bytes) exceeds decode buffer limit ({})",
-                        state.max_decode_buffer_bytes
-                    ),
-                    Some("input"),
-                ));
-            }
-
-            let permit_units = bytes_to_permits(est_decode_bytes);
-            let permit_fut = state
-                .decode_buffer_sem
-                .clone()
-                .acquire_many_owned(permit_units);
-            let decode_permit = if let Some(dl) = deadline {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(ApiError::gateway_timeout(
-                        "request timed out waiting for decode buffer",
-                    ));
-                }
-                tokio::time::timeout(rem, permit_fut)
-                    .await
-                    .map_err(|_| {
-                        ApiError::gateway_timeout("request timed out waiting for decode buffer")
-                    })?
-                    .map_err(|_| ApiError::draining())?
-            } else {
-                permit_fut.await.map_err(|_| ApiError::draining())?
-            };
-
-            let guard =
-                DecodeBufferGuard::new(decode_permit, state.metrics.clone(), est_decode_bytes);
-            let raw_bytes = std::mem::take(encoded_ref);
-            let (tx, rx) = oneshot::channel();
-            state.decode_pool.spawn(move || {
-                // Keep `guard` inside the decode thread closure so physical decode RAM stays
-                // accounted for even if the HTTP client disconnects mid-decode!
-                let _guard = guard;
-                let res = decode_image(&raw_bytes, max_pixels).and_then(|full_rgb| {
-                    drop(raw_bytes);
-                    match model_kind {
-                        ModelKind::EmbeddingGemma2 => {
-                            downscale_gemma_image(&full_rgb, max_soft_tokens)
-                        }
-                        ModelKind::Siglip2 => downscale_siglip_image(&full_rgb, siglip_seq_len),
+            match part {
+                InputPart::Image(encoded_ref) => {
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(ApiError::gateway_timeout(
+                            "request timed out during image decoding",
+                        ));
                     }
-                });
-                let _ = tx.send(res);
-            });
+                    let (width, height) = peek_image_dimensions(encoded_ref).map_err(|err| {
+                        ApiError::bad_request(
+                            format!("sample {sample_idx} image header failed: {err}"),
+                            Some("input"),
+                        )
+                    })?;
+                    let pixels = width.checked_mul(height).ok_or_else(|| {
+                        ApiError::payload_too_large("image dimensions overflow", Some("input"))
+                    })?;
+                    if pixels > max_pixels {
+                        return Err(ApiError::payload_too_large(
+                            format!(
+                                "sample {sample_idx} image has {pixels} pixels, exceeding server limit {max_pixels}"
+                            ),
+                            Some("input"),
+                        ));
+                    }
+                    let est_decode_bytes = pixels
+                        .saturating_mul(6)
+                        .max(encoded_ref.len().saturating_mul(2))
+                        .max(BYTE_PERMIT_UNIT);
+                    if est_decode_bytes > state.max_decode_buffer_bytes {
+                        return Err(ApiError::payload_too_large(
+                            format!(
+                                "sample {sample_idx} transient decode footprint ({est_decode_bytes} bytes) exceeds decode buffer limit ({})",
+                                state.max_decode_buffer_bytes
+                            ),
+                            Some("input"),
+                        ));
+                    }
 
-            let downscaled = rx
-                .await
-                .map_err(|_| ApiError::internal("image decode worker dropped result"))?
-                .map_err(|err| {
-                    ApiError::bad_request(
-                        format!("sample {sample_idx} image decode/downscale failed: {err}"),
-                        Some("input"),
-                    )
-                })?;
-            state
-                .metrics
-                .images_downscaled
-                .fetch_add(1, Ordering::Relaxed);
-            *part = InputPart::DownscaledImage(downscaled);
+                    let permit_units = bytes_to_permits(est_decode_bytes);
+                    let permit_fut = state
+                        .decode_buffer_sem
+                        .clone()
+                        .acquire_many_owned(permit_units);
+                    let decode_permit = if let Some(dl) = deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(ApiError::gateway_timeout(
+                                "request timed out waiting for decode buffer",
+                            ));
+                        }
+                        tokio::time::timeout(rem, permit_fut)
+                            .await
+                            .map_err(|_| {
+                                ApiError::gateway_timeout(
+                                    "request timed out waiting for decode buffer",
+                                )
+                            })?
+                            .map_err(|_| ApiError::draining())?
+                    } else {
+                        permit_fut.await.map_err(|_| ApiError::draining())?
+                    };
+
+                    let guard = DecodeBufferGuard::new(
+                        decode_permit,
+                        state.metrics.clone(),
+                        est_decode_bytes,
+                    );
+                    let raw_bytes = std::mem::take(encoded_ref);
+                    let (tx, rx) = oneshot::channel();
+                    state.decode_pool.spawn(move || {
+                        // Keep `guard` inside the decode thread closure so physical decode RAM stays
+                        // accounted for even if the HTTP client disconnects mid-decode!
+                        let _guard = guard;
+                        let res = decode_image(&raw_bytes, max_pixels).and_then(|full_rgb| {
+                            drop(raw_bytes);
+                            match model_kind {
+                                ModelKind::EmbeddingGemma2 => {
+                                    downscale_gemma_image(&full_rgb, max_soft_tokens)
+                                }
+                                ModelKind::Siglip2 => {
+                                    downscale_siglip_image(&full_rgb, siglip_seq_len)
+                                }
+                            }
+                        });
+                        let _ = tx.send(res);
+                    });
+
+                    let downscaled = rx
+                        .await
+                        .map_err(|_| ApiError::internal("image decode worker dropped result"))?
+                        .map_err(|err| {
+                            ApiError::bad_request(
+                                format!("sample {sample_idx} image decode/downscale failed: {err}"),
+                                Some("input"),
+                            )
+                        })?;
+                    state
+                        .metrics
+                        .images_downscaled
+                        .fetch_add(1, Ordering::Relaxed);
+                    *part = InputPart::DownscaledImage(downscaled);
+                }
+                InputPart::Audio {
+                    bytes: encoded_ref,
+                    format_hint,
+                } => {
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(ApiError::gateway_timeout(
+                            "request timed out during audio decoding",
+                        ));
+                    }
+                    let pcm_cap_bytes =
+                        ((max_audio_seconds.max(1.0) as f64) * 48_000.0 * 8.0) as usize;
+                    let est_decode_bytes = encoded_ref
+                        .len()
+                        .saturating_mul(8)
+                        .max(pcm_cap_bytes)
+                        .max(BYTE_PERMIT_UNIT);
+                    if est_decode_bytes > state.max_decode_buffer_bytes {
+                        return Err(ApiError::payload_too_large(
+                            format!(
+                                "sample {sample_idx} transient audio decode footprint ({est_decode_bytes} bytes) exceeds decode buffer limit ({})",
+                                state.max_decode_buffer_bytes
+                            ),
+                            Some("input"),
+                        ));
+                    }
+
+                    let permit_units = bytes_to_permits(est_decode_bytes);
+                    let permit_fut = state
+                        .decode_buffer_sem
+                        .clone()
+                        .acquire_many_owned(permit_units);
+                    let decode_permit = if let Some(dl) = deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(ApiError::gateway_timeout(
+                                "request timed out waiting for decode buffer",
+                            ));
+                        }
+                        tokio::time::timeout(rem, permit_fut)
+                            .await
+                            .map_err(|_| {
+                                ApiError::gateway_timeout(
+                                    "request timed out waiting for decode buffer",
+                                )
+                            })?
+                            .map_err(|_| ApiError::draining())?
+                    } else {
+                        permit_fut.await.map_err(|_| ApiError::draining())?
+                    };
+
+                    let guard = DecodeBufferGuard::new(
+                        decode_permit,
+                        state.metrics.clone(),
+                        est_decode_bytes,
+                    );
+                    let raw_bytes = std::mem::take(encoded_ref);
+                    let hint = format_hint.take();
+                    let fe_cfg = audio_frontend;
+                    let (tx, rx) = oneshot::channel();
+                    state.decode_pool.spawn(move || {
+                        let _guard = guard;
+                        let res = preprocess_gemma_audio_owned(
+                            raw_bytes,
+                            hint.as_deref(),
+                            max_audio_seconds,
+                            true,
+                            &fe_cfg,
+                        );
+                        let _ = tx.send(res);
+                    });
+
+                    let prep = rx
+                        .await
+                        .map_err(|_| ApiError::internal("audio decode worker dropped result"))?
+                        .map_err(|err| match err {
+                            AudioDecodeError::TooLong { .. } => ApiError::payload_too_large(
+                                format!("sample {sample_idx} {err}"),
+                                Some("input"),
+                            ),
+                            AudioDecodeError::Invalid(_) => ApiError::bad_request(
+                                format!("sample {sample_idx} audio decode failed: {err}"),
+                                Some("input"),
+                            ),
+                        })?;
+                    state
+                        .metrics
+                        .audios_preprocessed
+                        .fetch_add(1, Ordering::Relaxed);
+                    *part = InputPart::PreprocessedAudio(prep);
+                }
+                InputPart::Text(_)
+                | InputPart::DownscaledImage(_)
+                | InputPart::PreprocessedAudio(_) => {}
+            }
         }
     }
     Ok(())
@@ -1599,7 +1854,8 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
     };
 
     // Stage 0: Reserve queue depth + post-downscale byte permits before spending decode CPU.
-    let est_queued_bytes = estimate_post_downscale_bytes(&request, state.siglip_seq_len);
+    let est_queued_bytes =
+        estimate_post_downscale_bytes(&request, state.siglip_seq_len, state.max_audio_seconds);
     let ticket = match acquire_queue_ticket(&state, est_queued_bytes, deadline).await {
         Ok(t) => t,
         Err(error) => {
@@ -1633,8 +1889,8 @@ async fn embeddings(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         }
     };
 
-    // Stage 1: Bounded decode + immediate downscale to target `u8` resolution.
-    if let Err(error) = decode_and_downscale_request_images(&state, &mut request, deadline).await {
+    // Stage 1: Bounded decode + immediate downscale/Log-Mel extraction.
+    if let Err(error) = decode_and_preprocess_request_media(&state, &mut request, deadline).await {
         match error.status {
             StatusCode::GATEWAY_TIMEOUT => {
                 state
@@ -1807,6 +2063,8 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
          picurate_cpu_in_flight_requests {}\n\
          # TYPE picurate_cpu_images_downscaled_total counter\n\
          picurate_cpu_images_downscaled_total {}\n\
+         # TYPE picurate_cpu_audios_preprocessed_total counter\n\
+         picurate_cpu_audios_preprocessed_total {}\n\
          # TYPE picurate_cpu_requests_total counter\n\
          picurate_cpu_requests_total{{status=\"ok\"}} {}\n\
          picurate_cpu_requests_total{{status=\"bad_request\"}} {}\n\
@@ -1830,6 +2088,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         m.decode_bytes.load(Ordering::Relaxed),
         m.in_flight_requests.load(Ordering::Relaxed),
         m.images_downscaled.load(Ordering::Relaxed),
+        m.audios_preprocessed.load(Ordering::Relaxed),
         m.requests_ok.load(Ordering::Relaxed),
         m.requests_bad_request.load(Ordering::Relaxed),
         m.requests_overloaded.load(Ordering::Relaxed),
@@ -1875,6 +2134,8 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "default_dimensions": 768,
             "context_length": models.gemma_text.config().max_length,
             "image_supported": models.gemma_full.is_some(),
+            "audio_supported": models.gemma_full.is_some(),
+            "max_audio_seconds": state.max_audio_seconds as f64,
             "tasks": TASK_NAMES,
         }),
         json!({
@@ -1891,6 +2152,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "default_dimensions": 1152,
             "patch_budget": models.siglip_seq_len,
             "image_supported": models.siglip_full.is_some(),
+            "audio_supported": false,
             "logit_scale": models.siglip_text.logit_scale() as f64,
             "logit_bias": models.siglip_text.logit_bias() as f64,
         }),
@@ -2271,6 +2533,11 @@ pub fn serve(config: ServerConfig) -> Result<()> {
     if config.max_samples_per_request == 0 {
         return Err(Error::new("--max-samples-per-request must be positive"));
     }
+    if !config.max_audio_seconds.is_finite() || config.max_audio_seconds <= 0.0 {
+        return Err(Error::new(
+            "--max-audio-seconds must be positive and finite",
+        ));
+    }
     let tcp_enabled = !config.host.is_empty() && config.port > 0;
     let uds_enabled = config.unix_socket.is_some();
     if !tcp_enabled && !uds_enabled {
@@ -2370,6 +2637,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         max_body_bytes: config.max_body_bytes,
         max_decode_buffer_bytes: config.max_decode_buffer_bytes,
         max_image_pixels: config.max_image_pixels,
+        max_audio_seconds: config.max_audio_seconds,
         max_queue_depth: config.max_queue_depth,
         max_queued_bytes: config.max_queued_bytes,
         max_samples_per_request: config.max_samples_per_request,

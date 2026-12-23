@@ -709,3 +709,228 @@ pub fn l2_normalize_prefix_rows(values: &[f32], full_dim: usize, out_dim: usize)
     l2_normalize_rows(&mut out, out_dim);
     out
 }
+
+/// Clamp `values` to `[min_val, max_val]` in place using SIMD `min`/`max`.
+pub fn clamp_in_place(values: &mut [f32], min_val: f32, max_val: f32) {
+    if values.is_empty() || (min_val <= f32::NEG_INFINITY && max_val >= f32::INFINITY) {
+        return;
+    }
+    let run_chunk = |chunk: &mut [f32]| {
+        dispatch_float_isa!(isa => {
+            unsafe {
+                let lanes = lanes_of(&isa);
+                let lo = isa.splat(min_val);
+                let hi = isa.splat(max_val);
+                let ptr = chunk.as_mut_ptr();
+                let mut o = 0usize;
+                while o + lanes <= chunk.len() {
+                    let v = isa.min(isa.max(isa.loadu(ptr.add(o)), lo), hi);
+                    isa.storeu(ptr.add(o), v);
+                    o += lanes;
+                }
+                for v in &mut chunk[o..] {
+                    *v = v.clamp(min_val, max_val);
+                }
+            }
+        });
+    };
+    const CHUNK: usize = 8192;
+    if crate::runtime::threads() > 1 && values.len() >= 262_144 {
+        crate::runtime::install(|| {
+            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+        });
+    } else {
+        run_chunk(values);
+    }
+}
+
+/// Clamp `src` into `dst` (`dst[i] = src[i].clamp(min_val, max_val)`).
+pub fn clamp_into(src: &[f32], min_val: f32, max_val: f32, dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len(), "clamp_into shape mismatch");
+    if src.is_empty() {
+        return;
+    }
+    if min_val <= f32::NEG_INFINITY && max_val >= f32::INFINITY {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let run_chunk = |s_chunk: &[f32], d_chunk: &mut [f32]| {
+        dispatch_float_isa!(isa => {
+            unsafe {
+                let lanes = lanes_of(&isa);
+                let lo = isa.splat(min_val);
+                let hi = isa.splat(max_val);
+                let sp = s_chunk.as_ptr();
+                let dp = d_chunk.as_mut_ptr();
+                let mut o = 0usize;
+                while o + lanes <= s_chunk.len() {
+                    let v = isa.min(isa.max(isa.loadu(sp.add(o)), lo), hi);
+                    isa.storeu(dp.add(o), v);
+                    o += lanes;
+                }
+                for i in o..s_chunk.len() {
+                    d_chunk[i] = s_chunk[i].clamp(min_val, max_val);
+                }
+            }
+        });
+    };
+    const CHUNK: usize = 8192;
+    if crate::runtime::threads() > 1 && src.len() >= 262_144 {
+        crate::runtime::install(|| {
+            src.par_chunks(CHUNK)
+                .zip(dst.par_chunks_mut(CHUNK))
+                .for_each(|(s, d)| run_chunk(s, d));
+        });
+    } else {
+        run_chunk(src, dst);
+    }
+}
+
+/// `F.silu(x) = x / (1 + exp(-x))` in place.
+pub fn silu_in_place(values: &mut [f32]) {
+    if values.is_empty() {
+        return;
+    }
+    let run_chunk = |chunk: &mut [f32]| {
+        dispatch_float_isa!(isa => {
+            unsafe {
+                let lanes = lanes_of(&isa);
+                let zero = isa.zero();
+                let one = isa.splat(1.0);
+                let ptr = chunk.as_mut_ptr();
+                let mut o = 0usize;
+                while o + lanes <= chunk.len() {
+                    let x = isa.loadu(ptr.add(o));
+                    let denom = isa.add(one, isa.fast_exp(isa.sub(zero, x)));
+                    isa.storeu(ptr.add(o), isa.div(x, denom));
+                    o += lanes;
+                }
+                for v in &mut chunk[o..] {
+                    *v = *v / (1.0 + (-*v).exp());
+                }
+            }
+        });
+    };
+    const CHUNK: usize = 8192;
+    if crate::runtime::threads() > 1 && values.len() >= 262_144 {
+        crate::runtime::install(|| {
+            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+        });
+    } else {
+        run_chunk(values);
+    }
+}
+
+/// `F.glu(src, dim=-1)`: for each row of width `2 * half_dim`, `dst[d] = src[d] * sigmoid(src[half_dim + d])`.
+pub fn glu_rows(src: &[f32], rows: usize, half_dim: usize, dst: &mut [f32]) {
+    assert_eq!(src.len(), rows * 2 * half_dim, "glu_rows src shape");
+    assert_eq!(dst.len(), rows * half_dim, "glu_rows dst shape");
+    if rows == 0 || half_dim == 0 {
+        return;
+    }
+    let full_dim = 2 * half_dim;
+    let run_rows = |s_sub: &[f32], d_sub: &mut [f32]| {
+        dispatch_float_isa!(isa => {
+            unsafe {
+                let lanes = lanes_of(&isa);
+                let zero = isa.zero();
+                let one = isa.splat(1.0);
+                for (s_row, d_row) in s_sub.chunks_exact(full_dim).zip(d_sub.chunks_exact_mut(half_dim)) {
+                    let ap = s_row.as_ptr();
+                    let bp = s_row.as_ptr().add(half_dim);
+                    let dp = d_row.as_mut_ptr();
+                    let mut o = 0usize;
+                    while o + lanes <= half_dim {
+                        let a = isa.loadu(ap.add(o));
+                        let b = isa.loadu(bp.add(o));
+                        let denom = isa.add(one, isa.fast_exp(isa.sub(zero, b)));
+                        isa.storeu(dp.add(o), isa.div(a, denom));
+                        o += lanes;
+                    }
+                    for i in o..half_dim {
+                        d_row[i] = s_row[i] / (1.0 + (-s_row[half_dim + i]).exp());
+                    }
+                }
+            }
+        });
+    };
+    if crate::runtime::threads() > 1 && rows >= 8 && rows * half_dim >= 65_536 {
+        let r_chunk = rows.div_ceil(crate::runtime::threads()).max(1);
+        crate::runtime::install(|| {
+            src.par_chunks(r_chunk * full_dim)
+                .zip(dst.par_chunks_mut(r_chunk * half_dim))
+                .for_each(|(s, d)| run_rows(s, d));
+        });
+    } else {
+        run_rows(src, dst);
+    }
+}
+
+/// Bias-free PyTorch LayerNorm followed by ReLU in place: `max(0, (x - mean) / sqrt(var + eps) * weight)`.
+pub fn layer_norm_no_bias_relu_in_place(
+    x: &mut [f32],
+    rows: usize,
+    dim: usize,
+    weight: &[f32],
+    eps: f32,
+) {
+    let _profile = crate::profile::scope(crate::profile::Phase::LayerNorm);
+    assert_eq!(x.len(), rows * dim, "layer_norm_no_bias input shape");
+    assert_eq!(weight.len(), dim, "layer_norm_no_bias weight shape");
+    if rows == 0 || dim == 0 {
+        return;
+    }
+    let inv_dim = 1.0 / dim as f32;
+    let run_rows = |x_sub: &mut [f32]| {
+        dispatch_float_isa!(isa => {
+            unsafe {
+                let lanes = lanes_of(&isa);
+                let zero = isa.zero();
+                let chunks = dim / lanes;
+                let wp = weight.as_ptr();
+                for row in x_sub.chunks_exact_mut(dim) {
+                    let mean = sum_f32(isa, row) * inv_dim;
+                    let mean_v = isa.splat(mean);
+                    let rp = row.as_mut_ptr();
+                    let mut var_v0 = zero;
+                    let mut var_v1 = zero;
+                    let mut c = 0usize;
+                    while c + 2 <= chunks {
+                        let d0 = isa.sub(isa.loadu(rp.add(c * lanes)), mean_v);
+                        let d1 = isa.sub(isa.loadu(rp.add((c + 1) * lanes)), mean_v);
+                        var_v0 = isa.fmadd(d0, d0, var_v0);
+                        var_v1 = isa.fmadd(d1, d1, var_v1);
+                        c += 2;
+                    }
+                    if c < chunks {
+                        let d0 = isa.sub(isa.loadu(rp.add(c * lanes)), mean_v);
+                        var_v0 = isa.fmadd(d0, d0, var_v0);
+                    }
+                    let mut var = isa.hsum(isa.add(var_v0, var_v1));
+                    for &v in &row[chunks * lanes..] {
+                        let d = v - mean;
+                        var += d * d;
+                    }
+                    let inv_std = 1.0 / (var * inv_dim + eps).sqrt();
+                    let inv_std_v = isa.splat(inv_std);
+                    for c in 0..chunks {
+                        let o = c * lanes;
+                        let normed = isa.mul(isa.mul(isa.sub(isa.loadu(rp.add(o)), mean_v), inv_std_v), isa.loadu(wp.add(o)));
+                        isa.storeu(rp.add(o), isa.max(normed, zero));
+                    }
+                    for i in chunks * lanes..dim {
+                        row[i] = ((row[i] - mean) * inv_std * weight[i]).max(0.0);
+                    }
+                }
+            }
+        });
+    };
+    if crate::runtime::threads() > 1 && rows >= 8 && rows * dim >= 65_536 {
+        let rows_per_chunk = rows.div_ceil(crate::runtime::threads()).max(1);
+        crate::runtime::install(|| {
+            x.par_chunks_mut(rows_per_chunk * dim).for_each(run_rows);
+        });
+    } else {
+        run_rows(x);
+    }
+}

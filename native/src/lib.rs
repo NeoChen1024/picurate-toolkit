@@ -3,7 +3,9 @@
 //! Model forwards are hand-written compositions of shared SIMD kernels; there is no graph runtime.
 
 mod arena;
+pub mod audio;
 pub mod embeddinggemma2;
+pub mod embeddinggemma2_audio;
 pub mod embeddinggemma2_model;
 pub mod embeddinggemma2_vision;
 pub mod engine;
@@ -20,7 +22,13 @@ pub mod siglip2_image;
 pub mod simd;
 pub mod tokenizer;
 
+pub use audio::{
+    AudioDecodeError, AudioFrontendConfig, DEFAULT_MAX_AUDIO_SECONDS, GEMMA_AUDIO_SAMPLE_RATE,
+    GemmaPreprocessedAudio, decode_audio_mono_16k, decode_audio_mono_16k_owned,
+    extract_gemma_log_mel, preprocess_gemma_audio, preprocess_gemma_audio_owned,
+};
 pub use embeddinggemma2::{EmbeddingGemma2TextConfig, EmbeddingGemma2TextModel};
+pub use embeddinggemma2_audio::{EmbeddingGemma2AudioConfig, EmbeddingGemma2AudioModel};
 pub use embeddinggemma2_model::EmbeddingGemma2Model;
 pub use embeddinggemma2_vision::{EmbeddingGemma2VisionConfig, EmbeddingGemma2VisionModel};
 pub use engine::{

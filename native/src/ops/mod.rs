@@ -11,9 +11,9 @@ pub use attention::{
     reduce_split_kv_stripes, varlen_gqa_attention, with_attention_workspace,
 };
 pub use elementwise::{
-    add_in_place, apply_rope_row, axpy_scaled, dot, exp_rows_in_place, gelu_mul_in_place,
-    gelu_tanh_in_place, l2_normalize_prefix_rows, l2_normalize_rows, layer_norm, rms_norm,
-    rms_norm_add_into, rms_norm_add_scaled_into, rms_norm_in_place, row_maxes,
-    scatter_heads_row_major,
+    add_in_place, apply_rope_row, axpy_scaled, clamp_in_place, clamp_into, dot, exp_rows_in_place,
+    gelu_mul_in_place, gelu_tanh_in_place, glu_rows, l2_normalize_prefix_rows, l2_normalize_rows,
+    layer_norm, layer_norm_no_bias_relu_in_place, rms_norm, rms_norm_add_into,
+    rms_norm_add_scaled_into, rms_norm_in_place, row_maxes, scatter_heads_row_major, silu_in_place,
 };
 pub use linear::{LinearPart, linear, linear_fused};

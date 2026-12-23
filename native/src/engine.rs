@@ -1,5 +1,8 @@
-//! High-level text/image encoding orchestration for the two full models.
+//! High-level text/image/audio encoding orchestration for the two full models.
 
+use crate::audio::{
+    AudioFrontendConfig, DEFAULT_MAX_AUDIO_SECONDS, GemmaPreprocessedAudio, preprocess_gemma_audio,
+};
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::error::{Error, Result};
 use crate::image::{
@@ -18,6 +21,12 @@ pub enum InputPart {
     Image(Vec<u8>),
     /// Already decoded and downscaled to exact model `u8` target resolution (`<= 0.75-7.4 MiB`).
     DownscaledImage(RgbImage),
+    Audio {
+        bytes: Vec<u8>,
+        format_hint: Option<String>,
+    },
+    /// Already decoded, resampled to 16 kHz mono, and converted to `[T_mel, 128]` Log-Mel + mask.
+    PreprocessedAudio(GemmaPreprocessedAudio),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +45,19 @@ impl InputSample {
         self.parts
             .iter()
             .any(|part| matches!(part, InputPart::Image(_) | InputPart::DownscaledImage(_)))
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.parts.iter().any(|part| {
+            matches!(
+                part,
+                InputPart::Audio { .. } | InputPart::PreprocessedAudio(_)
+            )
+        })
+    }
+
+    pub fn has_multimodal(&self) -> bool {
+        self.has_image() || self.has_audio()
     }
 }
 
@@ -109,7 +131,51 @@ where
     }
 }
 
-/// Encode text and/or interleaved image samples with a pre-loaded full [`EmbeddingGemma2Model`].
+#[derive(Clone, Copy)]
+enum AudioInputRef<'a> {
+    Encoded {
+        bytes: &'a [u8],
+        format_hint: Option<&'a str>,
+    },
+    Preprocessed(&'a GemmaPreprocessedAudio),
+}
+
+fn preprocess_audio_refs_parallel(
+    audios: &[AudioInputRef<'_>],
+    frontend_cfg: &AudioFrontendConfig,
+) -> Result<Vec<GemmaPreprocessedAudio>> {
+    let one = |index: usize, item: AudioInputRef<'_>| -> Result<GemmaPreprocessedAudio> {
+        match item {
+            AudioInputRef::Encoded { bytes, format_hint } => preprocess_gemma_audio(
+                bytes,
+                format_hint,
+                DEFAULT_MAX_AUDIO_SECONDS,
+                false,
+                frontend_cfg,
+            )
+            .map_err(|error| Error::new(format!("audio {index} preprocessing failed: {error}"))),
+            AudioInputRef::Preprocessed(prep) => Ok(prep.clone()),
+        }
+    };
+    if audios.len() > 1 && crate::runtime::threads() > 1 {
+        let results = crate::runtime::install(|| {
+            audios
+                .par_iter()
+                .enumerate()
+                .map(|(idx, &item)| one(idx, item))
+                .collect::<Vec<_>>()
+        });
+        results.into_iter().collect()
+    } else {
+        audios
+            .iter()
+            .enumerate()
+            .map(|(idx, &item)| one(idx, item))
+            .collect()
+    }
+}
+
+/// Encode text and/or interleaved image/audio samples with a pre-loaded full [`EmbeddingGemma2Model`].
 pub fn encode_gemma_samples(
     model: &EmbeddingGemma2Model,
     tokenizer: &EmbeddingGemma2Tokenizer,
@@ -135,26 +201,29 @@ pub fn encode_gemma_samples(
     struct SamplePlan {
         raw_tokens: Vec<u32>,
         image_indices: Vec<usize>,
+        audio_indices: Vec<usize>,
     }
     let mut plans = Vec::with_capacity(samples.len());
     let mut images: Vec<ImageInputRef<'_>> = Vec::new();
+    let mut audios: Vec<AudioInputRef<'_>> = Vec::new();
     for (sample_index, sample) in samples.iter().enumerate() {
         if sample.parts.is_empty() {
             return Err(Error::new(format!(
                 "sample {sample_index} has no content parts"
             )));
         }
-        let only_images = sample
+        let only_media = sample
             .parts
             .iter()
-            .all(|part| matches!(part, InputPart::Image(_) | InputPart::DownscaledImage(_)));
+            .all(|part| !matches!(part, InputPart::Text(_)));
         let mut text = String::new();
         let mut image_indices = Vec::new();
+        let mut audio_indices = Vec::new();
         for (part_index, part) in sample.parts.iter().enumerate() {
             match part {
                 InputPart::Text(segment) => text.push_str(segment),
                 InputPart::Image(bytes) => {
-                    if only_images && part_index > 0 {
+                    if only_media && part_index > 0 {
                         text.push(' ');
                     }
                     image_indices.push(images.len());
@@ -162,12 +231,31 @@ pub fn encode_gemma_samples(
                     text.push_str("<|image|>");
                 }
                 InputPart::DownscaledImage(resized) => {
-                    if only_images && part_index > 0 {
+                    if only_media && part_index > 0 {
                         text.push(' ');
                     }
                     image_indices.push(images.len());
                     images.push(ImageInputRef::Downscaled(resized));
                     text.push_str("<|image|>");
+                }
+                InputPart::Audio { bytes, format_hint } => {
+                    if only_media && part_index > 0 {
+                        text.push(' ');
+                    }
+                    audio_indices.push(audios.len());
+                    audios.push(AudioInputRef::Encoded {
+                        bytes,
+                        format_hint: format_hint.as_deref(),
+                    });
+                    text.push_str("<|audio|>");
+                }
+                InputPart::PreprocessedAudio(prep) => {
+                    if only_media && part_index > 0 {
+                        text.push(' ');
+                    }
+                    audio_indices.push(audios.len());
+                    audios.push(AudioInputRef::Preprocessed(prep));
+                    text.push_str("<|audio|>");
                 }
             }
         }
@@ -175,23 +263,34 @@ pub fn encode_gemma_samples(
             text = format!("{prompt}{text}");
         }
         let raw_tokens = tokenizer.encode_text_ids(&text)?;
-        let placeholder_count = raw_tokens
+        let img_placeholder_count = raw_tokens
             .iter()
             .filter(|&&token| token == tokenizer.image_token_id())
             .count();
-        if placeholder_count != image_indices.len() {
+        if img_placeholder_count != image_indices.len() {
             return Err(Error::new(format!(
-                "sample {sample_index}: found {placeholder_count} `<|image|>` token(s) but {} image part(s) were supplied",
+                "sample {sample_index}: found {img_placeholder_count} `<|image|>` token(s) but {} image part(s) were supplied",
                 image_indices.len()
+            )));
+        }
+        let aud_placeholder_count = raw_tokens
+            .iter()
+            .filter(|&&token| token == tokenizer.audio_token_id())
+            .count();
+        if aud_placeholder_count != audio_indices.len() {
+            return Err(Error::new(format!(
+                "sample {sample_index}: found {aud_placeholder_count} `<|audio|>` token(s) but {} audio part(s) were supplied",
+                audio_indices.len()
             )));
         }
         plans.push(SamplePlan {
             raw_tokens,
             image_indices,
+            audio_indices,
         });
     }
 
-    let preprocessed = preprocess_image_refs_parallel(
+    let preprocessed_images = preprocess_image_refs_parallel(
         &images,
         |img| preprocess_gemma_image(img, max_soft_tokens),
         |resized| patchify_gemma_downscaled(resized, max_soft_tokens),
@@ -199,25 +298,41 @@ pub fn encode_gemma_samples(
     let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
     let mut pixel_values = Vec::new();
     let mut position_ids = Vec::new();
-    for image in &preprocessed {
+    for image in &preprocessed_images {
         pixel_values.extend_from_slice(&image.pixel_values);
         position_ids.extend_from_slice(&image.position_ids);
     }
 
-    let soft_tokens = if preprocessed.is_empty() {
+    let vision_soft_tokens = if preprocessed_images.is_empty() {
         Vec::new()
     } else {
         model.vision.encode_with_trace(
             &pixel_values,
             &position_ids,
-            preprocessed.len(),
+            preprocessed_images.len(),
             max_patches,
             |name, values, shape| call_trace(&mut trace, name, values, shape),
         )?
     };
+
+    let audio_frontend = model.audio.config().frontend_config();
+    let preprocessed_audios = preprocess_audio_refs_parallel(&audios, &audio_frontend)?;
+    let audio_soft_tokens = if preprocessed_audios.is_empty() {
+        Vec::new()
+    } else {
+        model
+            .audio
+            .encode_clips_with_trace(&preprocessed_audios, |name, values, shape| {
+                call_trace(&mut trace, name, values, shape)
+            })?
+    };
+
     let text_hidden = model.text.config().hidden_size;
-    if !soft_tokens.is_empty() && soft_tokens.len() % text_hidden != 0 {
+    if !vision_soft_tokens.is_empty() && vision_soft_tokens.len() % text_hidden != 0 {
         return Err(Error::new("vision soft token output width mismatch"));
+    }
+    if !audio_soft_tokens.is_empty() && audio_soft_tokens.len() % text_hidden != 0 {
+        return Err(Error::new("audio soft token output width mismatch"));
     }
 
     let mut input_ids = Vec::new();
@@ -225,29 +340,48 @@ pub fn encode_gemma_samples(
     cu_seqlens.push(0);
     for plan in &plans {
         let mut image_cursor = 0usize;
+        let mut audio_cursor = 0usize;
         for &token in &plan.raw_tokens {
             if token == tokenizer.image_token_id() {
                 let image_index = plan.image_indices[image_cursor];
                 image_cursor += 1;
-                let num_soft = preprocessed[image_index].num_soft_tokens;
+                let num_soft = preprocessed_images[image_index].num_soft_tokens;
                 input_ids.push(tokenizer.boi_id());
                 input_ids.extend(std::iter::repeat_n(tokenizer.image_token_id(), num_soft));
                 input_ids.push(tokenizer.eoi_id());
+            } else if token == tokenizer.audio_token_id() {
+                let audio_index = plan.audio_indices[audio_cursor];
+                audio_cursor += 1;
+                let num_soft = preprocessed_audios[audio_index].num_soft_tokens;
+                input_ids.push(tokenizer.boa_id());
+                input_ids.extend(std::iter::repeat_n(tokenizer.audio_token_id(), num_soft));
+                input_ids.push(tokenizer.eoa_id());
             } else {
                 input_ids.push(token);
             }
         }
         cu_seqlens.push(input_ids.len());
     }
-    let expected_soft_floats = input_ids
+    let expected_img_floats = input_ids
         .iter()
         .filter(|&&token| token == tokenizer.image_token_id())
         .count()
         * text_hidden;
-    if expected_soft_floats != soft_tokens.len() {
+    if expected_img_floats != vision_soft_tokens.len() {
         return Err(Error::new(format!(
-            "vision produced {} soft-token values but the text sequence needs {expected_soft_floats}",
-            soft_tokens.len()
+            "vision produced {} soft-token values but the text sequence needs {expected_img_floats}",
+            vision_soft_tokens.len()
+        )));
+    }
+    let expected_aud_floats = input_ids
+        .iter()
+        .filter(|&&token| token == tokenizer.audio_token_id())
+        .count()
+        * text_hidden;
+    if expected_aud_floats != audio_soft_tokens.len() {
+        return Err(Error::new(format!(
+            "audio produced {} soft-token values but the text sequence needs {expected_aud_floats}",
+            audio_soft_tokens.len()
         )));
     }
 
@@ -263,22 +397,27 @@ pub fn encode_gemma_samples(
         )));
     }
 
-    let image_features = (!soft_tokens.is_empty()).then_some(soft_tokens.as_slice());
+    let image_features = (!vision_soft_tokens.is_empty()).then_some(vision_soft_tokens.as_slice());
+    let audio_features = (!audio_soft_tokens.is_empty()).then_some(audio_soft_tokens.as_slice());
     let raw = if trace.is_some() {
         let seq_len = input_ids.len();
         let attention_mask = vec![1u8; seq_len];
-        model.text.encode_ids_with_images_and_trace(
+        model.text.encode_ids_with_multimodal_and_trace(
             &input_ids,
             &attention_mask,
             1,
             seq_len,
             image_features,
+            audio_features,
             |name, values, shape| call_trace(&mut trace, name, values, shape),
         )?
     } else {
-        model
-            .text
-            .encode_packed_with_images(&input_ids, &cu_seqlens, image_features)?
+        model.text.encode_packed_with_multimodal(
+            &input_ids,
+            &cu_seqlens,
+            image_features,
+            audio_features,
+        )?
     };
     let dimensions = model.text.config().embedding_dim;
     let count = samples.len();
@@ -320,6 +459,11 @@ pub fn encode_siglip_samples(
                 "sample {sample_index} has no content parts"
             )));
         }
+        if sample.has_audio() {
+            return Err(Error::new(format!(
+                "SigLIP2 sample {sample_index} contains audio; SigLIP2 supports only text or single-image inputs"
+            )));
+        }
         let has_text = sample
             .parts
             .iter()
@@ -342,7 +486,9 @@ pub fn encode_siglip_samples(
             let item = match &sample.parts[0] {
                 InputPart::Image(bytes) => ImageInputRef::Encoded(bytes),
                 InputPart::DownscaledImage(resized) => ImageInputRef::Downscaled(resized),
-                InputPart::Text(_) => unreachable!(),
+                InputPart::Text(_) | InputPart::Audio { .. } | InputPart::PreprocessedAudio(_) => {
+                    unreachable!()
+                }
             };
             let idx = images.len();
             images.push(item);

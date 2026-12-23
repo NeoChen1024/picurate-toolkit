@@ -2,12 +2,12 @@
 
 ## Goal and scope
 
-The `picurate-cpu` crate in `native/` computes text and image embeddings on x86-64 CPUs for EmbeddingGemma 2 and SigLIP2 NaFlex. General language model runtimes optimize autoregressive token decoding. Embedding inference runs prefill only, with bidirectional attention and sequence pooling.
+The `picurate-cpu` crate in `native/` computes text, image, and audio embeddings on x86-64 CPUs for EmbeddingGemma 2 and SigLIP2 NaFlex. General language model runtimes optimize autoregressive token decoding. Embedding inference runs prefill only, with bidirectional attention and sequence pooling.
 
 - Minimum ISA: `x86-64-v3` (`AVX2` and `FMA`).
 - Five runtime SIMD paths: `AVX2` FP32, `AVX512F` FP32, `AVX2` INT8, `AVX-VNNI` INT8, and `AVX512-VNNI` INT8.
 - Precision: FP32 end-to-end, or W8A8 INT8 for linear layers and attention `QK^T`/`PV` with FP32 norms, RoPE, softmax state, pooling, and heads.
-- Inputs: text and images (`JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO`).
+- Inputs: text, images (`JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO`), and EmbeddingGemma 2 audio (`WAV`, `FLAC`, `MP3`, `OGG`/Vorbis, `M4A`/`AAC`, and `AIFF`).
 - Outputs: raw or L2-normalized 768-element vectors for EmbeddingGemma 2 (with MRL truncation to 512, 256, or 128 elements) and 1152-element vectors for SigLIP2.
 
 Out of scope: text generation, KV caches, GPUs, ARM, pre-AVX2 x86 CPUs, AVIF, training, and video.
@@ -18,7 +18,7 @@ Google's official model releases define the numerical specification: `google/emb
 
 ## EmbeddingGemma 2 specification
 
-The text-only configuration has about 270 million parameters. The full text-and-vision configuration has about 440 million parameters. Do not run EmbeddingGemma 2 in FP16 because activations overflow.
+The text-only configuration has about 270 million parameters. The full multimodal configuration (`text`, `vision`, and `audio`) has about 740 million parameters. Do not run EmbeddingGemma 2 in FP16 because activations overflow.
 
 Text encoder (bidirectional, Gemma 4 architecture):
 
@@ -47,12 +47,26 @@ Vision tower:
 | Multimodal projector | Scale-free RMSNorm(768) followed by linear projection 768 to 512 without bias |
 | Image template tokens | Placeholder 258880 expands to BOI 255999 + `N` copies of 258880 + EOI 258882 |
 
+Audio tower (Universal Speech Model Conformer, `gemma4_audio` architecture):
+
+| Item | Value |
+| --- | --- |
+| Frontend | 16,000 Hz mono PCM, 30.0 s default cap (480,000 samples), right-padded to a multiple of 128 |
+| Spectrogram | Semicausal 160-sample left pad, 320-sample periodic Hann window, 160-sample hop, 512-point RFFT, 128 HTK Mel bins (0 to 8,000 Hz), `ln(mel + 0.001)` |
+| Subsampling stem | Two 3 x 3 stride-2 `Conv2d` stages (1 to 128 to 32 channels) with bias-free `LayerNorm` and `ReLU`, then linear projection 1024 to 1024 |
+| Conformer layers | 12 layers, hidden width 1024, Macaron half-step SiLU FFNs (width 4096, residual scale 0.5), `gradient_clipping = 1e10` |
+| Local self-attention | 8 heads, `head_dim` 128, 12-query blocks, 12-frame past horizon (0 future), 13-row sinusoidal relative position shift, learned `per_dim_scale`, `tanh(x / 50) * 50` softcap |
+| LightConv1d | Pre-RMSNorm, `GLU` linear 1024 to 2048, causal depthwise `Conv1d` (`kernel_size` 5, left pad 4), RMSNorm, SiLU, linear 1024 to 1024 |
+| Clippable linears | All 120 Conformer linear layers clamp inputs to `[input_min, input_max]` and outputs to `[output_min, output_max]` |
+| Output and projector | `output_proj` 1024 to 1536 with bias, scale-free RMSNorm(1536), `embed_audio` linear 1536 to 512 on valid mask frames (up to 750 soft tokens at 30.0 s) |
+| Audio template tokens | Placeholder 258881 (`<|audio|>`) expands to BOA 256000 (`<|audio>`) + `N` copies of 258881 + EOA 258883 (`<audio|>`) |
+
 Key model rules:
 
 - The engine scales gathered token embeddings by `sqrt(512)` before PLE and layer 0.
 - The PLE module computes `RMSNorm(reshape(proj(inputs_embeds) / sqrt(512), (..., 24, 512)))` once per batch.
 - Each text layer applies `g = post_norm(proj(gelu_tanh(gate(h)) * ple_i))` and finishes with `(h + g) * layer_scalar`.
-- Mean pooling includes prompt tokens, `<bos>`, `<eos>`, BOI, EOI, and image soft tokens, and excludes padding.
+- Mean pooling includes prompt tokens, `<bos>`, `<eos>`, BOI, EOI, BOA, EOA, image soft tokens, and audio soft tokens, and excludes padding.
 - Prompts apply to text only: query tasks use `task: {task_description} | query: {text}`, and documents use `title: {title or none} | text: {text}`.
 
 ## SigLIP2 NaFlex specification
@@ -142,21 +156,24 @@ Shared execution mechanisms:
 
 `native/tools/calibrate.py` runs GPU-accelerated W8A8 calibration in PyTorch with `torch.compile` and feeds `pack_model.py --quantize w8a8` directly without intermediate JSON weight files.
 
-- The calibrator caches pinned Parquet shards from `nlphuji/flickr30k`, `HuggingFaceM4/COCO`, and multilingual `wikimedia/wikipedia` locally and samples disjoint calibration and holdout sets.
+- The calibrator caches pinned Parquet shards locally for images (`nlphuji/flickr30k` and `HuggingFaceM4/COCO`), multilingual text (`wikimedia/wikipedia`), and audio (`google/fleurs`, `ashraq/esc50`, and `openslr/librispeech_asr`), sampling disjoint calibration and holdout sets.
 - Each projection group searches SmoothQuant `alpha` over `[0.0, 0.6]` with dead-channel damping, 16-step per-channel weight clipping, and Block-Cholesky GPTQ with a per-row MSE gate.
 - Pre-norm groups (`qkv`, `gate_up`, and `fc1`) fold `smooth_inv` offline into the preceding `RMSNorm` or `LayerNorm` weights, omitting runtime `.smooth_inv` tensors and multiplications.
-- Internal transformer linear groups use symmetric per-output-channel INT8 weights and dynamic per-token INT8 activations.
-- Token embedding tables, EmbeddingGemma 2 patch/vision/output projections, the SigLIP2 text head, and the SigLIP2 MAP pooling head remain FP32.
+- Audio Conformer `ClippableLinear` layers apply `input_min` and `input_max` clamps between the norm and the linear projection, so they store explicit `.smooth_inv` vectors instead of folding across clamps.
+- Internal transformer and Conformer linear groups use symmetric per-output-channel INT8 weights and dynamic per-token INT8 activations.
+- Token embedding tables, EmbeddingGemma 2 patch/audio-stem/multimodal/output projections, relative-position key projections, the SigLIP2 text head, and the SigLIP2 MAP pooling head remain FP32.
 - On W8A8 models, attention `QK^T` subtracts the per-head key mean, quantizes keys per 16-key panel and queries per row, fuses online-softmax row `exp` with dynamic per-block `u8` probability quantization, and runs INT8 `PV` over 32-key blocks.
 
-## Image decoding and preprocessing
+## Image and audio preprocessing
 
-The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` inputs in pure Rust.
+The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images and `WAV`, `FLAC`, `MP3`, `OGG`/Vorbis, `M4A`/`AAC`, and `AIFF` audio in pure Rust without external C libraries.
 
-- `peek_image_dimensions` and `decode_image` inspect image headers first and enforce pixel and allocation limits via `image::Limits` before decoding RGB8 pixels.
+- `peek_image_dimensions` and `decode_image` inspect image headers first and enforce pixel and allocation limits through `image::Limits` before decoding RGB8 pixels.
 - If a PNG file carries a corrupt metadata or chunk CRC checksum, the decoder falls back to `png::Decoder` with `ignore_checksums(true)`.
 - Uint8 RGB resizing uses `fast_image_resize` with AVX2 convolution kernels in two 1-D passes to match reference rounding order: horizontal-first `CatmullRom` for EmbeddingGemma 2 and Pillow pass-ordered `Bilinear` for SigLIP2 NaFlex.
 - SigLIP2's 16 x 16 x 1152 `f32` position-embedding grid resizes per spatial shape with antialiased FP32 bilinear interpolation and caches results within each batch.
+- `symphonia` decodes audio packets and downmixes multi-channel audio to mono by channel averaging. If the source rate differs from 16,000 Hz, `rubato` resamples the mono stream with AVX-accelerated windowed-sinc interpolation; 16,000 Hz mono streams pass through unchanged.
+- `realfft` computes the 512-point RFFT for each 320-sample periodic-Hann frame and projects magnitudes onto a cached `f64` HTK `[257, 128]` Mel filterbank. Because the causal Conformer is invariant to right-padding, multi-clip requests encode each clip at its own 128-sample-aligned length.
 
 ## Topology, daemon pipeline, and CLI
 
@@ -165,8 +182,8 @@ The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` inputs
 The `picurate-cpu serve` daemon runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
 
 - Stage 0 enforces `--max-body-bytes` (default 256 MiB), `--max-samples-per-request` (default 64), `--max-queue-depth` (default 64), and post-downscale `--max-queued-bytes` (default 256 MiB). When full, it returns `HTTP 429` with `Retry-After: 1`.
-- Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB) and `--max-image-pixels` (default 179 Mpx). Each worker decodes full-resolution RGB, immediately downscales to exact model target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens), drops the compressed and full-resolution buffers, and releases its decode permit before queueing.
-- Stage 2 enqueues compact text or pre-downscaled image requests into a lock-free-across-await fair scheduler.
+- Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB), `--max-image-pixels` (default 179 Mpx), and `--max-audio-seconds` (default 30.0 s). Image workers decode full-resolution RGB and immediately downscale to exact target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens). Audio workers decode packets, abort early with `HTTP 413` if duration exceeds `--max-audio-seconds`, resample to 16,000 Hz mono, and immediately extract compact `[T_mel, 128]` `f32` Log-Mel spectrograms (`<= 1.47 MiB` at 30.0 s) before dropping PCM buffers and releasing decode permits.
+- Stage 2 enqueues compact text, pre-downscaled image, or pre-extracted Log-Mel audio requests into a lock-free-across-await fair scheduler.
 - Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, enforces `--request-timeout-ms` (`HTTP 504`), and drops disconnected client requests before compute and between image sub-batches.
 
 On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), rejects new work with `HTTP 503`, drains in-flight requests up to `--drain-timeout-ms`, and unlinks any Unix socket file.
@@ -174,17 +191,17 @@ On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`
 CLI commands (`picurate-cpu`):
 
 - `tokenize --model-dir <dir> --input-file <json> --output <json>`
-- `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] --image <path>... --dump-dir <dir>`
+- `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
 - `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
-- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+- `serve --embeddinggemma-dir <dir> --siglip2-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
 
 HTTP endpoints:
 
 - `GET /health`: reports daemon status, active ISA, total threads, worker groups, decode threads, NUMA replicas, and live queue/decode gauges.
 - `GET /readyz`: returns `HTTP 200` when accepting traffic and `HTTP 503` when draining or when queue depth permits are exhausted.
-- `GET /metrics`: exposes Prometheus text counters and gauges for requests, downscaled images, queue depth, byte budgets, and latency.
-- `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-{fp32|w8a8}@{patch_budget}`), dimensions, `image_supported`, and SigLIP2 logit parameters.
-- `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"encoding_format"` (`"float"` or `"base64"`) and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate-dedupe` and `picurate-curate`).
+- `GET /metrics`: exposes Prometheus text counters and gauges for requests, downscaled images, preprocessed audios, queue depth, byte budgets, and latency.
+- `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-{fp32|w8a8}@{patch_budget}`), dimensions, `image_supported`, `audio_supported`, `max_audio_seconds`, and SigLIP2 logit parameters.
+- `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"text"`, `"image_url"`, `"input_audio"` (`{"data": "<base64>", "format": "wav"}`), and `"audio_url"` (`"data:audio/...;base64,..."`) content parts (freely interleaved on `embeddinggemma-2`), `"encoding_format"` (`"float"` or `"base64"`), and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate-dedupe` and `picurate-curate`).
 
 Python tools in `native/tools/` (run with `.venv/bin/python`):
 
@@ -199,14 +216,15 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 | --- | --- | --- |
 | Tokenizer | Official `tokenizer.json` | Identical token IDs on 10,000 mixed strings |
 | Image preprocessing | Official image processor | `u8` pixels differ by at most 1 |
-| FP32 per-layer traces | Official PyTorch FP32 hooks (same input pixels) | Max relative error `<= 1e-4` |
+| Audio preprocessing | `Gemma4AudioFeatureExtractor` | Log-Mel `f32` differs by at most `1e-5`, exact frame mask |
+| FP32 per-layer traces | Official PyTorch FP32 hooks (same input features) | Max relative error `<= 1e-4` |
 | FP32 final embedding | Official PyTorch FP32 golden | Cosine similarity `>= 0.99999` |
 | W8A8 INT8 final embedding | FP32 engine | Mean cosine `>= 0.995`, minimum cosine `>= 0.98` |
 | Determinism | Repeat run on same build and ISA | Bitwise identical output |
 
 ## Agreed future work
 
-- Optional `AMX-INT8` kernels and EmbeddingGemma 2 audio conformer support if future profiling and workflow needs justify them.
+- Optional `AMX-INT8` kernels if future profiling on server CPUs justifies them.
 
 ## References
 

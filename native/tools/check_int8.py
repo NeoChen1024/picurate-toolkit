@@ -56,7 +56,13 @@ def main() -> None:
 
     cases = {case.name: case for case in benchmark.build_cases()}
     sets = {
-        1024: [cases["text_long"], cases["image_budget_280"], cases["image_seq_1024"]],
+        1024: [
+            cases["text_long"],
+            cases["image_budget_280"],
+            cases["audio_chirp_2s"],
+            cases["interleaved_image_audio"],
+            cases["image_seq_1024"],
+        ],
         256: [cases["image_seq_256"]],
     }
     failures: list[str] = []

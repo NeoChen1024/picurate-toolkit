@@ -25,7 +25,9 @@ from _common import (
     EG2_QUERY_TEXT,
     SIGLIP2_TEXTS,
     host_info,
+    make_audio,
     make_image,
+    write_wav_f32,
 )
 
 MODEL_GEMMA = "embeddinggemma-2"
@@ -56,8 +58,21 @@ def _image_input(data_url: str) -> list[dict[str, Any]]:
     return [{"type": "image_url", "image_url": {"url": data_url}}]
 
 
+def _audio_wav_base64(name: str = "chirp_2s") -> str:
+    with tempfile.TemporaryDirectory(prefix="picurate-bench-aud-") as td:
+        wav_path = Path(td) / f"{name}.wav"
+        write_wav_f32(wav_path, make_audio(name))
+        return base64.b64encode(wav_path.read_bytes()).decode("ascii")
+
+
+def _audio_input(wav_b64: str) -> list[dict[str, Any]]:
+    return [{"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}]
+
+
 def build_cases() -> list[BenchCase]:
     data_url = _image_data_url()
+    chirp_b64 = _audio_wav_base64("chirp_2s")
+    chord_b64 = _audio_wav_base64("chord_1s")
     return [
         BenchCase(
             "embeddinggemma2",
@@ -93,6 +108,35 @@ def build_cases() -> list[BenchCase]:
                 "model": MODEL_GEMMA,
                 "input": _image_input(data_url),
                 "max_soft_tokens": 280,
+            },
+        ),
+        BenchCase(
+            "embeddinggemma2",
+            "audio_chirp_2s",
+            "audio",
+            MODEL_GEMMA,
+            {
+                "model": MODEL_GEMMA,
+                "input": _audio_input(chirp_b64),
+            },
+        ),
+        BenchCase(
+            "embeddinggemma2",
+            "interleaved_image_audio",
+            "multimodal",
+            MODEL_GEMMA,
+            {
+                "model": MODEL_GEMMA,
+                "input": [
+                    [
+                        {"type": "text", "text": "Compare "},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                        {"type": "text", "text": " with "},
+                        {"type": "input_audio", "input_audio": {"data": chord_b64, "format": "wav"}},
+                        {"type": "text", "text": " in the test."},
+                    ]
+                ],
+                "max_soft_tokens": 70,
             },
         ),
         BenchCase(

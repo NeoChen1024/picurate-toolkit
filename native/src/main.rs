@@ -1,4 +1,8 @@
 use clap::{Parser, Subcommand};
+use picurate_cpu::audio::{
+    AudioFrontendConfig, DEFAULT_MAX_AUDIO_SECONDS, GEMMA_AUDIO_PAD_MULTIPLE,
+    decode_audio_mono_16k, extract_gemma_log_mel,
+};
 use picurate_cpu::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
 use picurate_cpu::image::{
     DEFAULT_SIGLIP_SEQ_LEN, GEMMA_PATCH, GEMMA_POOLING, SIGLIP_PATCH, decode_image,
@@ -62,12 +66,14 @@ enum Command {
         #[arg(long, default_value_t = IsaChoice::Auto)]
         isa: IsaChoice,
     },
-    /// Run image preprocessing and dump processed tensors for golden checks
+    /// Run image or audio preprocessing and dump processed tensors for golden checks
     Preprocess {
         #[arg(long)]
         model_dir: PathBuf,
-        #[arg(long = "image", required = true)]
+        #[arg(long = "image")]
         images: Vec<PathBuf>,
+        #[arg(long = "audio")]
+        audios: Vec<PathBuf>,
         #[arg(long)]
         max_soft_tokens: Option<usize>,
         #[arg(long)]
@@ -120,6 +126,9 @@ enum Command {
         /// Maximum pixels allowed for a single decoded image on the server (default 179 Mpx)
         #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_SERVER_MAX_IMAGE_PIXELS)]
         max_image_pixels: usize,
+        /// Maximum audio clip duration in seconds allowed on the server (default 30.0)
+        #[arg(long, default_value_t = DEFAULT_MAX_AUDIO_SECONDS)]
+        max_audio_seconds: f32,
         /// Maximum queued inference requests before returning HTTP 429
         #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_QUEUE_DEPTH)]
         max_queue_depth: usize,
@@ -230,9 +239,38 @@ enum CliRecord {
     Object {
         text: Option<String>,
         images: Vec<PathBuf>,
+        audios: Vec<PathBuf>,
         max_soft_tokens: Option<usize>,
         seq_len: Option<usize>,
     },
+}
+
+fn parse_path_field(
+    object: &serde_json::Map<String, Value>,
+    keys: &[&str],
+    label: &str,
+) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for &key in keys {
+        match object.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(p)) => out.push(PathBuf::from(p)),
+            Some(Value::Array(items)) => {
+                for entry in items {
+                    let p = entry.as_str().ok_or_else(|| {
+                        Error::new(format!("record `{label}` must contain paths"))
+                    })?;
+                    out.push(PathBuf::from(p));
+                }
+            }
+            Some(_) => {
+                return Err(Error::new(format!(
+                    "record `{label}` must be a string or array"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_records(path: &Path) -> Result<Vec<CliRecord>> {
@@ -250,20 +288,8 @@ fn parse_records(path: &Path) -> Result<Vec<CliRecord>> {
                     Some(Value::String(t)) => Some(t.clone()),
                     Some(_) => return Err(Error::new("record `text` must be a string")),
                 };
-                let mut images = Vec::new();
-                match object.get("images") {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(p)) => images.push(PathBuf::from(p)),
-                    Some(Value::Array(items)) => {
-                        for img in items {
-                            let p = img
-                                .as_str()
-                                .ok_or_else(|| Error::new("record `images` must contain paths"))?;
-                            images.push(PathBuf::from(p));
-                        }
-                    }
-                    Some(_) => return Err(Error::new("record `images` must be a string or array")),
-                }
+                let images = parse_path_field(object, &["images", "image"], "images")?;
+                let audios = parse_path_field(object, &["audios", "audio"], "audios")?;
                 let max_soft_tokens = match object.get("max_soft_tokens") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(
@@ -285,6 +311,7 @@ fn parse_records(path: &Path) -> Result<Vec<CliRecord>> {
                 records.push(CliRecord::Object {
                     text,
                     images,
+                    audios,
                     max_soft_tokens,
                     seq_len,
                 });
@@ -299,28 +326,109 @@ fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|error| Error::new(format!("{}: {error}", path.display())))
 }
 
-fn split_interleaved_text(text: &str, images: Vec<Vec<u8>>) -> Result<Vec<InputPart>> {
-    let segments: Vec<&str> = text.split("<|image|>").collect();
-    if segments.len() - 1 != images.len() {
+fn split_interleaved_text(
+    text: &str,
+    images: Vec<Vec<u8>>,
+    audios: Vec<(Vec<u8>, Option<String>)>,
+) -> Result<Vec<InputPart>> {
+    const IMG_TAG: &str = "<|image|>";
+    const AUD_TAG: &str = "<|audio|>";
+
+    let mut parts = Vec::new();
+    let mut img_iter = images.into_iter();
+    let mut aud_iter = audios.into_iter();
+    let mut img_placeholders = 0usize;
+    let mut aud_placeholders = 0usize;
+    let mut rest = text;
+
+    loop {
+        let next_img = rest.find(IMG_TAG);
+        let next_aud = rest.find(AUD_TAG);
+        match (next_img, next_aud) {
+            (None, None) => {
+                if !rest.is_empty() {
+                    parts.push(InputPart::Text(rest.to_owned()));
+                }
+                break;
+            }
+            (Some(i_pos), None) => {
+                if i_pos > 0 {
+                    parts.push(InputPart::Text(rest[..i_pos].to_owned()));
+                }
+                img_placeholders += 1;
+                if let Some(bytes) = img_iter.next() {
+                    parts.push(InputPart::Image(bytes));
+                }
+                rest = &rest[i_pos + IMG_TAG.len()..];
+            }
+            (None, Some(a_pos)) => {
+                if a_pos > 0 {
+                    parts.push(InputPart::Text(rest[..a_pos].to_owned()));
+                }
+                aud_placeholders += 1;
+                if let Some((bytes, format_hint)) = aud_iter.next() {
+                    parts.push(InputPart::Audio { bytes, format_hint });
+                }
+                rest = &rest[a_pos + AUD_TAG.len()..];
+            }
+            (Some(i_pos), Some(a_pos)) if i_pos <= a_pos => {
+                if i_pos > 0 {
+                    parts.push(InputPart::Text(rest[..i_pos].to_owned()));
+                }
+                img_placeholders += 1;
+                if let Some(bytes) = img_iter.next() {
+                    parts.push(InputPart::Image(bytes));
+                }
+                rest = &rest[i_pos + IMG_TAG.len()..];
+            }
+            (Some(_), Some(a_pos)) => {
+                if a_pos > 0 {
+                    parts.push(InputPart::Text(rest[..a_pos].to_owned()));
+                }
+                aud_placeholders += 1;
+                if let Some((bytes, format_hint)) = aud_iter.next() {
+                    parts.push(InputPart::Audio { bytes, format_hint });
+                }
+                rest = &rest[a_pos + AUD_TAG.len()..];
+            }
+        }
+    }
+
+    let rem_imgs = img_iter.count();
+    let total_imgs =
+        (img_placeholders - usize::from(rem_imgs > 0) * 0).min(img_placeholders) + rem_imgs;
+    if img_placeholders != total_imgs || rem_imgs > 0 {
         return Err(Error::new(format!(
-            "record text has {} `<|image|>` placeholder(s) but {} image(s) were supplied",
-            segments.len() - 1,
-            images.len()
+            "record text has {img_placeholders} `<|image|>` placeholder(s) but supplied image count did not match"
         )));
     }
-    let mut parts = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
-        if !segment.is_empty() {
-            parts.push(InputPart::Text((*segment).to_owned()));
-        }
-        if index < images.len() {
-            parts.push(InputPart::Image(images[index].clone()));
-        }
+    let rem_auds = aud_iter.count();
+    if rem_auds > 0
+        || parts
+            .iter()
+            .filter(|p| matches!(p, InputPart::Audio { .. }))
+            .count()
+            != aud_placeholders
+        || parts
+            .iter()
+            .filter(|p| matches!(p, InputPart::Image(_)))
+            .count()
+            != img_placeholders
+    {
+        return Err(Error::new(format!(
+            "record text placeholder count (`<|image|>`={img_placeholders}, `<|audio|>`={aud_placeholders}) did not match supplied media"
+        )));
     }
     if parts.is_empty() {
-        return Err(Error::new("record has neither text nor images"));
+        return Err(Error::new("record has neither text nor media"));
     }
     Ok(parts)
+}
+
+fn read_audio_with_hint(path: &Path) -> Result<(Vec<u8>, Option<String>)> {
+    let bytes = read_image_bytes(path)?;
+    let hint = path.extension().and_then(|e| e.to_str()).map(str::to_owned);
+    Ok((bytes, hint))
 }
 
 fn gemma_samples_from_record(record: &CliRecord) -> Result<(Vec<InputSample>, usize)> {
@@ -329,6 +437,7 @@ fn gemma_samples_from_record(record: &CliRecord) -> Result<(Vec<InputSample>, us
         CliRecord::Object {
             text,
             images,
+            audios,
             max_soft_tokens,
             seq_len: _,
         } => {
@@ -337,12 +446,23 @@ fn gemma_samples_from_record(record: &CliRecord) -> Result<(Vec<InputSample>, us
                 .iter()
                 .map(|p| read_image_bytes(p))
                 .collect::<Result<Vec<_>>>()?;
+            let audio_items = audios
+                .iter()
+                .map(|p| read_audio_with_hint(p))
+                .collect::<Result<Vec<_>>>()?;
             let parts = if let Some(text) = text {
-                split_interleaved_text(text, image_bytes)?
-            } else if image_bytes.is_empty() {
-                return Err(Error::new("record has neither text nor images"));
+                split_interleaved_text(text, image_bytes, audio_items)?
+            } else if image_bytes.is_empty() && audio_items.is_empty() {
+                return Err(Error::new("record has neither text, images, nor audios"));
             } else {
-                image_bytes.into_iter().map(InputPart::Image).collect()
+                let mut media_parts: Vec<InputPart> =
+                    image_bytes.into_iter().map(InputPart::Image).collect();
+                media_parts.extend(
+                    audio_items
+                        .into_iter()
+                        .map(|(bytes, format_hint)| InputPart::Audio { bytes, format_hint }),
+                );
+                media_parts
             };
             Ok((vec![InputSample { parts }], budget))
         }
@@ -358,9 +478,15 @@ fn siglip_samples_from_record(
         CliRecord::Object {
             text,
             images,
+            audios,
             max_soft_tokens: _,
             seq_len,
         } => {
+            if !audios.is_empty() {
+                return Err(Error::new(
+                    "SigLIP2 does not support audio inputs; use EmbeddingGemma 2",
+                ));
+            }
             let seq = seq_len.unwrap_or(default_seq_len);
             if let Some(text) = text {
                 if !images.is_empty() {
@@ -416,6 +542,66 @@ fn write_preprocess_gemma(images: &[PathBuf], budget: usize, dump_dir: &Path) ->
         "patch_dim": patch_dim,
         "num_soft_tokens": soft_counts,
         "target_shapes": targets,
+    });
+    fs::write(
+        dump_dir.join("preprocess.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    Ok(())
+}
+
+fn write_preprocess_gemma_audio(dir: &ModelDir, audios: &[PathBuf], dump_dir: &Path) -> Result<()> {
+    if audios.is_empty() {
+        return Err(Error::new("audio preprocess requires at least one --audio"));
+    }
+    fs::create_dir_all(dump_dir)?;
+    let frontend = dir
+        .metadata()
+        .config
+        .get("audio")
+        .map(|v| serde_json::from_value::<picurate_cpu::EmbeddingGemma2AudioConfig>(v.clone()))
+        .transpose()?
+        .map(|c| c.frontend_config())
+        .unwrap_or_else(AudioFrontendConfig::default);
+
+    let mut preps = Vec::with_capacity(audios.len());
+    for path in audios {
+        let (bytes, hint) = read_audio_with_hint(path)?;
+        let mono_16k =
+            decode_audio_mono_16k(&bytes, hint.as_deref(), DEFAULT_MAX_AUDIO_SECONDS, false)?;
+        let prep = extract_gemma_log_mel(&mono_16k, &frontend)?;
+        preps.push(prep);
+    }
+
+    // Pad batch to `max_mel_frames` (`padding="longest"` with `pad_to_multiple_of=128`) so batched
+    // golden checks match `Gemma4AudioFeatureExtractor`'s `[batch, max_mel_frames, feature_size]` output.
+    let max_mel_frames = preps.iter().map(|p| p.num_mel_frames).max().unwrap_or(0);
+    let feat_dim = frontend.feature_size;
+    let _ = GEMMA_AUDIO_PAD_MULTIPLE;
+    let mut input_features = vec![0.0f32; preps.len() * max_mel_frames * feat_dim];
+    let mut input_features_mask = vec![0u8; preps.len() * max_mel_frames];
+    let mut soft_counts = Vec::with_capacity(preps.len());
+    for (b, prep) in preps.iter().enumerate() {
+        let dst_f =
+            &mut input_features[b * max_mel_frames * feat_dim..][..prep.num_mel_frames * feat_dim];
+        dst_f.copy_from_slice(&prep.input_features);
+        let dst_m = &mut input_features_mask[b * max_mel_frames..][..prep.num_mel_frames];
+        dst_m.copy_from_slice(&prep.input_features_mask);
+        soft_counts.push(json!(prep.num_soft_tokens));
+    }
+
+    write_raw_f32(&dump_dir.join("input_features.f32"), &input_features)?;
+    fs::write(
+        dump_dir.join("input_features_mask.u8"),
+        &input_features_mask,
+    )?;
+    let manifest = json!({
+        "model": "embeddinggemma2",
+        "modality": "audio",
+        "batch": preps.len(),
+        "num_mel_frames": max_mel_frames,
+        "feature_size": feat_dim,
+        "num_soft_tokens": soft_counts,
     });
     fs::write(
         dump_dir.join("preprocess.json"),
@@ -729,18 +915,36 @@ fn run() -> Result<()> {
         Command::Preprocess {
             model_dir,
             images,
+            audios,
             max_soft_tokens,
             seq_len,
             dump_dir,
             isa,
         } => {
             init_isa(isa)?;
+            if images.is_empty() && audios.is_empty() {
+                return Err(Error::new(
+                    "preprocess requires at least one --image or --audio",
+                ));
+            }
+            if !images.is_empty() && !audios.is_empty() {
+                return Err(Error::new(
+                    "preprocess takes either --image or --audio in a single invocation, not both",
+                ));
+            }
             let dir = ModelDir::open(&model_dir)?;
             match dir.metadata().model.as_str() {
                 "embeddinggemma2" | "embeddinggemma2_text" => {
-                    write_preprocess_gemma(&images, max_soft_tokens.unwrap_or(280), &dump_dir)?;
+                    if !audios.is_empty() {
+                        write_preprocess_gemma_audio(&dir, &audios, &dump_dir)?;
+                    } else {
+                        write_preprocess_gemma(&images, max_soft_tokens.unwrap_or(280), &dump_dir)?;
+                    }
                 }
                 "siglip2" | "siglip2_text" => {
+                    if !audios.is_empty() {
+                        return Err(Error::new("SigLIP2 does not support audio preprocessing"));
+                    }
                     write_preprocess_siglip(
                         &images,
                         seq_len.unwrap_or(DEFAULT_SIGLIP_SEQ_LEN),
@@ -766,6 +970,7 @@ fn run() -> Result<()> {
             max_body_bytes,
             max_decode_buffer_bytes,
             max_image_pixels,
+            max_audio_seconds,
             max_queue_depth,
             max_queued_bytes,
             max_samples_per_request,
@@ -789,6 +994,7 @@ fn run() -> Result<()> {
                 max_body_bytes,
                 max_decode_buffer_bytes,
                 max_image_pixels,
+                max_audio_seconds,
                 max_queue_depth,
                 max_queued_bytes,
                 max_samples_per_request,

@@ -19,12 +19,13 @@ from typing import Any
 import numpy as np
 from _common import compare_tensor as _compare_diff
 from _common import free_port as _free_port
-from _common import make_image
+from _common import make_audio, make_image
 from _common import read_raw_f32 as _read_f32
 from _common import read_raw_i32 as _read_i32
 from _common import read_raw_i64 as _read_i64
 from _common import read_raw_u8 as _read_u8
 from _common import resolve_golden_file as _resolve_golden_file
+from _common import write_wav_f32
 
 MAX_REL_TARGET = 1e-4
 MIN_COSINE = 0.99999
@@ -58,6 +59,16 @@ def _image_paths(temp: Path) -> dict[str, Path]:
         path = temp / f"{name}.png"
         if not path.exists():
             make_image(name).save(path)
+        paths[name] = path
+    return paths
+
+
+def _audio_paths(temp: Path) -> dict[str, Path]:
+    paths = {}
+    for name in ("chirp_2s", "chord_1s"):
+        path = temp / f"{name}.wav"
+        if not path.exists():
+            write_wav_f32(path, make_audio(name))
         paths[name] = path
     return paths
 
@@ -118,11 +129,14 @@ def _run_preprocess(
     isa: str = "auto",
     max_soft_tokens: int | None = None,
     seq_len: int | None = None,
+    audios: list[Path] | None = None,
 ) -> tuple[Path, float]:
     dump_dir = temp / f"{label}.preprocess"
     command = [str(binary), "preprocess", "--model-dir", str(model_dir), "--isa", isa]
     for image in images:
         command.extend(["--image", str(image)])
+    for audio in audios or []:
+        command.extend(["--audio", str(audio)])
     if max_soft_tokens is not None:
         command.extend(["--max-soft-tokens", str(max_soft_tokens)])
     if seq_len is not None:
@@ -206,6 +220,9 @@ def main() -> None:
         images = _image_paths(temp)
         landscape = images["landscape_320x240"]
         portrait = images["portrait_180x320"]
+        audios = _audio_paths(temp)
+        chirp_2s = audios["chirp_2s"]
+        chord_1s = audios["chord_1s"]
 
         # ---------------- Preprocessing golden checks ----------------
         gemma_pixel_diffs: dict[str, int] = {}
@@ -245,6 +262,36 @@ def main() -> None:
             )
             if args.verbose:
                 print(f"      target shapes {manifest['target_shapes']}, valid patches {int(golden_valid.sum())}")
+
+        gemma_audio_samples = {
+            "audio_chirp_2s": [chirp_2s],
+            "audio_batch_padded": [chirp_2s, chord_1s],
+        }
+        for sample_name, sample_audios in gemma_audio_samples.items():
+            sample_meta = next(sample for sample in gemma_manifest["samples"] if sample["name"] == sample_name)
+            golden_path = _resolve_golden_file(golden_root, sample_meta["file"])
+            with np.load(golden_path) as golden:
+                golden_feat = golden["input_features"]
+                golden_mask = golden["input_features_mask"].astype(bool)
+                golden_soft = golden["audio_num_soft_tokens"]
+            dump_dir, elapsed = _run_preprocess(
+                binary, gemma_blob, [], temp, f"pre_{sample_name}", isa=args.isa, audios=sample_audios
+            )
+            manifest = json.loads((dump_dir / "preprocess.json").read_text(encoding="utf-8"))
+            got_feat = np.fromfile(dump_dir / "input_features.f32", dtype="<f4").reshape(golden_feat.shape)
+            got_mask = _read_u8(dump_dir / "input_features_mask.u8", list(golden_mask.shape)).astype(bool)
+            feat_abs, feat_rel = _compare_tensor(f"{sample_name}.input_features", got_feat, golden_feat)
+            mask_ok = bool(np.array_equal(got_mask, golden_mask))
+            soft_ok = list(map(int, manifest["num_soft_tokens"])) == [int(x) for x in golden_soft.tolist()]
+            check(
+                feat_abs <= 1e-5,
+                f"EmbeddingGemma2 audio preprocessing {sample_name}: Log-Mel max_abs {feat_abs:.3e} <= 1e-5, rel {feat_rel:.3e} ({elapsed:.2f}s)",
+            )
+            check(mask_ok, f"EmbeddingGemma2 audio preprocessing {sample_name}: input_features_mask matches golden")
+            check(
+                soft_ok,
+                f"EmbeddingGemma2 audio preprocessing {sample_name}: num_soft_tokens {manifest['num_soft_tokens']} match golden",
+            )
 
         siglip_raw_diffs: dict[str, int] = {}
         siglip_preprocess_dumps: dict[str, Path] = {}
@@ -301,24 +348,55 @@ def main() -> None:
             )
 
         # ---------------- EmbeddingGemma2 multimodal traces/finals ----------------
-        gemma_records = {
-            "image_landscape_280": [{"images": [str(landscape)], "max_soft_tokens": 280}],
-            "interleaved_two_70": [
-                {
-                    "text": "Compare <|image|> with <|image|> in the test.",
-                    "images": [str(landscape), str(portrait)],
-                    "max_soft_tokens": 70,
-                }
-            ],
+        vision_traces = [
+            "vision_patch_embedding",
+            *[f"vision_layer_{i:02d}" for i in range(16)],
+            "vision_pooled_tokens",
+            "vision_soft_tokens",
+        ]
+        audio_traces = ["audio_subsample", *[f"audio_layer_{i:02d}" for i in range(12)], "audio_output_proj", "audio_soft_tokens"]
+        text_traces = [
+            "text_embeddings_scaled",
+            "text_ple",
+            *[f"text_layer_{i:02d}" for i in range(24)],
+            "text_final_norm",
+            "text_projected",
+            "projected_tokens",
+            "final_raw",
+        ]
+        gemma_records: dict[str, tuple[list[Any], list[str]]] = {
+            "image_landscape_280": (
+                [{"images": [str(landscape)], "max_soft_tokens": 280}],
+                [*vision_traces, *text_traces],
+            ),
+            "interleaved_two_70": (
+                [
+                    {
+                        "text": "Compare <|image|> with <|image|> in the test.",
+                        "images": [str(landscape), str(portrait)],
+                        "max_soft_tokens": 70,
+                    }
+                ],
+                [*vision_traces, *text_traces],
+            ),
+            "audio_chirp_2s": (
+                [{"audios": [str(chirp_2s)]}],
+                [*audio_traces, *text_traces],
+            ),
+            "interleaved_image_audio": (
+                [
+                    {
+                        "text": "Compare <|image|> with <|audio|> in the test.",
+                        "images": [str(landscape)],
+                        "audios": [str(chord_1s)],
+                        "max_soft_tokens": 70,
+                    }
+                ],
+                [*vision_traces, *audio_traces, *text_traces],
+            ),
         }
-        gemma_trace_names = ["vision_patch_embedding"]
-        gemma_trace_names.extend(f"vision_layer_{i:02d}" for i in range(16))
-        gemma_trace_names.extend(["vision_pooled_tokens", "vision_soft_tokens"])
-        gemma_trace_names.extend(["text_embeddings_scaled", "text_ple"])
-        gemma_trace_names.extend(f"text_layer_{i:02d}" for i in range(24))
-        gemma_trace_names.extend(["text_final_norm", "text_projected", "projected_tokens", "final_raw"])
 
-        for sample_name, records in gemma_records.items():
+        for sample_name, (records, sample_trace_names) in gemma_records.items():
             sample_meta = next(sample for sample in gemma_manifest["samples"] if sample["name"] == sample_name)
             golden_path = _resolve_golden_file(golden_root, sample_meta["file"])
             with np.load(golden_path) as golden:
@@ -326,7 +404,7 @@ def main() -> None:
             raw, dump_dir, elapsed = _run_encode(binary, gemma_blob, records, temp, f"eg2_{sample_name}", isa=args.isa, dump=True)
             raw = raw.reshape(golden_arrays["final_raw"].shape)
             layer_results: list[tuple[str, float, float]] = []
-            for name in gemma_trace_names:
+            for name in sample_trace_names:
                 got = _read_f32(dump_dir / f"{name}.f32", list(golden_arrays[name].shape))
                 max_abs, max_rel = _compare_tensor(name, got, golden_arrays[name])
                 layer_results.append((name, max_abs, max_rel))
@@ -337,7 +415,7 @@ def main() -> None:
             raw_abs, raw_rel = _compare_tensor("final_raw", raw, golden_arrays["final_raw"])
             check(
                 all(rel <= MAX_REL_TARGET for _, _, rel in layer_results),
-                f"EmbeddingGemma2 {sample_name}: all vision/text traces max relative error <= {MAX_REL_TARGET:g} "
+                f"EmbeddingGemma2 {sample_name}: all {len(sample_trace_names)} traces max relative error <= {MAX_REL_TARGET:g} "
                 f"(worst {worst[0]} rel {worst[2]:.3e}, abs {worst[1]:.3e}; {elapsed:.2f}s)",
             )
             check(
@@ -353,10 +431,72 @@ def main() -> None:
                 f"EmbeddingGemma2 {sample_name}: final raw output finite and same order as golden",
             )
 
-        # EmbeddingGemma2 determinism (repeat the smaller interleaved sample).
-        first_raw, _, _ = _run_encode(binary, gemma_blob, gemma_records["interleaved_two_70"], temp, "eg2_det_a", isa=args.isa)
-        second_raw, _, _ = _run_encode(binary, gemma_blob, gemma_records["interleaved_two_70"], temp, "eg2_det_b", isa=args.isa)
-        check(first_raw.tobytes() == second_raw.tobytes(), "EmbeddingGemma2 repeat run is bitwise identical")
+        # Multi-audio padded batch parity + 48 kHz stereo FLAC resampling parity
+        batch_aud_meta = next(sample for sample in gemma_manifest["samples"] if sample["name"] == "audio_batch_padded")
+        with np.load(_resolve_golden_file(golden_root, batch_aud_meta["file"])) as golden_ba:
+            ba_ref = golden_ba["final_normalized"]
+        ba_raw, _, _ = _run_encode(
+            binary,
+            gemma_blob,
+            [{"audios": [str(chirp_2s)]}, {"audios": [str(chord_1s)]}],
+            temp,
+            "eg2_audio_batch_padded",
+            isa=args.isa,
+        )
+        ba_cos = _cosine(_normalize_rows(ba_raw.reshape(ba_ref.shape)), ba_ref)
+        check(
+            ba_cos >= MIN_COSINE,
+            f"EmbeddingGemma2 audio_batch_padded: 2-clip variable-length cosine {ba_cos:.9f} >= {MIN_COSINE:g}",
+        )
+
+        import soundfile as sf
+
+        # Smoothly tapered bandlimited chord (`sin^2` envelope, no un-bandlimited Dirac step at t=0)
+        # sampled analytically at 16 kHz mono WAV vs 48 kHz stereo 24-bit FLAC with differential L/R signal.
+        def _synth_smooth_chord(sr: int) -> np.ndarray:
+            n = 16010 * (sr // 16000)
+            t_arr = np.arange(n, dtype=np.float64) / float(sr)
+            env = 0.80 * np.sin(np.pi * t_arr / t_arr[-1]) ** 2
+            return (
+                env
+                * (
+                    0.45 * np.sin(2.0 * np.pi * 261.63 * t_arr)
+                    + 0.30 * np.sin(2.0 * np.pi * 329.63 * t_arr + 0.3)
+                    + 0.25 * np.sin(2.0 * np.pi * 1174.66 * t_arr + 1.1)
+                )
+            ).astype(np.float32)
+
+        smooth_16k_wav = temp / "smooth_16k.wav"
+        write_wav_f32(smooth_16k_wav, _synth_smooth_chord(16000))
+        mono_48k = _synth_smooth_chord(48000)
+        t_48k = np.arange(len(mono_48k), dtype=np.float64) / 48000.0
+        diff_48k = (0.08 * (np.sin(np.pi * t_48k / t_48k[-1]) ** 2) * np.sin(2.0 * np.pi * 440.0 * t_48k)).astype(np.float32)
+        stereo_48k = np.stack([mono_48k + diff_48k, mono_48k - diff_48k], axis=-1)
+        flac_48k = temp / "chord_48k_stereo.flac"
+        sf.write(flac_48k, stereo_48k, 48000, format="FLAC", subtype="PCM_24")
+        res_pair_raw, _, _ = _run_encode(
+            binary,
+            gemma_blob,
+            [{"audios": [str(smooth_16k_wav)]}, {"audios": [str(flac_48k)]}],
+            temp,
+            "eg2_flac_48k",
+            isa=args.isa,
+        )
+        res_pair_norm = _normalize_rows(res_pair_raw.reshape(2, 768))
+        flac_cos = _cosine(res_pair_norm[0:1], res_pair_norm[1:2])
+        check(
+            flac_cos >= MIN_COSINE,
+            f"EmbeddingGemma2 48kHz stereo 24-bit FLAC symphonia+rubato cosine {flac_cos:.9f} >= {MIN_COSINE:g} vs 16kHz WAV",
+        )
+
+        # EmbeddingGemma2 determinism (repeat the tri-modal interleaved sample).
+        first_raw, _, _ = _run_encode(
+            binary, gemma_blob, gemma_records["interleaved_image_audio"][0], temp, "eg2_det_a", isa=args.isa
+        )
+        second_raw, _, _ = _run_encode(
+            binary, gemma_blob, gemma_records["interleaved_image_audio"][0], temp, "eg2_det_b", isa=args.isa
+        )
+        check(first_raw.tobytes() == second_raw.tobytes(), "EmbeddingGemma2 tri-modal repeat run is bitwise identical")
 
         # ---------------- SigLIP2 image traces/finals ----------------
         siglip_records = {
@@ -481,11 +621,15 @@ def main() -> None:
                 check(
                     status == 200
                     and models_data["embeddinggemma-2"]["image_supported"] is True
-                    and models_data["siglip2-so400m-patch16-naflex"]["image_supported"] is True,
-                    "/v1/models reports full image support for both models",
+                    and models_data["embeddinggemma-2"]["audio_supported"] is True
+                    and models_data["siglip2-so400m-patch16-naflex"]["image_supported"] is True
+                    and models_data["siglip2-so400m-patch16-naflex"]["audio_supported"] is False,
+                    "/v1/models reports image+audio capabilities accurately for both models",
                 )
                 landscape_url = "data:image/png;base64," + base64.b64encode(landscape.read_bytes()).decode("ascii")
                 portrait_url = "data:image/png;base64," + base64.b64encode(portrait.read_bytes()).decode("ascii")
+                chirp_b64 = base64.b64encode(chirp_2s.read_bytes()).decode("ascii")
+                chord_url = "data:audio/wav;base64," + base64.b64encode(chord_1s.read_bytes()).decode("ascii")
 
                 def image_part(url: str) -> dict[str, Any]:
                     return {"type": "image_url", "image_url": {"url": url}}
@@ -562,6 +706,69 @@ def main() -> None:
                     )
                 else:
                     check(False, f"API EmbeddingGemma2 interleaved request failed: status {status}, body {body}")
+
+                # EmbeddingGemma2 audio-only request via OpenAI `input_audio` part.
+                status, body = _http(
+                    "POST",
+                    base_url + "/v1/embeddings",
+                    {
+                        "model": "embeddinggemma-2",
+                        "input": [{"type": "input_audio", "input_audio": {"data": chirp_b64, "format": "wav"}}],
+                    },
+                )
+                with np.load(
+                    _resolve_golden_file(
+                        golden_root, next(s["file"] for s in gemma_manifest["samples"] if s["name"] == "audio_chirp_2s")
+                    )
+                ) as aud_golden:
+                    expected_aud = aud_golden["final_normalized"]
+                if status == 200 and len(body.get("data", [])) == 1:
+                    vec_aud = np.asarray(body["data"][0]["embedding"], dtype=np.float64).reshape(1, 768)
+                    cos_aud = _cosine(vec_aud, expected_aud)
+                    check(cos_aud >= MIN_COSINE, f"API EmbeddingGemma2 input_audio cosine {cos_aud:.9f} >= {MIN_COSINE:g}")
+                else:
+                    check(False, f"API EmbeddingGemma2 input_audio failed: status {status}, body {body}")
+
+                # EmbeddingGemma2 tri-modal text + image_url + audio_url MRL256 base64 request.
+                status, body = _http(
+                    "POST",
+                    base_url + "/v1/embeddings",
+                    {
+                        "model": "embeddinggemma-2",
+                        "input": [
+                            [
+                                {"type": "text", "text": "Compare "},
+                                image_part(landscape_url),
+                                {"type": "text", "text": " with "},
+                                {"type": "audio_url", "audio_url": {"url": chord_url}},
+                                {"type": "text", "text": " in the test."},
+                            ]
+                        ],
+                        "max_soft_tokens": 70,
+                        "dimensions": 256,
+                        "encoding_format": "base64",
+                    },
+                )
+                with np.load(
+                    _resolve_golden_file(
+                        golden_root,
+                        next(s["file"] for s in gemma_manifest["samples"] if s["name"] == "interleaved_image_audio"),
+                    )
+                ) as tri_golden:
+                    expected_tri_mrl = _normalized_truncated(tri_golden["final_raw"], 256)
+                if status == 200 and len(body.get("data", [])) == 1:
+                    tri_dec = (
+                        np.frombuffer(base64.b64decode(body["data"][0]["embedding"]), dtype="<f4")
+                        .astype(np.float64)
+                        .reshape(1, 256)
+                    )
+                    cos_tri = _cosine(tri_dec, expected_tri_mrl)
+                    check(
+                        cos_tri >= MIN_COSINE,
+                        f"API EmbeddingGemma2 tri-modal image+audio_url MRL256 cosine {cos_tri:.9f} >= {MIN_COSINE:g}",
+                    )
+                else:
+                    check(False, f"API EmbeddingGemma2 tri-modal request failed: status {status}, body {body}")
 
                 # SigLIP2 image-only request at the fixed 1024-patch budget.
                 started = time.perf_counter()
@@ -648,10 +855,26 @@ def main() -> None:
                         400,
                     ),
                     (
-                        "unknown content part type rejected",
+                        "SigLIP2 audio input rejected",
+                        {
+                            "model": "siglip2-so400m-patch16-naflex",
+                            "input": [[{"type": "input_audio", "input_audio": {"data": chirp_b64, "format": "wav"}}]],
+                        },
+                        400,
+                    ),
+                    (
+                        "corrupt audio container rejected",
                         {
                             "model": "embeddinggemma-2",
                             "input": [[{"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,AAAA"}}]],
+                        },
+                        400,
+                    ),
+                    (
+                        "unknown content part type rejected",
+                        {
+                            "model": "embeddinggemma-2",
+                            "input": [[{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]],
                         },
                         400,
                     ),

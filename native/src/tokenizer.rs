@@ -90,6 +90,9 @@ pub struct EmbeddingGemma2Tokenizer {
     image_token_id: u32,
     boi_id: u32,
     eoi_id: u32,
+    audio_token_id: u32,
+    boa_id: u32,
+    eoa_id: u32,
 }
 
 impl EmbeddingGemma2Tokenizer {
@@ -107,12 +110,24 @@ impl EmbeddingGemma2Tokenizer {
         let eoi_id = tokenizer
             .token_to_id("<image|>")
             .ok_or_else(|| Error::new("tokenizer is missing <image|>"))?;
+        let audio_token_id = tokenizer
+            .token_to_id("<|audio|>")
+            .ok_or_else(|| Error::new("tokenizer is missing <|audio|>"))?;
+        let boa_id = tokenizer
+            .token_to_id("<|audio>")
+            .ok_or_else(|| Error::new("tokenizer is missing <|audio>"))?;
+        let eoa_id = tokenizer
+            .token_to_id("<audio|>")
+            .ok_or_else(|| Error::new("tokenizer is missing <audio|>"))?;
         Ok(Self {
             tokenizer,
             pad,
             image_token_id,
             boi_id,
             eoi_id,
+            audio_token_id,
+            boa_id,
+            eoa_id,
         })
     }
 
@@ -126,6 +141,18 @@ impl EmbeddingGemma2Tokenizer {
 
     pub fn eoi_id(&self) -> u32 {
         self.eoi_id
+    }
+
+    pub fn audio_token_id(&self) -> u32 {
+        self.audio_token_id
+    }
+
+    pub fn boa_id(&self) -> u32 {
+        self.boa_id
+    }
+
+    pub fn eoa_id(&self) -> u32 {
+        self.eoa_id
     }
 
     pub fn pad_id(&self) -> u32 {

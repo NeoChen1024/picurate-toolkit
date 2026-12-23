@@ -252,6 +252,20 @@ impl ModelDir {
         self.span_exact(name, expected_shape, Dtype::F32)
     }
 
+    /// Read a scalar (`[]` or `[1]`) `F32` tensor value directly at model load time.
+    pub fn f32_scalar(&self, name: &str) -> Result<f32> {
+        let info = self.tensor_info(name)?;
+        let is_scalar = info.shape.is_empty() || info.shape == [1];
+        if info.dtype != Dtype::F32 || !is_scalar {
+            return Err(Error::new(format!(
+                "scalar tensor {name}: dtype/shape {:?}/{:?} != F32 scalar",
+                info.dtype, info.shape
+            )));
+        }
+        let span = self.span_exact(name, &info.shape, Dtype::F32)?;
+        Ok(self.f32_slice(span)[0])
+    }
+
     /// Validate a pre-packed 2-D linear weight (`[out_dim, in_dim]`), returning a [`LinearSpan`].
     pub fn linear_span(&self, name: &str, out_dim: usize, in_dim: usize) -> Result<LinearSpan> {
         if out_dim == 0 || out_dim % 16 != 0 {
