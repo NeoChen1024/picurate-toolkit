@@ -48,6 +48,14 @@ struct VisionAttentionWeights<'a> {
     k_norm_weight: &'a [f32],
 }
 
+#[derive(Clone, Copy)]
+struct VisionAttentionJob {
+    batch_index: usize,
+    head: usize,
+    qb: usize,
+    qcount: usize,
+}
+
 struct VisionLayerWeights<'a> {
     input_layernorm_weight: &'a [f32],
     post_attention_layernorm_weight: &'a [f32],
@@ -400,8 +408,19 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
         let packed_key_panels = attention_key_panels(max_patches);
         let padded_head_dim = head_dim.next_multiple_of(16);
         let value_blocks = attention_value_blocks(max_patches);
+        let key_panel_bytes = head_dim * 16;
+        let key_bytes_per_head = packed_key_panels * key_panel_bytes;
+        let v_block_bytes = 32 * padded_head_dim;
+        let v_bytes_per_head = value_blocks * v_block_bytes;
+        let v_scales_per_head = value_blocks * padded_head_dim;
+        let head_instances = batch * heads;
         let int8_attention = self.int8_attention;
         let mut attn_head_out = Vec::new();
+        let mut shared_k_u8 = Vec::new();
+        let mut shared_k_scales = Vec::new();
+        let mut shared_v_i8 = Vec::new();
+        let mut shared_v_scales = Vec::new();
+        let mut vision_jobs: Vec<VisionAttentionJob> = Vec::new();
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
             let attention = &layer.attention;
@@ -473,198 +492,371 @@ impl<'a> EmbeddingGemma2VisionModel<'a> {
             // Bidirectional attention, keys masked by the per-image valid-patch mask. Scaling is 1.0 as in the
             // official Gemma 4 vision attention.
             attn_head_out.resize(heads * total_tokens * head_dim, 0.0);
-            let process_head = |head: usize, head_out: &mut [f32]| {
-                head_out.fill(0.0);
-                let head_offset = head * head_dim;
-                with_attention_workspace(|workspace| {
-                    let keys_len = head_dim * packed_key_cols;
-                    let values_len = max_patches * head_dim;
-                    let u8_keys_len = packed_key_panels * head_dim * 16;
-                    let u8_values_len = value_blocks * 32 * padded_head_dim;
-                    let value_scales_len = value_blocks * padded_head_dim;
-                    let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
-                    if !int8_attention && workspace.packed_keys.len() < keys_len {
-                        workspace.packed_keys.resize(keys_len, 0.0);
+            if int8_attention {
+                shared_k_u8.resize(head_instances * key_bytes_per_head, 0);
+                shared_k_scales.resize(head_instances * packed_key_panels, 0.0);
+                shared_v_i8.resize(head_instances * v_bytes_per_head, 0);
+                shared_v_scales.resize(head_instances * v_scales_per_head, 0.0);
+                let pack_instance = |instance: usize,
+                                     kd: &mut [u8],
+                                     ks: &mut [f32],
+                                     vd: &mut [i8],
+                                     vs: &mut [f32]| {
+                    let b = instance / heads;
+                    let head = instance % heads;
+                    let token_base = b * max_patches * hidden;
+                    let k_batch = &k[token_base..token_base + max_patches * hidden];
+                    let v_batch = &v[token_base..token_base + max_patches * hidden];
+                    let valid = &valid_bytes[b * max_patches..(b + 1) * max_patches];
+                    pack_attention_keys_u8(
+                        k_batch,
+                        hidden,
+                        head * head_dim,
+                        head_dim,
+                        max_patches,
+                        Some(valid),
+                        packed_key_panels,
+                        kd,
+                        ks,
+                        false,
+                    );
+                    pack_attention_values_i8(
+                        v_batch,
+                        hidden,
+                        head * head_dim,
+                        head_dim,
+                        max_patches,
+                        Some(valid),
+                        value_blocks,
+                        vd,
+                        vs,
+                        false,
+                    );
+                };
+                if crate::runtime::threads() > 1 && head_instances > 1 {
+                    crate::runtime::install(|| {
+                        shared_k_u8
+                            .par_chunks_mut(key_bytes_per_head)
+                            .zip(shared_k_scales.par_chunks_mut(packed_key_panels))
+                            .zip(shared_v_i8.par_chunks_mut(v_bytes_per_head))
+                            .zip(shared_v_scales.par_chunks_mut(v_scales_per_head))
+                            .enumerate()
+                            .for_each(|(instance, (((kd, ks), vd), vs))| {
+                                pack_instance(instance, kd, ks, vd, vs);
+                            });
+                    });
+                } else {
+                    for instance in 0..head_instances {
+                        pack_instance(
+                            instance,
+                            &mut shared_k_u8[instance * key_bytes_per_head
+                                ..(instance + 1) * key_bytes_per_head],
+                            &mut shared_k_scales
+                                [instance * packed_key_panels..(instance + 1) * packed_key_panels],
+                            &mut shared_v_i8
+                                [instance * v_bytes_per_head..(instance + 1) * v_bytes_per_head],
+                            &mut shared_v_scales
+                                [instance * v_scales_per_head..(instance + 1) * v_scales_per_head],
+                        );
                     }
-                    if int8_attention && workspace.packed_keys_u8.len() < u8_keys_len {
-                        workspace.packed_keys_u8.resize(u8_keys_len, 128);
-                    }
-                    if int8_attention && workspace.packed_key_scales.len() < packed_key_panels {
-                        workspace.packed_key_scales.resize(packed_key_panels, 0.0);
-                    }
-                    if int8_attention && workspace.packed_values_i8.len() < u8_values_len {
-                        workspace.packed_values_i8.resize(u8_values_len, 0);
-                    }
-                    if int8_attention && workspace.packed_value_scales.len() < value_scales_len {
-                        workspace.packed_value_scales.resize(value_scales_len, 0.0);
-                    }
-                    if !int8_attention && workspace.packed_values.len() < values_len {
-                        workspace.packed_values.resize(values_len, 0.0);
-                    }
-                    if workspace.scratch.len() < scratch_len {
-                        workspace.scratch.resize(scratch_len, 0.0);
-                    }
-                    let packed_keys = if int8_attention {
-                        &mut workspace.packed_keys[..0]
-                    } else {
-                        &mut workspace.packed_keys[..keys_len]
-                    };
-                    let packed_keys_u8 = if int8_attention {
-                        &mut workspace.packed_keys_u8[..u8_keys_len]
-                    } else {
-                        &mut workspace.packed_keys_u8[..0]
-                    };
-                    let packed_key_scales = if int8_attention {
-                        &mut workspace.packed_key_scales[..packed_key_panels]
-                    } else {
-                        &mut workspace.packed_key_scales[..0]
-                    };
-                    let packed_values = if int8_attention {
-                        &mut workspace.packed_values[..0]
-                    } else {
-                        &mut workspace.packed_values[..values_len]
-                    };
-                    let packed_values_i8 = if int8_attention {
-                        &mut workspace.packed_values_i8[..u8_values_len]
-                    } else {
-                        &mut workspace.packed_values_i8[..0]
-                    };
-                    let packed_value_scales = if int8_attention {
-                        &mut workspace.packed_value_scales[..value_scales_len]
-                    } else {
-                        &mut workspace.packed_value_scales[..0]
-                    };
-                    let scratch = &mut workspace.scratch[..scratch_len];
-                    let int8_scratch = &mut workspace.int8;
-                    for b in 0..batch {
-                        let valid_base = b * max_patches;
-                        let k_batch = &k[valid_base * hidden..(valid_base + max_patches) * hidden];
-                        let v_batch = &v[valid_base * hidden..(valid_base + max_patches) * hidden];
-                        let q_batch = &q[valid_base * hidden..(valid_base + max_patches) * hidden];
-                        let valid = &valid_bytes[valid_base..valid_base + max_patches];
-                        if int8_attention {
-                            pack_attention_keys_u8(
-                                k_batch,
-                                hidden,
-                                head_offset,
-                                head_dim,
-                                max_patches,
-                                Some(valid),
-                                packed_key_panels,
-                                packed_keys_u8,
-                                packed_key_scales,
-                                false,
-                            );
-                        } else {
-                            pack_attention_keys(
-                                k_batch,
-                                hidden,
-                                head_offset,
-                                head_dim,
-                                max_patches,
-                                packed_key_cols,
-                                packed_keys,
-                            );
-                        }
-                        if int8_attention {
-                            pack_attention_values_i8(
-                                v_batch,
-                                hidden,
-                                head_offset,
-                                head_dim,
-                                max_patches,
-                                Some(valid),
-                                value_blocks,
-                                packed_values_i8,
-                                packed_value_scales,
-                                false,
-                            );
-                        } else {
-                            pack_attention_values(
-                                v_batch,
-                                hidden,
-                                head_offset,
-                                head_dim,
-                                max_patches,
-                                packed_values,
-                            );
-                        }
-                        let prepacked = if int8_attention {
-                            PrepackedKeys::Int8(Int8PackedKeys {
-                                data: packed_keys_u8,
-                                scales: packed_key_scales,
-                                panels: packed_key_panels,
-                            })
-                        } else {
-                            PrepackedKeys::Fp32 {
-                                data: packed_keys,
-                                stride: packed_key_cols,
-                            }
-                        };
-                        let prepacked_values = if int8_attention {
-                            Some(Int8PackedValues {
-                                data: packed_values_i8,
-                                scales: packed_value_scales,
-                                padded_head_dim,
-                                blocks: value_blocks,
-                            })
-                        } else {
-                            None
-                        };
-                        let (v_arg, v_stride_arg, v_head_offset_arg) = if int8_attention {
-                            (v_batch, hidden, head_offset)
-                        } else {
-                            (&packed_values[..], head_dim, 0)
-                        };
+                }
+
+                vision_jobs.clear();
+                for batch_index in 0..batch {
+                    for head in 0..heads {
                         let mut qb = 0usize;
                         while qb < max_patches {
                             let qcount = (max_patches - qb).min(QUERY_BLOCK);
-                            attention_online_packed(
-                                &q_batch[qb * hidden..],
-                                hidden,
-                                head_offset,
-                                k_batch,
-                                hidden,
-                                head_offset,
-                                prepacked,
-                                prepacked_values,
-                                v_arg,
-                                v_stride_arg,
-                                v_head_offset_arg,
-                                head_dim,
+                            vision_jobs.push(VisionAttentionJob {
+                                batch_index,
+                                head,
+                                qb,
                                 qcount,
-                                max_patches,
-                                1.0,
-                                AttentionMask {
-                                    valid: Some(valid),
-                                    q_positions: None,
-                                    k_positions: None,
-                                    window: None,
-                                    int8_qk: int8_attention,
-                                },
-                                &mut head_out[(valid_base + qb) * head_dim
-                                    ..(valid_base + max_patches) * head_dim],
-                                head_dim,
-                                0,
-                                scratch,
-                                int8_scratch,
-                            );
+                            });
                             qb += qcount;
                         }
                     }
-                });
-            };
-            let head_chunk_len = total_tokens * head_dim;
-            if crate::runtime::threads() > 1 && total_tokens >= 32 && heads >= 2 {
-                crate::runtime::install(|| {
-                    attn_head_out
-                        .par_chunks_mut(head_chunk_len)
-                        .enumerate()
-                        .for_each(|(head, head_out)| process_head(head, head_out));
-                });
+                }
+                let out_ptr = attn_head_out.as_mut_ptr() as usize;
+                let process_job = |job: &VisionAttentionJob| {
+                    let instance = job.batch_index * heads + job.head;
+                    let k_data = &shared_k_u8
+                        [instance * key_bytes_per_head..(instance + 1) * key_bytes_per_head];
+                    let k_scales = &shared_k_scales
+                        [instance * packed_key_panels..(instance + 1) * packed_key_panels];
+                    let v_data = &shared_v_i8
+                        [instance * v_bytes_per_head..(instance + 1) * v_bytes_per_head];
+                    let v_scales = &shared_v_scales
+                        [instance * v_scales_per_head..(instance + 1) * v_scales_per_head];
+                    let b = job.batch_index;
+                    let head = job.head;
+                    let token_base = b * max_patches;
+                    let q_batch = &q[token_base * hidden..(token_base + max_patches) * hidden];
+                    let k_batch = &k[token_base * hidden..(token_base + max_patches) * hidden];
+                    let v_batch = &v[token_base * hidden..(token_base + max_patches) * hidden];
+                    let valid = &valid_bytes[b * max_patches..(b + 1) * max_patches];
+                    let out_start = (head * total_tokens + b * max_patches + job.qb) * head_dim;
+                    let out_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (out_ptr as *mut f32).add(out_start),
+                            job.qcount * head_dim,
+                        )
+                    };
+                    with_attention_workspace(|workspace| {
+                        let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
+                        if workspace.scratch.len() < scratch_len {
+                            workspace.scratch.resize(scratch_len, 0.0);
+                        }
+                        let scratch = &mut workspace.scratch[..scratch_len];
+                        attention_online_packed(
+                            &q_batch[job.qb * hidden..],
+                            hidden,
+                            head * head_dim,
+                            k_batch,
+                            hidden,
+                            head * head_dim,
+                            PrepackedKeys::Int8(Int8PackedKeys {
+                                data: k_data,
+                                scales: k_scales,
+                                panels: packed_key_panels,
+                            }),
+                            Some(Int8PackedValues {
+                                data: v_data,
+                                scales: v_scales,
+                                padded_head_dim,
+                                blocks: value_blocks,
+                            }),
+                            v_batch,
+                            hidden,
+                            head * head_dim,
+                            head_dim,
+                            job.qcount,
+                            max_patches,
+                            1.0,
+                            AttentionMask {
+                                valid: Some(valid),
+                                q_positions: None,
+                                k_positions: None,
+                                window: None,
+                                int8_qk: true,
+                            },
+                            out_slice,
+                            head_dim,
+                            0,
+                            scratch,
+                            &mut workspace.int8,
+                        );
+                    });
+                };
+                if crate::runtime::threads() > 1 && vision_jobs.len() > 1 {
+                    crate::runtime::install(|| {
+                        vision_jobs.par_iter().for_each(process_job);
+                    });
+                } else {
+                    for job in &vision_jobs {
+                        process_job(job);
+                    }
+                }
             } else {
-                for (head, head_out) in attn_head_out.chunks_exact_mut(head_chunk_len).enumerate() {
-                    process_head(head, head_out);
+                let process_head = |head: usize, head_out: &mut [f32]| {
+                    head_out.fill(0.0);
+                    let head_offset = head * head_dim;
+                    with_attention_workspace(|workspace| {
+                        let keys_len = head_dim * packed_key_cols;
+                        let values_len = max_patches * head_dim;
+                        let u8_keys_len = packed_key_panels * head_dim * 16;
+                        let u8_values_len = value_blocks * 32 * padded_head_dim;
+                        let value_scales_len = value_blocks * padded_head_dim;
+                        let scratch_len = attention_scratch_len(QUERY_BLOCK, head_dim);
+                        if !int8_attention && workspace.packed_keys.len() < keys_len {
+                            workspace.packed_keys.resize(keys_len, 0.0);
+                        }
+                        if int8_attention && workspace.packed_keys_u8.len() < u8_keys_len {
+                            workspace.packed_keys_u8.resize(u8_keys_len, 128);
+                        }
+                        if int8_attention && workspace.packed_key_scales.len() < packed_key_panels {
+                            workspace.packed_key_scales.resize(packed_key_panels, 0.0);
+                        }
+                        if int8_attention && workspace.packed_values_i8.len() < u8_values_len {
+                            workspace.packed_values_i8.resize(u8_values_len, 0);
+                        }
+                        if int8_attention && workspace.packed_value_scales.len() < value_scales_len
+                        {
+                            workspace.packed_value_scales.resize(value_scales_len, 0.0);
+                        }
+                        if !int8_attention && workspace.packed_values.len() < values_len {
+                            workspace.packed_values.resize(values_len, 0.0);
+                        }
+                        if workspace.scratch.len() < scratch_len {
+                            workspace.scratch.resize(scratch_len, 0.0);
+                        }
+                        let packed_keys = if int8_attention {
+                            &mut workspace.packed_keys[..0]
+                        } else {
+                            &mut workspace.packed_keys[..keys_len]
+                        };
+                        let packed_keys_u8 = if int8_attention {
+                            &mut workspace.packed_keys_u8[..u8_keys_len]
+                        } else {
+                            &mut workspace.packed_keys_u8[..0]
+                        };
+                        let packed_key_scales = if int8_attention {
+                            &mut workspace.packed_key_scales[..packed_key_panels]
+                        } else {
+                            &mut workspace.packed_key_scales[..0]
+                        };
+                        let packed_values = if int8_attention {
+                            &mut workspace.packed_values[..0]
+                        } else {
+                            &mut workspace.packed_values[..values_len]
+                        };
+                        let packed_values_i8 = if int8_attention {
+                            &mut workspace.packed_values_i8[..u8_values_len]
+                        } else {
+                            &mut workspace.packed_values_i8[..0]
+                        };
+                        let packed_value_scales = if int8_attention {
+                            &mut workspace.packed_value_scales[..value_scales_len]
+                        } else {
+                            &mut workspace.packed_value_scales[..0]
+                        };
+                        let scratch = &mut workspace.scratch[..scratch_len];
+                        let int8_scratch = &mut workspace.int8;
+                        for b in 0..batch {
+                            let valid_base = b * max_patches;
+                            let k_batch =
+                                &k[valid_base * hidden..(valid_base + max_patches) * hidden];
+                            let v_batch =
+                                &v[valid_base * hidden..(valid_base + max_patches) * hidden];
+                            let q_batch =
+                                &q[valid_base * hidden..(valid_base + max_patches) * hidden];
+                            let valid = &valid_bytes[valid_base..valid_base + max_patches];
+                            if int8_attention {
+                                pack_attention_keys_u8(
+                                    k_batch,
+                                    hidden,
+                                    head_offset,
+                                    head_dim,
+                                    max_patches,
+                                    Some(valid),
+                                    packed_key_panels,
+                                    packed_keys_u8,
+                                    packed_key_scales,
+                                    false,
+                                );
+                            } else {
+                                pack_attention_keys(
+                                    k_batch,
+                                    hidden,
+                                    head_offset,
+                                    head_dim,
+                                    max_patches,
+                                    packed_key_cols,
+                                    packed_keys,
+                                );
+                            }
+                            if int8_attention {
+                                pack_attention_values_i8(
+                                    v_batch,
+                                    hidden,
+                                    head_offset,
+                                    head_dim,
+                                    max_patches,
+                                    Some(valid),
+                                    value_blocks,
+                                    packed_values_i8,
+                                    packed_value_scales,
+                                    false,
+                                );
+                            } else {
+                                pack_attention_values(
+                                    v_batch,
+                                    hidden,
+                                    head_offset,
+                                    head_dim,
+                                    max_patches,
+                                    packed_values,
+                                );
+                            }
+                            let prepacked = if int8_attention {
+                                PrepackedKeys::Int8(Int8PackedKeys {
+                                    data: packed_keys_u8,
+                                    scales: packed_key_scales,
+                                    panels: packed_key_panels,
+                                })
+                            } else {
+                                PrepackedKeys::Fp32 {
+                                    data: packed_keys,
+                                    stride: packed_key_cols,
+                                }
+                            };
+                            let prepacked_values = if int8_attention {
+                                Some(Int8PackedValues {
+                                    data: packed_values_i8,
+                                    scales: packed_value_scales,
+                                    padded_head_dim,
+                                    blocks: value_blocks,
+                                })
+                            } else {
+                                None
+                            };
+                            let (v_arg, v_stride_arg, v_head_offset_arg) = if int8_attention {
+                                (v_batch, hidden, head_offset)
+                            } else {
+                                (&packed_values[..], head_dim, 0)
+                            };
+                            let mut qb = 0usize;
+                            while qb < max_patches {
+                                let qcount = (max_patches - qb).min(QUERY_BLOCK);
+                                attention_online_packed(
+                                    &q_batch[qb * hidden..],
+                                    hidden,
+                                    head_offset,
+                                    k_batch,
+                                    hidden,
+                                    head_offset,
+                                    prepacked,
+                                    prepacked_values,
+                                    v_arg,
+                                    v_stride_arg,
+                                    v_head_offset_arg,
+                                    head_dim,
+                                    qcount,
+                                    max_patches,
+                                    1.0,
+                                    AttentionMask {
+                                        valid: Some(valid),
+                                        q_positions: None,
+                                        k_positions: None,
+                                        window: None,
+                                        int8_qk: int8_attention,
+                                    },
+                                    &mut head_out[(valid_base + qb) * head_dim
+                                        ..(valid_base + max_patches) * head_dim],
+                                    head_dim,
+                                    0,
+                                    scratch,
+                                    int8_scratch,
+                                );
+                                qb += qcount;
+                            }
+                        }
+                    });
+                };
+                let head_chunk_len = total_tokens * head_dim;
+                if crate::runtime::threads() > 1 && total_tokens >= 32 && heads >= 2 {
+                    crate::runtime::install(|| {
+                        attn_head_out
+                            .par_chunks_mut(head_chunk_len)
+                            .enumerate()
+                            .for_each(|(head, head_out)| process_head(head, head_out));
+                    });
+                } else {
+                    for (head, head_out) in
+                        attn_head_out.chunks_exact_mut(head_chunk_len).enumerate()
+                    {
+                        process_head(head, head_out);
+                    }
                 }
             }
             scatter_heads_row_major(&attn_head_out, heads, total_tokens, head_dim, &mut attn);
