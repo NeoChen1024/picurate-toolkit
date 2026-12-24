@@ -13,6 +13,7 @@ import tempfile
 import time
 import zlib
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from picurate.common.images import standalone_items  # noqa: E402
+from picurate.dedupe.calibrate import VARIANTS, default_variants  # noqa: E402
 from picurate.dedupe.encoder import CLIPImageEncoder  # noqa: E402
 
 
@@ -73,11 +75,28 @@ def _connected_components(dist_mat: np.ndarray, threshold: float) -> tuple[set[t
     return pairs, groups
 
 
-def _jaccard(a: set[Any], b: set[Any]) -> float:
+def _jaccard(a: set[Any], b: set[Any]) -> float | None:
     if not a and not b:
-        return 1.0
+        return None
     union = len(a | b)
-    return len(a & b) / union if union else 1.0
+    return len(a & b) / union
+
+
+def _round_optional(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def _fmt_jaccard(value: float | None) -> str:
+    return "n/a (no pairs)" if value is None else f"{value:.4f}"
+
+
+def _format_threshold_line(t_key: str, tr: dict[str, Any]) -> str:
+    return (
+        f"    threshold <= {t_key:>4s}: pairs {tr['ref_pairs']} -> {tr['cand_pairs']} "
+        f"(jaccard={_fmt_jaccard(tr['pair_jaccard'])}), "
+        f"groups {tr['ref_groups']} -> {tr['cand_groups']} "
+        f"(jaccard={_fmt_jaccard(tr['group_jaccard'])})"
+    )
 
 
 def _compare_embeddings(
@@ -115,10 +134,10 @@ def _compare_embeddings(
         thresh_rows[f"{t:g}"] = {
             "ref_pairs": len(pa),
             "cand_pairs": len(pb),
-            "pair_jaccard": round(_jaccard(pa, pb), 4),
+            "pair_jaccard": _round_optional(_jaccard(pa, pb), 4),
             "ref_groups": len(ga),
             "cand_groups": len(gb),
-            "group_jaccard": round(_jaccard(set(ga), set(gb)), 4),
+            "group_jaccard": _round_optional(_jaccard(set(ga), set(gb)), 4),
         }
 
     return {
@@ -138,6 +157,143 @@ def _compare_embeddings(
         "min_cosine": round(float(np.min(cos)), 6),
         "thresholds": thresh_rows,
     }
+
+
+def _synthesize_variants(
+    pil_images: Sequence[PIL.Image.Image],
+    subset_indices: Sequence[int],
+    variants: Sequence[str],
+    out_dir: Path,
+) -> tuple[dict[str, list[Path]], list[Path]]:
+    """Synthesize lossy copies into ``out_dir`` using calibrate.VARIANTS and return per-variant and flat file lists."""
+    unknown = [v for v in variants if v not in VARIANTS]
+    if unknown:
+        raise ValueError(f"Unknown variants {unknown}; available: {', '.join(VARIANTS)}")
+    by_variant: dict[str, list[Path]] = {v: [] for v in variants}
+    flat_paths: list[Path] = []
+    for v in variants:
+        fn = VARIANTS[v]
+        for idx in subset_indices:
+            out_path = out_dir / f"{idx:05d}_{v}.png"
+            # Lossless PNG preserves the exact pixels produced by VARIANTS[v] so every backend sees identical inputs.
+            fn(pil_images[idx].convert("RGB")).save(out_path, format="PNG")
+            by_variant[v].append(out_path)
+            flat_paths.append(out_path)
+    return by_variant, flat_paths
+
+
+def _split_variant_embeddings(
+    vecs: np.ndarray,
+    variants: Sequence[str],
+    subset_count: int,
+) -> dict[str, np.ndarray]:
+    expected = len(variants) * subset_count
+    if vecs.shape[0] != expected:
+        raise ValueError(f"Expected {expected} variant embeddings, got {vecs.shape[0]}")
+    out: dict[str, np.ndarray] = {}
+    offset = 0
+    for v in variants:
+        out[v] = vecs[offset : offset + subset_count]
+        offset += subset_count
+    return out
+
+
+def _nearest_other_distances(embeddings: np.ndarray, subset_indices: Sequence[int]) -> np.ndarray:
+    """Raw Euclidean distance from each index in ``subset_indices`` to its closest different row in ``embeddings``."""
+    emb = np.asarray(embeddings, dtype=np.float64)
+    n = emb.shape[0]
+    if n < 2 or not subset_indices:
+        return np.empty(0, dtype=np.float64)
+    out = np.empty(len(subset_indices), dtype=np.float64)
+    for row_i, orig_idx in enumerate(subset_indices):
+        d = np.linalg.norm(emb - emb[orig_idx], axis=1)
+        d[orig_idx] = np.inf
+        out[row_i] = float(np.min(d))
+    return out
+
+
+def _evaluate_synthetic_backend(
+    orig_embeddings: np.ndarray,
+    subset_indices: Sequence[int],
+    variant_embeddings: dict[str, np.ndarray],
+    thresholds: Sequence[float],
+) -> dict[str, Any]:
+    """Measure original-to-copy distances, threshold recall, and nearest-different-image margin for one backend."""
+    orig_all = np.asarray(orig_embeddings, dtype=np.float64)
+    orig_sub = orig_all[list(subset_indices)]
+
+    nearest_other = _nearest_other_distances(orig_all, subset_indices)
+    if nearest_other.size > 0:
+        nearest_stats: dict[str, Any] | None = {
+            "n": int(nearest_other.size),
+            "min": round(float(np.min(nearest_other)), 5),
+            "p05": round(float(np.quantile(nearest_other, 0.05)), 5),
+            "median": round(float(np.median(nearest_other)), 5),
+            "p95": round(float(np.quantile(nearest_other, 0.95)), 5),
+            "max": round(float(np.max(nearest_other)), 5),
+            "below_threshold": {f"{t:g}": int(np.sum(nearest_other <= t)) for t in thresholds},
+        }
+    else:
+        nearest_stats = None
+
+    variant_stats: dict[str, Any] = {}
+    for v_name, copy_vecs in variant_embeddings.items():
+        copy = np.asarray(copy_vecs, dtype=np.float64)
+        if copy.shape != orig_sub.shape:
+            raise ValueError(f"Variant {v_name!r} shape {copy.shape} does not match subset originals {orig_sub.shape}")
+        dists = np.linalg.norm(orig_sub - copy, axis=1)
+        if dists.size > 0:
+            variant_stats[v_name] = {
+                "n": int(dists.size),
+                "median": round(float(np.median(dists)), 5),
+                "p95": round(float(np.quantile(dists, 0.95)), 5),
+                "max": round(float(np.max(dists)), 5),
+                "recall": {f"{t:g}": round(float(np.mean(dists <= t)), 4) for t in thresholds},
+            }
+        else:
+            variant_stats[v_name] = {
+                "n": 0,
+                "median": None,
+                "p95": None,
+                "max": None,
+                "recall": {f"{t:g}": None for t in thresholds},
+            }
+
+    return {
+        "nearest_other": nearest_stats,
+        "variants": variant_stats,
+    }
+
+
+def _format_synthetic_summary(synthetic_report: dict[str, Any]) -> list[str]:
+    lines = [
+        f"\n=== Synthetic Lossy-Copy Evaluation "
+        f"({synthetic_report['subset_count']} of {synthetic_report['sampled_count']} originals, "
+        f"Raw Euclidean ||u - v||_2) ==="
+    ]
+    for backend, data in synthetic_report["backends"].items():
+        lines.append(f"  {backend}:")
+        no = data["nearest_other"]
+        if no is None:
+            lines.append("    nearest_other: n/a (<2 originals)")
+        else:
+            below_str = ", ".join(f"<={k}:{v}/{no['n']}" for k, v in no["below_threshold"].items())
+            lines.append(
+                f"    {'nearest_other':13s} (n={no['n']}): "
+                f"min={no['min']:.4f}  p05={no['p05']:.4f}  median={no['median']:.4f}  "
+                f"p95={no['p95']:.4f}  max={no['max']:.4f}  below={{{below_str}}}"
+            )
+        for v_name, vs in data["variants"].items():
+            if vs["n"] == 0:
+                lines.append(f"    {v_name:13s} (n=0): n/a")
+            else:
+                rec_str = ", ".join(f"<={k}:{r:.4f}" for k, r in vs["recall"].items())
+                lines.append(
+                    f"    {v_name:13s} (n={vs['n']}): "
+                    f"median={vs['median']:.4f}  p95={vs['p95']:.4f}  max={vs['max']:.4f}  "
+                    f"recall={{{rec_str}}}"
+                )
+    return lines
 
 
 def _sample_stratified(
@@ -227,10 +383,25 @@ def main() -> None:
     parser.add_argument("--fp32-siglip2-dir", type=Path, default=NATIVE_ROOT / "models" / "siglip2")
     parser.add_argument("--int8-siglip2-dir", type=Path, default=NATIVE_ROOT / "models" / "siglip2-int8")
     parser.add_argument("--thresholds", default="0.1,0.5,1.5")
+    parser.add_argument(
+        "--synthetic-samples",
+        type=int,
+        default=32,
+        help="Subset of sampled images to synthesize lossy copies for (0 disables)",
+    )
+    parser.add_argument(
+        "--variants",
+        default=",".join(default_variants),
+        help=f"Comma-separated variants from calibrate.VARIANTS ({', '.join(VARIANTS)})",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
     thresholds = [float(x) for x in args.thresholds.split(",") if x.strip()]
+    variants = [x.strip() for x in args.variants.split(",") if x.strip()]
+    unknown_variants = [v for v in variants if v not in VARIANTS]
+    if unknown_variants:
+        raise SystemExit(f"unknown variants {unknown_variants}; available: {', '.join(VARIANTS)}")
 
     # 1. Quick synthetic verification of multi-format + corrupt-CRC PNG tolerance in picurate-cpu!
     with tempfile.TemporaryDirectory() as td:
@@ -280,27 +451,84 @@ def main() -> None:
     import torch
 
     py_dev = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"[shadow] encoding {len(valid_paths)} images with Python FP32 on {py_dev}...", flush=True)
-    enc_fp32 = CLIPImageEncoder(device=py_dev, dtype="fp32", seq_len=args.seq_len)
-    py_fp32_chunks = [enc_fp32.encode_pil_images(pil_images[s : s + 16]) for s in range(0, len(pil_images), 16)]
-    py_fp32 = np.vstack(py_fp32_chunks)
-    enc_fp32.close()
 
-    py_fp16: np.ndarray | None = None
-    if py_dev == "cuda":
-        print(f"[shadow] encoding {len(valid_paths)} images with Python CUDA FP16 (production dedupe baseline)...", flush=True)
-        enc_fp16 = CLIPImageEncoder(device="cuda", dtype="fp16", seq_len=args.seq_len)
-        py_fp16 = np.vstack([enc_fp16.encode_pil_images(pil_images[s : s + 16]) for s in range(0, len(pil_images), 16)])
-        enc_fp16.close()
-    pil_images.clear()
+    subset_count = min(max(0, args.synthetic_samples), len(valid_paths)) if variants else 0
+    subset_indices = sorted(random.Random(args.seed).sample(range(len(valid_paths)), subset_count)) if subset_count else []
 
-    print(f"[shadow] encoding {len(valid_paths)} images with Rust picurate-cpu FP32 (isa={args.isa})...", flush=True)
-    rust_fp32, t_rfp32 = _run_native_encode(args.binary, args.fp32_siglip2_dir, valid_paths, args.seq_len, args.threads, args.isa)
-    print(f"[shadow] Rust FP32 finished in {t_rfp32:.2f}s ({len(valid_paths) / max(t_rfp32, 1e-9):.2f} img/s)", flush=True)
+    with tempfile.TemporaryDirectory(prefix="picurate-shadow-variants-") as synth_td:
+        flat_variant_paths: list[Path] = []
+        variant_pil_images: list[PIL.Image.Image] = []
+        if subset_indices:
+            t_syn = time.perf_counter()
+            _, flat_variant_paths = _synthesize_variants(pil_images, subset_indices, variants, Path(synth_td))
+            for p in flat_variant_paths:
+                with PIL.Image.open(p) as im:
+                    im.load()
+                    variant_pil_images.append(im.convert("RGB"))
+            print(
+                f"[shadow] synthesized {len(flat_variant_paths)} lossy copies "
+                f"({len(subset_indices)} originals x {variants}) in temp dir in {time.perf_counter() - t_syn:.2f}s",
+                flush=True,
+            )
 
-    print(f"[shadow] encoding {len(valid_paths)} images with Rust picurate-cpu W8A8 INT8 (isa={args.isa})...", flush=True)
-    rust_int8, t_rint8 = _run_native_encode(args.binary, args.int8_siglip2_dir, valid_paths, args.seq_len, args.threads, args.isa)
-    print(f"[shadow] Rust W8A8 finished in {t_rint8:.2f}s ({len(valid_paths) / max(t_rint8, 1e-9):.2f} img/s)", flush=True)
+        print(f"[shadow] encoding {len(valid_paths)} images with Python FP32 on {py_dev}...", flush=True)
+        enc_fp32 = CLIPImageEncoder(device=py_dev, dtype="fp32", seq_len=args.seq_len)
+        py_fp32 = np.vstack([enc_fp32.encode_pil_images(pil_images[s : s + 16]) for s in range(0, len(pil_images), 16)])
+        py_fp32_var: np.ndarray | None = None
+        if variant_pil_images:
+            py_fp32_var = np.vstack(
+                [enc_fp32.encode_pil_images(variant_pil_images[s : s + 16]) for s in range(0, len(variant_pil_images), 16)]
+            )
+        enc_fp32.close()
+
+        py_fp16: np.ndarray | None = None
+        py_fp16_var: np.ndarray | None = None
+        if py_dev == "cuda":
+            print(
+                f"[shadow] encoding {len(valid_paths)} images with Python CUDA FP16 (production dedupe baseline)...",
+                flush=True,
+            )
+            enc_fp16 = CLIPImageEncoder(device="cuda", dtype="fp16", seq_len=args.seq_len)
+            py_fp16 = np.vstack([enc_fp16.encode_pil_images(pil_images[s : s + 16]) for s in range(0, len(pil_images), 16)])
+            if variant_pil_images:
+                py_fp16_var = np.vstack(
+                    [enc_fp16.encode_pil_images(variant_pil_images[s : s + 16]) for s in range(0, len(variant_pil_images), 16)]
+                )
+            enc_fp16.close()
+        pil_images.clear()
+        variant_pil_images.clear()
+
+        print(f"[shadow] encoding {len(valid_paths)} images with Rust picurate-cpu FP32 (isa={args.isa})...", flush=True)
+        rust_fp32, t_rfp32 = _run_native_encode(
+            args.binary, args.fp32_siglip2_dir, valid_paths, args.seq_len, args.threads, args.isa
+        )
+        print(f"[shadow] Rust FP32 finished in {t_rfp32:.2f}s ({len(valid_paths) / max(t_rfp32, 1e-9):.2f} img/s)", flush=True)
+        rust_fp32_var: np.ndarray | None = None
+        if flat_variant_paths:
+            rust_fp32_var, t_rfp32_var = _run_native_encode(
+                args.binary, args.fp32_siglip2_dir, flat_variant_paths, args.seq_len, args.threads, args.isa
+            )
+            print(
+                f"[shadow] Rust FP32 synthetic copies finished in {t_rfp32_var:.2f}s "
+                f"({len(flat_variant_paths) / max(t_rfp32_var, 1e-9):.2f} img/s)",
+                flush=True,
+            )
+
+        print(f"[shadow] encoding {len(valid_paths)} images with Rust picurate-cpu W8A8 INT8 (isa={args.isa})...", flush=True)
+        rust_int8, t_rint8 = _run_native_encode(
+            args.binary, args.int8_siglip2_dir, valid_paths, args.seq_len, args.threads, args.isa
+        )
+        print(f"[shadow] Rust W8A8 finished in {t_rint8:.2f}s ({len(valid_paths) / max(t_rint8, 1e-9):.2f} img/s)", flush=True)
+        rust_int8_var: np.ndarray | None = None
+        if flat_variant_paths:
+            rust_int8_var, t_rint8_var = _run_native_encode(
+                args.binary, args.int8_siglip2_dir, flat_variant_paths, args.seq_len, args.threads, args.isa
+            )
+            print(
+                f"[shadow] Rust W8A8 synthetic copies finished in {t_rint8_var:.2f}s "
+                f"({len(flat_variant_paths) / max(t_rint8_var, 1e-9):.2f} img/s)",
+                flush=True,
+            )
 
     comparisons: dict[str, Any] = {}
     if py_fp16 is not None:
@@ -308,6 +536,27 @@ def main() -> None:
     comparisons["rust_fp32_vs_py_fp32"] = _compare_embeddings(py_fp32, rust_fp32, thresholds)
     comparisons["rust_w8a8_vs_py_fp32"] = _compare_embeddings(py_fp32, rust_int8, thresholds)
     comparisons["rust_w8a8_vs_rust_fp32"] = _compare_embeddings(rust_fp32, rust_int8, thresholds)
+
+    synthetic_report: dict[str, Any] | None = None
+    if subset_indices:
+        backend_inputs: list[tuple[str, np.ndarray, np.ndarray]] = [("py_fp32", py_fp32, py_fp32_var)]
+        if py_fp16 is not None and py_fp16_var is not None:
+            backend_inputs.append(("py_cuda_fp16", py_fp16, py_fp16_var))
+        assert rust_fp32_var is not None and rust_int8_var is not None
+        backend_inputs.append(("rust_fp32", rust_fp32, rust_fp32_var))
+        backend_inputs.append(("rust_w8a8", rust_int8, rust_int8_var))
+
+        synthetic_backends: dict[str, Any] = {}
+        for backend_name, orig_vecs, var_vecs in backend_inputs:
+            by_var = _split_variant_embeddings(var_vecs, variants, len(subset_indices))
+            synthetic_backends[backend_name] = _evaluate_synthetic_backend(orig_vecs, subset_indices, by_var, thresholds)
+        synthetic_report = {
+            "sampled_count": len(valid_paths),
+            "subset_count": len(subset_indices),
+            "variants": variants,
+            "thresholds": thresholds,
+            "backends": synthetic_backends,
+        }
 
     print("\n=== Shadow Comparison Summary (Unnormalized Raw Vectors, Euclidean ||u - v||_2) ===", flush=True)
     for name, row in comparisons.items():
@@ -320,13 +569,13 @@ def main() -> None:
             flush=True,
         )
         for t_key, tr in row["thresholds"].items():
-            print(
-                f"    threshold <= {t_key:>4s}: pairs {tr['ref_pairs']} -> {tr['cand_pairs']} (jaccard={tr['pair_jaccard']:.4f}), "
-                f"groups {tr['ref_groups']} -> {tr['cand_groups']} (jaccard={tr['group_jaccard']:.4f})",
-                flush=True,
-            )
+            print(_format_threshold_line(t_key, tr), flush=True)
 
-    report = {
+    if synthetic_report is not None:
+        for line in _format_synthetic_summary(synthetic_report):
+            print(line, flush=True)
+
+    report: dict[str, Any] = {
         "library_extension_counts": lib_ext_counts,
         "sampled_count": len(valid_paths),
         "sampled_extension_counts": sample_ext_counts,
@@ -335,6 +584,8 @@ def main() -> None:
         "rust_w8a8_seconds": round(t_rint8, 3),
         "comparisons": comparisons,
     }
+    if synthetic_report is not None:
+        report["synthetic_pairs"] = synthetic_report
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
