@@ -71,10 +71,10 @@ how they should feed each other.
 - Use the repository-root `.venv`, managed by uv: `uv pip install --python .venv/bin/python -e '.[gui,dev]'`.
   Never fall back to the system Python or create other environments.
 - Format with `.venv/bin/isort src tests && .venv/bin/black src tests`; the whole tree is kept formatted.
-- Do not add or expand automated tests unless the user asks for them. The suite covers only contracts whose breakage
-  would go unnoticed: which files get moved, database binding, resume after interruption, numerical exactness, caption
-  layouts that must match other tools, and project files and export transactions. Remove tests that only restate
-  option validation or widget details. Run it with
+- Automated tests guard contracts whose breakage would go unnoticed or corrupt user data: which files move or stay
+  put, database and precision bindings, resume and trash reconciliation after interruption, numerical and Python/Rust
+  parity, caption layouts that must match other tools, and project files and export transactions. Avoid low-signal
+  tests that merely restate option schemas or widget internals. Run the suite with
   `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests`.
 - Validate changes on real images and inspect the actual output (moved files, captions, database rows). A round trip
   through the same code is not independent evidence. Report what was actually checked.

@@ -11,16 +11,20 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import logging
 import os
 import socket
 import threading
 import time
 import urllib.parse
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 SIGLIP_API_MODEL = "siglip2-so400m-patch16-naflex"
 GEMMA_API_MODEL = "embeddinggemma-2"
@@ -127,6 +131,44 @@ class TaggerDaemonInfo:
     num_classes: int
 
 
+@dataclass(frozen=True, slots=True)
+class DaemonLimits:
+    max_body_bytes: int = 256 * 1024 * 1024
+    max_samples_per_request: int = 64
+    max_queued_bytes: int = 256 * 1024 * 1024
+    max_image_pixels: int = 64_000_000
+    max_queue_depth: int = 256
+
+
+def _iter_bounded_slices(
+    items: Sequence[_T],
+    raw_bytes_fn: Callable[[_T], int],
+    *,
+    max_samples: int,
+    max_raw_bytes: int,
+) -> Iterator[Sequence[_T]]:
+    """Split ``items`` into non-empty slices bounded by both sample count and estimated raw payload bytes."""
+    n = len(items)
+    idx = 0
+    sample_cap = max(1, max_samples)
+    byte_cap = max(1, max_raw_bytes)
+    while idx < n:
+        end = idx + 1
+        acc_bytes = raw_bytes_fn(items[idx])
+        while end < n and (end - idx) < sample_cap:
+            next_bytes = raw_bytes_fn(items[end])
+            if acc_bytes + next_bytes > byte_cap:
+                break
+            acc_bytes += next_bytes
+            end += 1
+        yield items[idx:end]
+        idx = end
+
+
+def _is_timeout_error(exc: NativeDaemonError) -> bool:
+    return exc.status == 504 or exc.code in ("request_timeout", "client_timeout")
+
+
 class NativeDaemonClient:
     """Thread-safe HTTP/UDS client for ``picurate-cpu serve``."""
 
@@ -135,14 +177,19 @@ class NativeDaemonClient:
         endpoint: str,
         *,
         timeout: float = 120.0,
-        max_retries: int = 8,
+        max_retries: int = 200,
+        max_retry_duration: float = 300.0,
         max_request_samples: int = 32,
     ):
         self.parsed = parse_endpoint(endpoint)
         self.endpoint = self.parsed.display
         self.timeout = timeout
-        self.max_retries = max_retries
+        self.max_retries = max(0, max_retries)
+        self.max_retry_duration = max(0.0, float(max_retry_duration))
         self.max_request_samples = max(1, max_request_samples)
+        self.limits = DaemonLimits()
+        self._limits_known = False
+        self._tagger_sample_bytes = 1008 * 1008 * 3
         self._local = threading.local()
 
     def _new_connection(self) -> http.client.HTTPConnection:
@@ -175,28 +222,70 @@ class NativeDaemonClient:
     def _request_json(self, method: str, route: str, payload: dict[str, Any] | None = None) -> Any:
         path = f"{self.parsed.base_path}{route}"
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if body is not None and self._limits_known and len(body) > self.limits.max_body_bytes:
+            raise NativeDaemonError(
+                f"picurate-cpu daemon ({self.endpoint}) error (HTTP 413): request body ({len(body)} bytes) "
+                f"exceeds server max_body_bytes ({self.limits.max_body_bytes})",
+                status=413,
+                code="payload_too_large",
+            )
         headers = {"Accept": "application/json", "Connection": "keep-alive"}
         if body is not None:
             headers["Content-Type"] = "application/json"
 
         attempt = 0
         reconnected = False
+        retry_deadline = time.monotonic() + self.max_retry_duration
+        last_warn_at = 0.0
         while True:
+            was_reused = getattr(self._local, "conn", None) is not None
             conn = self._get_connection()
             try:
-                conn.request(method, path, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-                status = resp.status
-                retry_after = resp.getheader("Retry-After")
+                try:
+                    conn.request(method, path, body=body, headers=headers)
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    # If the daemon rejected an oversized request early (HTTP 413/429/503) while we were still
+                    # writing the request body, drain its buffered HTTP response before closing the socket.
+                    early_resp = None
+                    early_raw = b""
+                    try:
+                        early_resp = conn.getresponse()
+                        early_raw = early_resp.read()
+                    except Exception:  # noqa: BLE001
+                        early_resp = None
+                    self._drop_connection()
+                    if early_resp is not None:
+                        status = early_resp.status
+                        retry_after = early_resp.getheader("Retry-After")
+                        raw = early_raw
+                    elif was_reused and not reconnected:
+                        reconnected = True
+                        continue
+                    else:
+                        raise NativeDaemonError(f"Cannot reach picurate-cpu daemon at {self.endpoint}: {exc}") from exc
+                else:
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    status = resp.status
+                    retry_after = resp.getheader("Retry-After")
+            except NativeDaemonError:
+                raise
+            except (TimeoutError, socket.timeout) as exc:
+                self._drop_connection()
+                raise NativeDaemonError(
+                    f"Timed out waiting for picurate-cpu daemon at {self.endpoint}: {exc}",
+                    status=None,
+                    code="client_timeout",
+                ) from exc
             except (
                 OSError,
                 http.client.RemoteDisconnected,
                 http.client.CannotSendRequest,
                 http.client.ResponseNotReady,
+                http.client.BadStatusLine,
             ) as exc:
                 self._drop_connection()
-                if not reconnected:
+                if was_reused and not reconnected:
                     reconnected = True
                     continue
                 raise NativeDaemonError(f"Cannot reach picurate-cpu daemon at {self.endpoint}: {exc}") from exc
@@ -205,8 +294,10 @@ class NativeDaemonClient:
             try:
                 parsed = json.loads(raw.decode("utf-8")) if raw else {}
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                preview = raw[:200].decode("utf-8", errors="replace").strip()
+                detail = f": {preview}" if preview else ""
                 raise NativeDaemonError(
-                    f"Invalid JSON from picurate-cpu daemon at {self.endpoint} (HTTP {status})",
+                    f"Invalid JSON from picurate-cpu daemon at {self.endpoint} (HTTP {status}){detail}",
                     status=status,
                 ) from exc
 
@@ -217,16 +308,37 @@ class NativeDaemonClient:
             msg = err.get("message") if isinstance(err, dict) else f"HTTP {status}"
             code = err.get("code") if isinstance(err, dict) else None
 
-            if status == 429 and attempt < self.max_retries:
-                attempt += 1
-                try:
-                    base_wait = float(retry_after) if retry_after is not None else 0.1
-                except ValueError:
-                    base_wait = 0.1
-                # Short sub-second backoff first so tight local pipelines refill smoothly without 1s stalls.
-                wait_s = min(max(0.05 * (1.6 ** (attempt - 1)), 0.02), max(base_wait, 2.0))
-                time.sleep(wait_s)
-                continue
+            if status in (429, 503) and attempt < self.max_retries:
+                now = time.monotonic()
+                remaining = retry_deadline - now
+                if attempt == 0 or remaining > 0:
+                    attempt += 1
+                    default_wait = 0.1 if status == 429 else 1.0
+                    try:
+                        base_wait = float(retry_after) if retry_after is not None else default_wait
+                    except ValueError:
+                        base_wait = default_wait
+                    if status == 429:
+                        # Short sub-second backoff first so tight local pipelines refill smoothly without 1s stalls.
+                        wait_s = min(max(0.05 * (1.5 ** min(attempt - 1, 10)), 0.02), max(base_wait, 2.0))
+                    else:
+                        wait_s = min(max(base_wait, 0.5 * (1.5 ** min(attempt - 1, 8))), 5.0)
+                    if remaining > 0:
+                        wait_s = min(wait_s, remaining)
+                    else:
+                        wait_s = min(wait_s, 0.25)
+                    if attempt == 1 or (now - last_warn_at) >= 10.0:
+                        last_warn_at = now
+                        logger.info(
+                            "picurate-cpu daemon at %s returned HTTP %d (%s); backing off %.2fs (attempt %d)",
+                            self.endpoint,
+                            status,
+                            code or msg,
+                            wait_s,
+                            attempt,
+                        )
+                    time.sleep(wait_s)
+                    continue
 
             raise NativeDaemonError(
                 f"picurate-cpu daemon ({self.endpoint}) error (HTTP {status}): {msg}",
@@ -234,8 +346,30 @@ class NativeDaemonClient:
                 code=code,
             )
 
+    def _update_limits(self, raw_limits: Any) -> None:
+        if not isinstance(raw_limits, dict):
+            return
+        cur = self.limits
+
+        def _pos_int(key: str, fallback: int) -> int:
+            val = raw_limits.get(key)
+            if isinstance(val, int) and val > 0:
+                return val
+            return fallback
+
+        self.limits = DaemonLimits(
+            max_body_bytes=_pos_int("max_body_bytes", cur.max_body_bytes),
+            max_samples_per_request=_pos_int("max_samples_per_request", cur.max_samples_per_request),
+            max_queued_bytes=_pos_int("max_queued_bytes", cur.max_queued_bytes),
+            max_image_pixels=_pos_int("max_image_pixels", cur.max_image_pixels),
+            max_queue_depth=_pos_int("max_queue_depth", cur.max_queue_depth),
+        )
+        self._limits_known = True
+
     def list_models(self) -> dict[str, dict[str, Any]]:
         body = self._request_json("GET", "/v1/models")
+        if isinstance(body, dict):
+            self._update_limits(body.get("limits"))
         items = body.get("data") if isinstance(body, dict) else None
         if not isinstance(items, list):
             raise NativeDaemonError(f"Unexpected /v1/models response from {self.endpoint}")
@@ -283,6 +417,7 @@ class NativeDaemonClient:
         num_classes = int(info.get("num_classes") or 0)
         if num_classes <= 0:
             raise NativeDaemonError(f"Daemon at {self.endpoint} returned invalid num_classes for {TAGGER_API_MODEL!r}")
+        self._tagger_sample_bytes = max(1, image_size * image_size * 3)
         return TaggerDaemonInfo(
             endpoint=self.endpoint,
             model_id=model_id,
@@ -311,6 +446,47 @@ class NativeDaemonClient:
             metas.append((int(item.get("width") or 0), int(item.get("height") or 0), str(item.get("format") or "UNKNOWN")))
         return out, metas
 
+    def _effective_sample_cap(self, *, per_sample_queue_bytes: int | None = None) -> int:
+        cap = min(self.max_request_samples, self.limits.max_samples_per_request)
+        if per_sample_queue_bytes is not None and per_sample_queue_bytes > 0:
+            # Leave headroom for 2 concurrent client RPC workers plus 1 executing batch inside max_queued_bytes.
+            queue_cap = max(1, self.limits.max_queued_bytes // (per_sample_queue_bytes * 3))
+            cap = min(cap, queue_cap)
+        return max(1, cap)
+
+    def _max_raw_image_bytes_per_request(self) -> int:
+        # Base64 expands raw bytes by 4/3; reserve 64 KiB for JSON framing and cap multi-image HTTP bodies to ~86 MiB.
+        body_headroom = max(4096, self.limits.max_body_bytes - 65536)
+        return min((body_headroom * 3) // 4, 64 * 1024 * 1024)
+
+    def _run_with_timeout_bisect(
+        self,
+        sub: Sequence[_T],
+        send_fn: Callable[[Sequence[_T]], Any],
+    ) -> list[Any]:
+        """Execute ``send_fn`` on ``sub``, splitting multi-sample batches in half on HTTP 504 or client timeout."""
+        results: list[Any] = []
+        pending_stack: list[Sequence[_T]] = [sub]
+        while pending_stack:
+            cur = pending_stack.pop()
+            try:
+                results.append(send_fn(cur))
+            except NativeDaemonError as exc:
+                if len(cur) > 1 and _is_timeout_error(exc):
+                    mid = len(cur) // 2
+                    logger.warning(
+                        "picurate-cpu daemon timed out on batch of %d samples (%s); splitting into %d + %d",
+                        len(cur),
+                        exc.code or exc.status,
+                        mid,
+                        len(cur) - mid,
+                    )
+                    pending_stack.append(cur[mid:])
+                    pending_stack.append(cur[:mid])
+                    continue
+                raise
+        return results
+
     def tag_image_bytes(
         self,
         images: Sequence[tuple[bytes, str]],
@@ -325,18 +501,27 @@ class NativeDaemonClient:
             return np.empty((0, 0), dtype=np.float32), []
         prob_chunks: list[np.ndarray] = []
         metas: list[tuple[int, int, str]] = []
-        step = self.max_request_samples
-        for start in range(0, len(images), step):
-            sub = images[start : start + step]
-            formatted = [f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}" for raw, mime in sub]
+        sample_cap = self._effective_sample_cap(per_sample_queue_bytes=self._tagger_sample_bytes)
+        raw_cap = self._max_raw_image_bytes_per_request()
+
+        def _send_tag_chunk(chunk: Sequence[tuple[bytes, str]]) -> tuple[np.ndarray, list[tuple[int, int, str]]]:
+            formatted = [f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}" for raw, mime in chunk]
             payload = {
                 "model": model,
                 "input": formatted,
                 "encoding_format": "probs_base64",
             }
-            chunk_probs, chunk_metas = self._decode_tag_probs(self._request_json("POST", "/v1/tag", payload), len(sub))
-            prob_chunks.append(chunk_probs)
-            metas.extend(chunk_metas)
+            return self._decode_tag_probs(self._request_json("POST", "/v1/tag", payload), len(chunk))
+
+        for sub in _iter_bounded_slices(
+            images,
+            lambda pair: len(pair[0]) + 192,
+            max_samples=sample_cap,
+            max_raw_bytes=raw_cap,
+        ):
+            for chunk_probs, chunk_metas in self._run_with_timeout_bisect(sub, _send_tag_chunk):
+                prob_chunks.append(chunk_probs)
+                metas.extend(chunk_metas)
         probs = prob_chunks[0] if len(prob_chunks) == 1 else np.concatenate(prob_chunks, axis=0)
         return probs, metas
 
@@ -364,12 +549,13 @@ class NativeDaemonClient:
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
         chunks: list[np.ndarray] = []
-        step = self.max_request_samples
-        for start in range(0, len(texts), step):
-            sub = list(texts[start : start + step])
+        sample_cap = self._effective_sample_cap()
+        text_byte_cap = min(max(4096, self.limits.max_body_bytes // 2), 16 * 1024 * 1024)
+
+        def _send_text_chunk(chunk: Sequence[str]) -> np.ndarray:
             payload: dict[str, Any] = {
                 "model": model,
-                "input": sub,
+                "input": list(chunk),
                 "normalize": normalize,
                 "encoding_format": "base64",
             }
@@ -379,7 +565,15 @@ class NativeDaemonClient:
                 payload["task"] = task
             if title is not None:
                 payload["title"] = title
-            chunks.append(self._decode_embeddings(self._request_json("POST", "/v1/embeddings", payload), len(sub)))
+            return self._decode_embeddings(self._request_json("POST", "/v1/embeddings", payload), len(chunk))
+
+        for sub in _iter_bounded_slices(
+            texts,
+            lambda s: len(s.encode("utf-8", errors="replace")) + 32,
+            max_samples=sample_cap,
+            max_raw_bytes=text_byte_cap,
+        ):
+            chunks.extend(self._run_with_timeout_bisect(sub, _send_text_chunk))
         return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
 
     def encode_image_bytes(
@@ -393,9 +587,10 @@ class NativeDaemonClient:
         if not images:
             return np.empty((0, 0), dtype=np.float32)
         chunks: list[np.ndarray] = []
-        step = self.max_request_samples
-        for start in range(0, len(images), step):
-            sub = images[start : start + step]
+        sample_cap = self._effective_sample_cap(per_sample_queue_bytes=1024 * 768)
+        raw_cap = self._max_raw_image_bytes_per_request()
+
+        def _send_image_chunk(chunk: Sequence[tuple[bytes, str]]) -> np.ndarray:
             formatted = [
                 [
                     {
@@ -403,7 +598,7 @@ class NativeDaemonClient:
                         "image_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
                     }
                 ]
-                for raw, mime in sub
+                for raw, mime in chunk
             ]
             payload = {
                 "model": model,
@@ -411,5 +606,13 @@ class NativeDaemonClient:
                 "normalize": normalize,
                 "encoding_format": "base64",
             }
-            chunks.append(self._decode_embeddings(self._request_json("POST", "/v1/embeddings", payload), len(sub)))
+            return self._decode_embeddings(self._request_json("POST", "/v1/embeddings", payload), len(chunk))
+
+        for sub in _iter_bounded_slices(
+            images,
+            lambda pair: len(pair[0]) + 256,
+            max_samples=sample_cap,
+            max_raw_bytes=raw_cap,
+        ):
+            chunks.extend(self._run_with_timeout_bisect(sub, _send_image_chunk))
         return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)

@@ -21,6 +21,20 @@ use symphonia::core::probe::Hint;
 pub const GEMMA_AUDIO_SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_MAX_AUDIO_SECONDS: f32 = 30.0;
 pub const GEMMA_AUDIO_PAD_MULTIPLE: usize = 128;
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 1_000;
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 768_000;
+const MAX_PCM_AMPLITUDE: f32 = 1.0e6;
+const MAX_INITIAL_PCM_RESERVE_SAMPLES: usize = 4 * 1024 * 1024;
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected decoder panic".to_owned()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct AudioFrontendConfig {
@@ -98,7 +112,10 @@ impl fmt::Display for AudioDecodeError {
 
 impl From<AudioDecodeError> for Error {
     fn from(err: AudioDecodeError) -> Self {
-        Error::new(err.to_string())
+        match &err {
+            AudioDecodeError::TooLong { .. } => Error::too_large(err.to_string()),
+            AudioDecodeError::Invalid(_) => Error::invalid_input(err.to_string()),
+        }
     }
 }
 
@@ -312,7 +329,11 @@ fn resample_mono_rubato(samples: &[f32], src_rate: u32, dst_rate: u32) -> Result
         return Ok(samples.to_vec());
     }
     let ratio = (dst_rate as f64) / (src_rate as f64);
-    let expected_len = ((samples.len() as f64) * ratio).ceil() as usize;
+    let expected_u128 = (samples.len() as u128)
+        .saturating_mul(dst_rate as u128)
+        .div_ceil(src_rate as u128);
+    let expected_len = usize::try_from(expected_u128)
+        .map_err(|_| Error::invalid_input("resampled audio length overflow"))?;
     if expected_len == 0 {
         return Ok(Vec::new());
     }
@@ -368,6 +389,32 @@ pub fn decode_audio_mono_16k_owned(
     max_seconds: f32,
     reject_over_limit: bool,
 ) -> std::result::Result<Vec<f32>, AudioDecodeError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_audio_mono_16k_inner(bytes, format_hint, max_seconds, reject_over_limit)
+    }))
+    .unwrap_or_else(|payload| {
+        Err(AudioDecodeError::Invalid(format!(
+            "malformed audio stream triggered decoder panic: {}",
+            panic_payload_message(payload)
+        )))
+    })
+}
+
+fn validate_sample_rate(rate: u32) -> std::result::Result<(), AudioDecodeError> {
+    if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&rate) {
+        return Err(AudioDecodeError::Invalid(format!(
+            "unsupported audio sample rate {rate} Hz (supported range: {MIN_AUDIO_SAMPLE_RATE}..={MAX_AUDIO_SAMPLE_RATE} Hz)"
+        )));
+    }
+    Ok(())
+}
+
+fn decode_audio_mono_16k_inner(
+    bytes: Vec<u8>,
+    format_hint: Option<&str>,
+    max_seconds: f32,
+    reject_over_limit: bool,
+) -> std::result::Result<Vec<f32>, AudioDecodeError> {
     if bytes.is_empty() {
         return Err(AudioDecodeError::Invalid("audio data is empty".to_owned()));
     }
@@ -376,6 +423,7 @@ pub fn decode_audio_mono_16k_owned(
             "max_audio_seconds must be positive and finite".to_owned(),
         ));
     }
+    let encoded_len = bytes.len();
 
     let mut hint = Hint::new();
     if let Some(ext) = format_hint.and_then(normalize_format_hint) {
@@ -403,11 +451,15 @@ pub fn decode_audio_mono_16k_owned(
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
 
+    if let Some(sr) = codec_params.sample_rate {
+        validate_sample_rate(sr)?;
+    }
+
     let mut decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|err| AudioDecodeError::Invalid(format!("unsupported audio codec: {err}")))?;
 
-    let mut stream_rate: Option<u32> = codec_params.sample_rate.filter(|&r| r > 0);
+    let mut stream_rate: Option<u32> = codec_params.sample_rate;
     let mut max_src_frames: Option<usize> =
         stream_rate.map(|sr| ((max_seconds as f64) * (sr as f64)).round() as usize);
 
@@ -454,11 +506,7 @@ pub fn decode_audio_mono_16k_owned(
         };
 
         let spec = *decoded.spec();
-        if spec.rate == 0 {
-            return Err(AudioDecodeError::Invalid(
-                "decoded audio has invalid sample rate 0".to_owned(),
-            ));
-        }
+        validate_sample_rate(spec.rate)?;
         match stream_rate {
             None => {
                 stream_rate = Some(spec.rate);
@@ -486,10 +534,15 @@ pub fn decode_audio_mono_16k_owned(
 
         let limit = max_src_frames.expect("sample rate initialized");
         if mono_src.is_empty() {
+            // Bound initial reservation by encoded payload size and a small fixed ceiling so
+            // forged container headers (`n_frames`, `sample_rate`) cannot trigger multi-GiB reserves.
+            let reserve_cap = limit
+                .min((spec.rate as usize).saturating_mul(4))
+                .min(encoded_len.saturating_mul(2))
+                .min(MAX_INITIAL_PCM_RESERVE_SAMPLES);
             let reserve = codec_params
                 .n_frames
-                .map(|n| (n as usize).min(limit.saturating_add(frames)))
-                .unwrap_or_else(|| limit.min(spec.rate as usize * 4));
+                .map_or(reserve_cap, |n| (n as usize).min(reserve_cap));
             mono_src.reserve(reserve);
         }
 
@@ -518,25 +571,35 @@ pub fn decode_audio_mono_16k_owned(
 
         if channels == 1 {
             let slice = &interleaved[..take_frames];
-            if slice.iter().any(|v| !v.is_finite()) {
+            if slice
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > MAX_PCM_AMPLITUDE)
+            {
                 return Err(AudioDecodeError::Invalid(
-                    "decoded audio contains non-finite PCM samples".to_owned(),
+                    "decoded audio contains non-finite or out-of-range PCM samples".to_owned(),
                 ));
             }
             mono_src.extend_from_slice(slice);
         } else {
-            let inv_ch = 1.0 / (channels as f32);
+            let inv_ch = 1.0 / (channels as f64);
             for frame in interleaved[..take_frames * channels].chunks_exact(channels) {
-                let mut sum = 0.0f32;
+                let mut sum = 0.0f64;
                 for &s in frame {
-                    if !s.is_finite() {
+                    if !s.is_finite() || s.abs() > MAX_PCM_AMPLITUDE {
                         return Err(AudioDecodeError::Invalid(
-                            "decoded audio contains non-finite PCM samples".to_owned(),
+                            "decoded audio contains non-finite or out-of-range PCM samples"
+                                .to_owned(),
                         ));
                     }
-                    sum += s;
+                    sum += s as f64;
                 }
-                mono_src.push(sum * inv_ch);
+                let downmixed = (sum * inv_ch) as f32;
+                if !downmixed.is_finite() {
+                    return Err(AudioDecodeError::Invalid(
+                        "decoded audio contains non-finite downmixed PCM samples".to_owned(),
+                    ));
+                }
+                mono_src.push(downmixed);
             }
         }
 
@@ -561,15 +624,10 @@ pub fn decode_audio_mono_16k_owned(
             .map_err(|err| AudioDecodeError::Invalid(err.to_string()))?
     };
 
+    // Source packet frame count already enforced `reject_over_limit` against `max_src_frames`;
+    // trim any 1-sample `div_ceil` boundary tail to `max_16k`.
     let max_16k = ((max_seconds as f64) * (GEMMA_AUDIO_SAMPLE_RATE as f64)).round() as usize;
     if mono_16k.len() > max_16k {
-        if reject_over_limit {
-            let secs = mono_16k.len() as f32 / GEMMA_AUDIO_SAMPLE_RATE as f32;
-            return Err(AudioDecodeError::TooLong {
-                seconds: secs,
-                max_seconds,
-            });
-        }
         mono_16k.truncate(max_16k);
     }
     Ok(mono_16k)
@@ -598,7 +656,15 @@ pub fn extract_gemma_log_mel(
     cfg: &AudioFrontendConfig,
 ) -> Result<GemmaPreprocessedAudio> {
     if samples_16k.is_empty() {
-        return Err(Error::new("audio waveform is empty"));
+        return Err(Error::invalid_input("audio waveform is empty"));
+    }
+    if samples_16k
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > MAX_PCM_AMPLITUDE)
+    {
+        return Err(Error::invalid_input(
+            "audio waveform contains non-finite or out-of-range samples",
+        ));
     }
     let owned_tables;
     let tables = if is_default_frontend(cfg) {
@@ -615,7 +681,7 @@ pub fn extract_gemma_log_mel(
     let total_wave_len = pad_left + padded_len;
     let frame_size_for_unfold = cfg.frame_length + 1;
     if total_wave_len < frame_size_for_unfold {
-        return Err(Error::new(
+        return Err(Error::invalid_input(
             "audio clip is too short to form a single STFT frame",
         ));
     }
@@ -678,8 +744,13 @@ pub fn extract_gemma_log_mel(
 
     let (num_subsampled_frames, num_soft_tokens) = subsampled_audio_lengths(&input_features_mask);
     if num_soft_tokens == 0 {
-        return Err(Error::new(
+        return Err(Error::invalid_input(
             "audio clip is too short (< 161 samples at 16 kHz) to produce any audio token",
+        ));
+    }
+    if input_features.iter().any(|v| !v.is_finite()) {
+        return Err(Error::invalid_input(
+            "extracted audio Log-Mel features contain non-finite values",
         ));
     }
 

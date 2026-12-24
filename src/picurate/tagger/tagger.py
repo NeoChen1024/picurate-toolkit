@@ -17,13 +17,20 @@ import numpy as np
 import PIL.Image
 from blake3 import blake3
 
-from ..common.images import ImageRecord, Item, Roots
+from ..common.images import ALPHA_BG_WHITE255, ImageRecord, Item, Roots, canonicalize_pil_rgb
 from ..common.native_client import NativeDaemonClient, NativeDaemonError
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TAGGER_REPO = "pixai-labs/pixai-tagger-v1.0"
 PRECISIONS = ("fp32", "fp16", "bf16")
+MAX_TAGGER_BATCH_SIZE = 64
+
+
+def validate_tagger_batch_size(batch_size: int) -> int:
+    if not (1 <= batch_size <= MAX_TAGGER_BATCH_SIZE):
+        raise ValueError(f"batch_size must be between 1 and {MAX_TAGGER_BATCH_SIZE}, got {batch_size}")
+    return batch_size
 
 
 def _load_native_module() -> Any | None:
@@ -78,6 +85,7 @@ class Tagger:
 
         from .model import load_model, model_identity
 
+        validate_tagger_batch_size(batch_size)
         self._torch = torch
         if dtype is None:
             dtype = "fp16" if device.startswith("cuda") else "fp32"
@@ -123,6 +131,8 @@ class Tagger:
         n = len(preprocessed)
         if n == 0:
             raise ValueError("Empty batch")
+        if n > MAX_TAGGER_BATCH_SIZE:
+            raise ValueError(f"batch_size must be between 1 and {MAX_TAGGER_BATCH_SIZE}, got {n}")
         with torch.inference_mode():
             rows = max(n, self.batch_size) if self.compiled else n
             pin = self.device.startswith("cuda")
@@ -151,6 +161,7 @@ class Tagger:
 
         Returns the number of finished images, or ``None`` when ``picurate_native`` is unavailable.
         """
+        validate_tagger_batch_size(batch_size)
         native = _load_native_module()
         if native is None:
             return None
@@ -189,59 +200,63 @@ class Tagger:
             finish_batch(recs, pending)
             done_total += len(recs)
 
-        with torch.inference_mode():
-            while True:
-                if is_cuda and h2d_done is not None:
-                    h2d_done[slot].synchronize()
-                fetched = prefetcher.next_into(chw_ring[slot].numpy())
-                if fetched is None:
-                    break
-                metas, n, failures = fetched
+        try:
+            with torch.inference_mode():
+                while True:
+                    if is_cuda and h2d_done is not None:
+                        h2d_done[slot].synchronize()
+                    fetched = prefetcher.next_into(chw_ring[slot].numpy())
+                    if fetched is None:
+                        break
+                    metas, n, failures = fetched
 
-                for kind, idx, mtime, size, b3, msg in failures:
-                    if kind == "io":
-                        logger.warning("Skipping %s: %s", paths[idx], msg)
+                    for kind, idx, mtime, size, b3, msg in failures:
+                        if kind == "io":
+                            logger.warning("Skipping %s: %s", paths[idx], msg)
+                            if progress is not None:
+                                progress(1)
+                        else:
+                            fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
+
+                    if n > 0:
+                        records = [
+                            ImageRecord(
+                                candidates[idx].path,
+                                mtime,
+                                size,
+                                w,
+                                h,
+                                fmt,
+                                candidates[idx].source_id,
+                                candidates[idx].id,
+                                b3,
+                            )
+                            for idx, mtime, size, w, h, fmt, b3 in metas
+                        ]
+                        rows = max(n, self.batch_size) if self.compiled else n
+                        if n < rows:
+                            chw_ring[slot][n:rows].zero_()
+                        if is_cuda and h2d_stream is not None and h2d_done is not None:
+                            with torch.cuda.stream(h2d_stream):
+                                dev_u8 = chw_ring[slot][:rows].to(self.device, non_blocking=True)
+                                h2d_done[slot].record(h2d_stream)
+                            torch.cuda.current_stream(self.device).wait_event(h2d_done[slot])
+                        else:
+                            dev_u8 = chw_ring[slot][:rows]
+                        x = dev_u8.to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
+                        out = self._forward(x)[:n].float().sigmoid()
+                        drain_in_flight()
+                        in_flight = (records, PendingProbs(out, n, None))
                         if progress is not None:
-                            progress(1)
-                    else:
-                        fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
+                            progress(n)
+                        slot ^= 1
 
-                if n > 0:
-                    records = [
-                        ImageRecord(
-                            candidates[idx].path,
-                            mtime,
-                            size,
-                            w,
-                            h,
-                            fmt,
-                            candidates[idx].source_id,
-                            candidates[idx].id,
-                            b3,
-                        )
-                        for idx, mtime, size, w, h, fmt, b3 in metas
-                    ]
-                    rows = max(n, self.batch_size) if self.compiled else n
-                    if n < rows:
-                        chw_ring[slot][n:rows].zero_()
-                    if is_cuda and h2d_stream is not None and h2d_done is not None:
-                        with torch.cuda.stream(h2d_stream):
-                            dev_u8 = chw_ring[slot][:rows].to(self.device, non_blocking=True)
-                            h2d_done[slot].record(h2d_stream)
-                        torch.cuda.current_stream(self.device).wait_event(h2d_done[slot])
-                    else:
-                        dev_u8 = chw_ring[slot][:rows]
-                    x = dev_u8.to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
-                    out = self._forward(x)[:n].float().sigmoid()
-                    drain_in_flight()
-                    in_flight = (records, PendingProbs(out, n, None))
-                    if progress is not None:
-                        progress(n)
-                    slot ^= 1
+                drain_in_flight()
+        finally:
+            prefetcher.close()
 
-            drain_in_flight()
-
-            if fallback_queue:
+        if fallback_queue:
+            with torch.inference_mode():
                 prep = self.get_preprocessor()
                 fb_records: list[ImageRecord] = []
                 fb_arrays: list[np.ndarray] = []
@@ -249,17 +264,21 @@ class Tagger:
                     try:
                         with PIL.Image.open(fpath) as img:
                             fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
-                            w, h = img.size
-                            arr = prep(img)
-                        fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
-                        fb_arrays.append(arr)
-                        if len(fb_arrays) >= batch_size:
-                            finish_batch(fb_records, self.submit(fb_arrays))
-                            done_total += len(fb_records)
-                            fb_records.clear()
-                            fb_arrays.clear()
+                            rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
+                            w, h = rgb.size
+                            arr = prep(rgb)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Skipping %s: %s", fpath, exc)
+                        if progress is not None:
+                            progress(1)
+                        continue
+                    fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
+                    fb_arrays.append(arr)
+                    if len(fb_arrays) >= batch_size:
+                        finish_batch(fb_records, self.submit(fb_arrays))
+                        done_total += len(fb_records)
+                        fb_records.clear()
+                        fb_arrays.clear()
                     if progress is not None:
                         progress(1)
                 if fb_arrays:
@@ -286,6 +305,7 @@ class NativeTagger:
         batch_size: int = 4,
         ram: bool = True,
     ):
+        validate_tagger_batch_size(batch_size)
         native = _load_native_module()
         if native is None:
             raise RuntimeError(
@@ -310,13 +330,9 @@ class NativeTagger:
         )
 
     def _pil_to_u8_chw(self, img: PIL.Image.Image) -> np.ndarray:
-        if img.mode != "RGB":
-            rgba = img.convert("RGBA")
-            canvas = PIL.Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-            canvas.alpha_composite(rgba)
-            img = canvas.convert("RGB")
-        w, h = img.size
-        return self._native.preprocess_tagger_rgb_u8(w, h, img.tobytes(), self.image_size)
+        rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
+        w, h = rgb.size
+        return self._native.preprocess_tagger_rgb_u8(w, h, rgb.tobytes(), self.image_size)
 
     def get_preprocessor(self) -> Callable[[PIL.Image.Image], np.ndarray]:
         return self._pil_to_u8_chw
@@ -324,6 +340,8 @@ class NativeTagger:
     def submit(self, preprocessed: Sequence[np.ndarray]) -> PendingProbs:
         if not preprocessed:
             raise ValueError("Empty batch")
+        if len(preprocessed) > MAX_TAGGER_BATCH_SIZE:
+            raise ValueError(f"batch_size must be between 1 and {MAX_TAGGER_BATCH_SIZE}, got {len(preprocessed)}")
         arr = np.ascontiguousarray(np.stack(preprocessed, axis=0), dtype=np.uint8)
         probs = self._engine.predict_u8_chw(arr)
         return PendingProbs(probs, len(preprocessed), None)
@@ -341,6 +359,7 @@ class NativeTagger:
         workers: int | None = None,
         progress: Callable[[int], object] | None = None,
     ) -> int:
+        validate_tagger_batch_size(batch_size)
         if not candidates:
             return 0
         paths = [item.file(roots) for item in candidates]
@@ -349,37 +368,40 @@ class NativeTagger:
         done_total = 0
         fallback_queue: list[tuple[Item, str, float, int, bytes]] = []
 
-        while True:
-            fetched = streamer.next_batch()
-            if fetched is None:
-                break
-            metas, probs, failures = fetched
-            for kind, idx, mtime, size, b3, msg in failures:
-                if kind == "io":
-                    logger.warning("Skipping %s: %s", paths[idx], msg)
+        try:
+            while True:
+                fetched = streamer.next_batch()
+                if fetched is None:
+                    break
+                metas, probs, failures = fetched
+                for kind, idx, mtime, size, b3, msg in failures:
+                    if kind == "io":
+                        logger.warning("Skipping %s: %s", paths[idx], msg)
+                        if progress is not None:
+                            progress(1)
+                    else:
+                        fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
+                if metas:
+                    records = [
+                        ImageRecord(
+                            candidates[idx].path,
+                            mtime,
+                            size,
+                            w,
+                            h,
+                            fmt,
+                            candidates[idx].source_id,
+                            candidates[idx].id,
+                            b3,
+                        )
+                        for idx, mtime, size, w, h, fmt, b3 in metas
+                    ]
+                    finish_batch(records, PendingProbs(probs, len(records), None))
+                    done_total += len(records)
                     if progress is not None:
-                        progress(1)
-                else:
-                    fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
-            if metas:
-                records = [
-                    ImageRecord(
-                        candidates[idx].path,
-                        mtime,
-                        size,
-                        w,
-                        h,
-                        fmt,
-                        candidates[idx].source_id,
-                        candidates[idx].id,
-                        b3,
-                    )
-                    for idx, mtime, size, w, h, fmt, b3 in metas
-                ]
-                finish_batch(records, PendingProbs(probs, len(records), None))
-                done_total += len(records)
-                if progress is not None:
-                    progress(len(records))
+                        progress(len(records))
+        finally:
+            streamer.close()
 
         if fallback_queue:
             fb_records: list[ImageRecord] = []
@@ -388,17 +410,21 @@ class NativeTagger:
                 try:
                     with PIL.Image.open(fpath) as img:
                         fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
-                        w, h = img.size
-                        arr = self._pil_to_u8_chw(img)
-                    fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
-                    fb_arrays.append(arr)
-                    if len(fb_arrays) >= batch_size:
-                        finish_batch(fb_records, self.submit(fb_arrays))
-                        done_total += len(fb_records)
-                        fb_records.clear()
-                        fb_arrays.clear()
+                        rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
+                        w, h = rgb.size
+                        arr = self._pil_to_u8_chw(rgb)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Skipping %s: %s", fpath, exc)
+                    if progress is not None:
+                        progress(1)
+                    continue
+                fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
+                fb_arrays.append(arr)
+                if len(fb_arrays) >= batch_size:
+                    finish_batch(fb_records, self.submit(fb_arrays))
+                    done_total += len(fb_records)
+                    fb_records.clear()
+                    fb_arrays.clear()
                 if progress is not None:
                     progress(1)
             if fb_arrays:
@@ -427,17 +453,17 @@ _PASSTHROUGH_FORMATS: dict[str, str] = {
     "BMP": "image/bmp",
 }
 _PASSTHROUGH_MAX_BYTES = 16 * 1024 * 1024
+_MAX_UNCOMPRESSED_BMP_BYTES = 12 * 1024 * 1024
 
 
 def _pil_to_white_bmp(img: PIL.Image.Image) -> tuple[bytes, str]:
-    if img.mode != "RGB":
-        rgba = img.convert("RGBA")
-        canvas = PIL.Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        canvas.alpha_composite(rgba)
-        img = canvas.convert("RGB")
+    rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
     buf = io.BytesIO()
-    img.save(buf, format="BMP")
-    return buf.getvalue(), "image/bmp"
+    if rgb.width * rgb.height * 3 <= _MAX_UNCOMPRESSED_BMP_BYTES:
+        rgb.save(buf, format="BMP")
+        return buf.getvalue(), "image/bmp"
+    rgb.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue(), "image/png"
 
 
 class _RemoteTaggerPreprocess:
@@ -457,6 +483,7 @@ class RemoteNativeTagger:
     """Remote Rust CPU tagger backed by a running ``picurate-cpu serve --tagger-dir`` daemon (zero PyTorch)."""
 
     def __init__(self, endpoint: str, *, batch_size: int = 4, timeout: float = 180.0):
+        validate_tagger_batch_size(batch_size)
         self._client = NativeDaemonClient(endpoint, timeout=timeout, max_request_samples=max(batch_size, 1))
         info = self._client.tagger_info()
         vocab = self._client.tagger_vocabulary()
@@ -482,6 +509,8 @@ class RemoteNativeTagger:
     def submit(self, preprocessed: Sequence[tuple[bytes, str]]) -> PendingProbs:
         if not preprocessed:
             raise ValueError("Empty batch")
+        if len(preprocessed) > MAX_TAGGER_BATCH_SIZE:
+            raise ValueError(f"batch_size must be between 1 and {MAX_TAGGER_BATCH_SIZE}, got {len(preprocessed)}")
         batch = list(preprocessed)
         fut = self._pool.submit(self._client.tag_image_bytes, batch)
         return PendingProbs(fut, len(batch), None)
@@ -494,38 +523,50 @@ class RemoteNativeTagger:
 
     def _tag_with_fallback(
         self,
-        batch_meta: list[tuple[Item, str, float, int, bytes, bytes, str]],
+        batch_meta: list[tuple[Item, str, float, int, bytes, bytes, str, str | None]],
     ) -> list[tuple[ImageRecord, np.ndarray]]:
-        payload = [(raw, mime) for _, _, _, _, _, raw, mime in batch_meta]
+        payload = [(raw, mime) for _, _, _, _, _, raw, mime, _ in batch_meta]
         try:
             probs, img_metas = self._client.tag_image_bytes(payload)
             return [
                 (
-                    ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3),
+                    ImageRecord(item.path, mtime, size, w, h, orig_fmt or fmt, item.source_id, item.id, b3),
                     probs[idx],
                 )
-                for idx, ((item, _, mtime, size, b3, _, _), (w, h, fmt)) in enumerate(zip(batch_meta, img_metas))
+                for idx, ((item, _, mtime, size, b3, _, _, orig_fmt), (w, h, fmt)) in enumerate(zip(batch_meta, img_metas))
             ]
         except NativeDaemonError as exc:
             if exc.status not in (400, 413):
                 raise
+            logger.warning(
+                "Tagger daemon rejected batch of %d images (%s); isolating per image",
+                len(batch_meta),
+                exc,
+            )
         # One or more images in the batch failed server-side decode (for example TIFF or a corrupt file):
-        # isolate per image and fall back to PIL white-composited BMP when PIL can open it.
+        # isolate per image and fall back to PIL white-composited lossless encoding when PIL can open it.
         out: list[tuple[ImageRecord, np.ndarray]] = []
-        for item, fpath, mtime, size, b3, raw, mime in batch_meta:
-            try:
-                probs, img_metas = self._client.tag_image_bytes([(raw, mime)])
-                w, h, fmt = img_metas[0]
-                out.append((ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3), probs[0]))
-                continue
-            except NativeDaemonError as exc:
-                if exc.status not in (400, 413):
-                    raise
+        for item, fpath, mtime, size, b3, raw, mime, orig_fmt in batch_meta:
+            if mime != "application/octet-stream":
+                try:
+                    probs, img_metas = self._client.tag_image_bytes([(raw, mime)])
+                    w, h, fmt = img_metas[0]
+                    out.append(
+                        (
+                            ImageRecord(item.path, mtime, size, w, h, orig_fmt or fmt, item.source_id, item.id, b3),
+                            probs[0],
+                        )
+                    )
+                    continue
+                except NativeDaemonError as exc:
+                    if exc.status not in (400, 413):
+                        raise
             try:
                 with PIL.Image.open(fpath) as img:
-                    fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
-                    w, h = img.size
-                    bmp_bytes, bmp_mime = _pil_to_white_bmp(img)
+                    fmt = orig_fmt or img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
+                    rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
+                    w, h = rgb.size
+                    bmp_bytes, bmp_mime = _pil_to_white_bmp(rgb)
                 probs, _ = self._client.tag_image_bytes([(bmp_bytes, bmp_mime)])
                 out.append((ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3), probs[0]))
             except Exception as exc:  # noqa: BLE001
@@ -542,6 +583,7 @@ class RemoteNativeTagger:
         workers: int | None = None,
         progress: Callable[[int], object] | None = None,
     ) -> int:
+        validate_tagger_batch_size(batch_size)
         if not candidates:
             return 0
         done_total = 0
@@ -562,7 +604,7 @@ class RemoteNativeTagger:
             if progress is not None:
                 progress(submitted)
 
-        batch_meta: list[tuple[Item, str, float, int, bytes, bytes, str]] = []
+        batch_meta: list[tuple[Item, str, float, int, bytes, bytes, str, str | None]] = []
         for item in candidates:
             fpath = item.file(roots)
             try:
@@ -576,8 +618,19 @@ class RemoteNativeTagger:
                     progress(1)
                 continue
             ext = os.path.splitext(item.path)[1].lower()
-            mime = _EXT_MIME.get(ext, "application/octet-stream")
-            batch_meta.append((item, fpath, st.st_mtime, st.st_size, b3, raw, mime))
+            mime = _EXT_MIME.get(ext)
+            orig_fmt: str | None = None
+            if mime is None or len(raw) > _PASSTHROUGH_MAX_BYTES:
+                try:
+                    with PIL.Image.open(io.BytesIO(raw)) as img:
+                        orig_fmt = (img.format or ext.lstrip(".")).upper()
+                        raw, mime = _pil_to_white_bmp(img)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Skipping %s: %s", fpath, exc)
+                    if progress is not None:
+                        progress(1)
+                    continue
+            batch_meta.append((item, fpath, st.st_mtime, st.st_size, b3, raw, mime, orig_fmt))
             if len(batch_meta) >= batch_size:
                 submitted = len(batch_meta)
                 fut = self._pool.submit(self._tag_with_fallback, batch_meta)

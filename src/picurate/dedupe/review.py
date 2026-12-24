@@ -260,6 +260,8 @@ class ReviewDB:
         policy: Policy,
         auto_threshold: float,
         pixel: dict[EdgeKey, PixelVerdict] | None = None,
+        *,
+        preserved_absent: Collection[bytes] = (),
     ) -> UpsertStats:
         """Store the groups of one matching run.
 
@@ -267,15 +269,18 @@ class ReviewDB:
         every edge, or is ``None`` when the check is off. New groups keep what :meth:`Policy.keepers` picks (the
         policy's winner, or one copy per page of a work) and start as :func:`initial_status` says; groups holding
         several pages of one work start pending. Existing groups keep their decision; file metadata, edges and
-        pixel results are refreshed, and an untouched group's status is re-derived. Groups not in this run that
-        were still open are marked ``stale``.
+        pixel results are refreshed, and an untouched group's status and keeps are re-derived. Groups not in this run
+        that were still open are marked ``stale``, except groups whose absent members are in ``preserved_absent``
+        (such as ``project.trashed``) and whose remaining non-absent members (< 2) did not form any new group.
         """
         stats = UpsertStats()
         now = time.time()
-        seen: set[str] = set()
+        seen: set[bytes] = set()
+        current_group_members: set[bytes] = set()
         for records, edges in groups:
             key = group_key(r.id for r in records)
             seen.add(key)
+            current_group_members.update(r.id for r in records)
             if not edges:
                 raise ValueError("A group needs at least one edge")
             dmin = min(d for _, _, d in edges)
@@ -344,8 +349,15 @@ class ReviewDB:
                     ).fetchone()
                     new_status = last["status"] if last is not None else "pending"
                 rederive = not row["touched"] and row["carried_from"] is None and new_status in ("pending", "decided")
+                old_keeps: dict[bytes, bool] | None = None
+                new_keeps: dict[bytes, bool] | None = None
                 if rederive:
                     new_status = start
+                    old_keeps = {
+                        mr["item"]: bool(mr["keep"])
+                        for mr in self.conn.execute("SELECT item, keep FROM members WHERE group_id = ?", (gid,))
+                    }
+                    new_keeps = {r.id: keepers[r.id] == r.id for r in records}
                     if old_status == "pending" and new_status == "decided":
                         stats.redecided += 1
                     elif old_status == "decided" and new_status == "pending":
@@ -354,26 +366,43 @@ class ReviewDB:
                     "UPDATE groups SET n = ?, min_distance = ?, max_distance = ?, status = ?, updated_at = ?, pixel = ? WHERE id = ?",
                     (len(records), dmin, dmax, new_status, now, group_pixel, gid),
                 )
-                if rederive and new_status != old_status:
+                for r in records:
+                    if rederive and new_keeps is not None:
+                        self.conn.execute(
+                            "UPDATE members SET keep = ?, width = ?, height = ?, size = ?, format = ?, mtime = ?, distance_to_winner = ?"
+                            " WHERE group_id = ? AND item = ?",
+                            (
+                                int(new_keeps[r.id]),
+                                r.width,
+                                r.height,
+                                r.size,
+                                r.format,
+                                r.mtime,
+                                0.0 if keepers[r.id] == r.id else by_pair.get((r.id, keepers[r.id])),
+                                gid,
+                                r.id,
+                            ),
+                        )
+                    else:
+                        self.conn.execute(
+                            "UPDATE members SET width = ?, height = ?, size = ?, format = ?, mtime = ?, distance_to_winner = ?"
+                            " WHERE group_id = ? AND item = ?",
+                            (
+                                r.width,
+                                r.height,
+                                r.size,
+                                r.format,
+                                r.mtime,
+                                0.0 if keepers[r.id] == r.id else by_pair.get((r.id, keepers[r.id])),
+                                gid,
+                                r.id,
+                            ),
+                        )
+                if rederive and (new_status != old_status or new_keeps != old_keeps):
                     # Still the starting point, not a decision: restart the history from it so undo cannot step
-                    # back into a status the old rule produced.
+                    # back into a status or policy choice the old rule produced.
                     self.conn.execute("DELETE FROM history WHERE group_id = ?", (gid,))
                     self._snapshot(gid, now)
-                for r in records:
-                    self.conn.execute(
-                        "UPDATE members SET width = ?, height = ?, size = ?, format = ?, mtime = ?, distance_to_winner = ?"
-                        " WHERE group_id = ? AND item = ?",
-                        (
-                            r.width,
-                            r.height,
-                            r.size,
-                            r.format,
-                            r.mtime,
-                            0.0 if keepers[r.id] == r.id else by_pair.get((r.id, keepers[r.id])),
-                            gid,
-                            r.id,
-                        ),
-                    )
                 self.conn.execute("DELETE FROM edges WHERE group_id = ?", (gid,))
                 stats.kept += 1
             self.conn.executemany(
@@ -389,9 +418,16 @@ class ReviewDB:
                     for k, (a, b, d) in enumerate(edges)
                 ],
             )
+        preserved_set = set(preserved_absent)
         open_rows = self.conn.execute("SELECT id, key FROM groups WHERE status IN ('pending', 'decided', 'skipped')").fetchall()
         for r in open_rows:
             if r["key"] not in seen:
+                if preserved_set:
+                    member_ids = {mr["item"] for mr in self.conn.execute("SELECT item FROM members WHERE group_id = ?", (r["id"],))}
+                    if member_ids & preserved_set:
+                        remaining = member_ids - preserved_set
+                        if len(remaining) <= 1 and not (remaining & current_group_members):
+                            continue
                 self.conn.execute("UPDATE groups SET status = 'stale', updated_at = ? WHERE id = ?", (now, r["id"]))
                 stats.stale += 1
         self.conn.commit()
@@ -678,12 +714,14 @@ def store_matches(
     policy: Policy,
     auto_threshold: float,
     pixel: dict[tuple[int, int], PixelVerdict] | None = None,
+    *,
+    preserved_absent: Collection[bytes] = (),
 ) -> UpsertStats:
     """Translate row-index groups from :func:`~.dedupe.group_edges` (and pixel results keyed by row pairs) into
     ID-keyed rows and upsert them."""
     items = [([records[i] for i in g.members], [(records[i].id, records[j].id, d) for i, j, d in g.edges]) for g in groups]
     by_id = None if pixel is None else {(records[i].id, records[j].id): v for (i, j), v in pixel.items()}
-    return review.upsert_groups(items, policy, auto_threshold, by_id)
+    return review.upsert_groups(items, policy, auto_threshold, by_id, preserved_absent=preserved_absent)
 
 
 _LOSER = (

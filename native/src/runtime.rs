@@ -6,13 +6,16 @@
 //! - Windows: `GetLogicalProcessorInformationEx` and `SetThreadGroupAffinity`.
 //! - Other platforms: portable `available_parallelism` fallback without external C libraries.
 
+use crate::arena::ArenaPool;
 use crate::error::{Error, Result};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
     static ACTIVE_GROUP_THREADS: Cell<usize> = const { Cell::new(0) };
+    static ACTIVE_GROUP_ID: Cell<Option<usize>> = const { Cell::new(None) };
+    static ACTIVE_ARENA_POOL: RefCell<Option<Arc<Mutex<ArenaPool>>>> = const { RefCell::new(None) };
 }
 
 static GROUPS: OnceLock<Vec<Arc<WorkerGroup>>> = OnceLock::new();
@@ -30,6 +33,8 @@ pub struct WorkerGroup {
     numa_node: u32,
     l3_domain: Option<u32>,
     num_threads: usize,
+    exec_lock: Mutex<()>,
+    arena_pool: Arc<Mutex<ArenaPool>>,
     pool: rayon::ThreadPool,
 }
 
@@ -52,6 +57,10 @@ impl WorkerGroup {
 
     /// Execute `f` inside this worker group's pinned Rayon thread pool.
     ///
+    /// Top-level callers from outside this group are serialized so concurrent threads sharing an
+    /// engine handle never inject overlapping forwards into the same Rayon pool; nested calls from
+    /// inside this group run directly without re-locking.
+    ///
     /// Calling `ModelDir::load_ram` inside `group.install(|| ...)` guarantees that Linux
     /// first-touch page faults (`MADV_HUGEPAGE` + `MADV_POPULATE_WRITE`) allocate physical 2 MiB
     /// Transparent Huge Pages on `self.numa_node`.
@@ -60,8 +69,17 @@ impl WorkerGroup {
         F: FnOnce() -> R + Send,
         R: Send,
     {
+        let _ = &self.arena_pool;
+        if ACTIVE_GROUP_ID.with(Cell::get) == Some(self.id) {
+            return self.pool.install(f);
+        }
+        let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.pool.install(f)
     }
+}
+
+pub(crate) fn current_arena_pool() -> Option<Arc<Mutex<ArenaPool>>> {
+    ACTIVE_ARENA_POOL.with(|cell| cell.borrow().as_ref().map(Arc::clone))
 }
 
 #[cfg(target_os = "linux")]
@@ -434,11 +452,17 @@ fn build_one_group(
     let numa_node = assigned_cores.first().map_or(0, |c| c.numa_node);
     let first_l3 = assigned_cores.first().map(|c| c.l3_domain);
     let same_l3 = first_l3.filter(|&d| assigned_cores.iter().all(|c| c.l3_domain == d));
+    let arena_pool = Arc::new(Mutex::new(ArenaPool::default()));
+    let worker_arena = Arc::clone(&arena_pool);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(count)
         .thread_name(move |index| format!("picurate-g{id}-w{index}"))
         .start_handler(move |index| {
             ACTIVE_GROUP_THREADS.with(|cell| cell.set(count));
+            ACTIVE_GROUP_ID.with(|cell| cell.set(Some(id)));
+            ACTIVE_ARENA_POOL.with(|cell| {
+                *cell.borrow_mut() = Some(Arc::clone(&worker_arena));
+            });
             if !assigned_cores.is_empty() {
                 let core = &assigned_cores[index % assigned_cores.len()];
                 bind_worker_to_core(&core.cpus);
@@ -451,6 +475,8 @@ fn build_one_group(
         numa_node,
         l3_domain: same_l3,
         num_threads: count,
+        exec_lock: Mutex::new(()),
+        arena_pool,
         pool,
     }))
 }

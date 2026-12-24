@@ -12,18 +12,17 @@ import uuid
 from pathlib import Path
 
 from blake3 import blake3
-from PIL import Image, ImageDraw, ImageOps, ImageStat
+from PIL import Image, ImageDraw, ImageStat
 
-from ..common.images import file_digest
+from ..common.images import ALPHA_BG_WHITE255, file_digest, load_canonical_rgb
 from ..project.project import EXTENSIONS, atomic_json, check_image_size, safe_relative, validate_source
 
 logger = logging.getLogger(__name__)
 
 
 def load_image(path) -> Image.Image:
-    """Decode with EXIF orientation applied: crops and fills are recorded in oriented pixel coordinates."""
-    with Image.open(path) as im:
-        return ImageOps.exif_transpose(im).convert("RGB")
+    """Decode with EXIF orientation applied and transparency composited onto white."""
+    return load_canonical_rgb(path, background=ALPHA_BG_WHITE255)
 
 
 def image_digest(image: Image.Image) -> str:
@@ -158,15 +157,29 @@ def export_project(directory, snapshot: dict, cancelled=lambda: False, progress=
         if output.exists():
             if any(path.is_symlink() for path in output.rglob("*")):
                 raise ValueError("Output contains symlinks; move them out before exporting")
-            shutil.copytree(output, stage, dirs_exist_ok=True)
+            old_manifest = output / ".manifest.json"
+            managed_rel: set[Path] = set()
+            if old_manifest.exists():
+                old = json.loads(old_manifest.read_text(encoding="utf-8"))
+                if old.get("project_id") != snapshot["project_id"]:
+                    raise ValueError("Output manifest belongs to another project")
+                managed_rel = {safe_relative(name) for name in old.get("files", ())}
+            for root_str, dirnames, filenames in os.walk(output):
+                root_p = Path(root_str)
+                rel_dir = root_p.relative_to(output)
+                for fname in filenames:
+                    rel_file = fname if rel_dir == Path(".") else (rel_dir / fname)
+                    rel_path = Path(rel_file)
+                    if rel_path == Path(".manifest.json") or rel_path in managed_rel:
+                        continue
+                    dst = stage / rel_path
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(root_p / fname, dst)
+                for dname in dirnames:
+                    src_sub = root_p / dname
+                    if not any(src_sub.iterdir()):
+                        (stage / src_sub.relative_to(output)).mkdir(parents=True, exist_ok=True)
         manifest = stage / ".manifest.json"
-        if manifest.exists():
-            old = json.loads(manifest.read_text(encoding="utf-8"))
-            if old.get("project_id") != snapshot["project_id"]:
-                raise ValueError("Output manifest belongs to another project")
-            for name in old["files"]:
-                (stage / safe_relative(name)).unlink(missing_ok=True)
-            manifest.unlink()
         files = []
         fmt = snapshot["format"]
         if fmt not in ("PNG", "WEBP"):
@@ -185,13 +198,17 @@ def export_project(directory, snapshot: dict, cancelled=lambda: False, progress=
         if cancelled():
             return 0, True
         atomic_json(manifest, {**snapshot, "files": files})
-        output.rename(backup)
+        had_output = output.exists()
+        if had_output:
+            output.rename(backup)
         try:
             stage.rename(output)
         except Exception:
-            backup.rename(output)
+            if had_output and backup.exists():
+                backup.rename(output)
             raise
-        shutil.rmtree(backup)
+        if had_output and backup.exists():
+            shutil.rmtree(backup)
         return len(snapshot["items"]), False
     finally:
         if stage.exists():

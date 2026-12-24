@@ -227,6 +227,7 @@ class TagDB:
         floor = self.score_floor
         if floor is None:
             raise RuntimeError("Database is not bound to a model")
+        floor_cmp = np.float32(floor)
         rating = np.zeros(len(vocab.tags), dtype=bool)
         rating[vocab.slices["rating"]] = True
         with self.conn:
@@ -236,7 +237,8 @@ class TagDB:
                     "INSERT INTO images (item, source_id, path, mtime, size, width, height, format) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (rec.id, rec.source_id, rec.path, float(rec.mtime), int(rec.size), int(rec.width), int(rec.height), rec.format),
                 )
-                idx = np.flatnonzero((probs >= floor) | rating)
+                th = floor_cmp if probs.dtype == np.float32 else floor
+                idx = np.flatnonzero((probs >= th) | rating)
                 self.conn.executemany(
                     "INSERT INTO scores (image_id, tag_id, prob) VALUES (?, ?, ?)",
                     ((cur.lastrowid, int(i), float(probs[i])) for i in idx),

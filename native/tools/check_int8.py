@@ -58,6 +58,7 @@ def main() -> None:
     sets = {
         1024: [
             cases["text_long"],
+            cases["text_sliding_window"],
             cases["image_budget_280"],
             cases["audio_chirp_2s"],
             cases["interleaved_image_audio"],

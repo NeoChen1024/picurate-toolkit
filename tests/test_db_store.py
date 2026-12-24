@@ -53,6 +53,30 @@ class EmbeddingDBTests(unittest.TestCase):
                 self.assertEqual(db.model_id, "model-b")
                 self.assertIsNone(db.dim)
 
+    def test_encoder_dtype_mismatch_and_legacy_compatibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Legacy DB without encoder_dtype stays compatible
+            legacy_path = os.path.join(tmp, "legacy.sqlite")
+            with EmbeddingDB(legacy_path) as db:
+                db.ensure_model("model-a")
+                db.upsert([(rec("a.jpg"), np.zeros(2, dtype=np.float32))])
+            with EmbeddingDB(legacy_path) as db:
+                db.ensure_model("model-a", encoder_dtype="fp16")
+                self.assertEqual(len(db), 1)
+
+            # New DB bound with encoder_dtype refuses mixing fp16 and fp32 without reset
+            typed_path = os.path.join(tmp, "typed.sqlite")
+            with EmbeddingDB(typed_path) as db:
+                db.ensure_model("model-a", encoder_dtype="fp16")
+                db.upsert([(rec("a.jpg"), np.zeros(2, dtype=np.float32))])
+            with EmbeddingDB(typed_path) as db:
+                db.ensure_model("model-a", encoder_dtype="fp16")
+                with self.assertRaises(ModelMismatchError):
+                    db.ensure_model("model-a", encoder_dtype="fp32")
+                db.ensure_model("model-a", encoder_dtype="fp32", reset_on_mismatch=True)
+                self.assertEqual(len(db), 0)
+                self.assertEqual(db.encoder_dtype, "fp32")
+
 
 if __name__ == "__main__":
     unittest.main()

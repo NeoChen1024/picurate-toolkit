@@ -1,4 +1,5 @@
 import os
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -143,6 +144,54 @@ class PixelCheckCliTests(unittest.TestCase):
         self.assertEqual(res.exit_code, 0, res.output)
         self.assertEqual(sorted(os.listdir(self.trash)), ["b.jpg"])
         self.assertEqual(sorted(os.listdir(base)), ["a.png"])
+
+    def test_default_policy_is_highest_quality_and_import_guards_overlapping_paths(self):
+        from picurate.dedupe import review as rv
+
+        project = Project(os.path.join(self.tmp.name, "hq_project"), create=True)
+        self.projects.append(project)
+        project.import_images([self.img])
+        by_name = {row["path"]: (item, row["source_id"]) for item, row in project.items.items()}
+        # b.jpg has larger byte size (500) than a.png (200), but lower resolution (320x240 vs 640x480)
+        recs = [
+            ImageRecord("a.png", 1.0, 200, 640, 480, "PNG", by_name["a.png"][1], by_name["a.png"][0]),
+            ImageRecord("b.jpg", 2.0, 500, 320, 240, "JPEG", by_name["b.jpg"][1], by_name["b.jpg"][0]),
+        ]
+        res = self.run_cli(
+            "run",
+            str(project.directory),
+            "--no-pixel-check",
+            records=recs,
+            emb=np.array([[0.0], [0.02]], dtype=np.float32),
+        )
+        self.assertEqual(res.exit_code, 0, res.output)
+        with rv.ReviewDB(str(project.directory / REVIEW)) as review:
+            self.assertEqual(review.get_meta("policy"), "highest-quality")
+            gid = review.groups()[0].id
+            self.assertEqual({m.path: m.keep for m in review.members(gid)}, {"a.png": True, "b.jpg": False})
+
+        # `dedupe import` refuses --import-image-dir overlapping a project source folder
+        bad = CliRunner().invoke(cli, ["import", "-i", self.img, str(project.directory), "--skip-update"])
+        self.assertNotEqual(bad.exit_code, 0)
+        self.assertIn("overlaps project source folder", bad.output)
+
+    def test_native_config_logs_warning_when_pytorch_cli_flags_are_ignored(self):
+        from picurate.tagger.cli import cli as tag_cli
+
+        cfg_file = os.path.join(self.tmp.name, "config.toml")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            f.write('[backend]\nmode = "native_daemon"\nnative_endpoint = "unix:///tmp/nonexistent-picurate.sock"\n')
+        img_dir = os.path.join(self.tmp.name, "one_img")
+        os.makedirs(img_dir)
+        shutil.copy2(os.path.join(self.img, "a.png"), os.path.join(img_dir, "a.png"))
+        with mock.patch.dict(os.environ, {"PICURATE_CONFIG": cfg_file}):
+            with self.assertLogs("picurate.tagger.cli", level="WARNING") as tag_logs:
+                res = CliRunner().invoke(tag_cli, ["run", img_dir, "--device", "cuda", "--dtype", "bf16", "--compile"])
+            self.assertNotEqual(res.exit_code, 0)
+            self.assertTrue(
+                any("--device" in msg and "--dtype" in msg and "--compile" in msg for msg in tag_logs.output),
+                tag_logs.output,
+            )
 
 
 if __name__ == "__main__":

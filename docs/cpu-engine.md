@@ -168,7 +168,7 @@ Shared execution mechanisms:
 - Fused multi-projection calls (`linear_fused`) pack or quantize input activations once across Q/K/V or gate/up projections.
 - Norms, `gelu_tanh`, RoPE, row-max, polynomial `exp`, and online-softmax rescaling run vectorized through `FloatIsa`.
 - Attention runs blocked online softmax (32-query x 32-key tiles) with structured window and validity-mask tile skipping.
-- When `(head, query_block)` tasks do not saturate active worker threads on long sequences or high-resolution probe pooling, attention splits key/value blocks across deterministic stripes (`Split-KV`) and merges partial `(max, sum, out)` states in fixed stripe order.
+- When `(head, query_block)` tasks do not saturate active worker threads on long sequences or high-resolution probe pooling, attention splits key/value blocks across active worker threads (`Split-KV`) and merges partial `(max, sum, out)` states in stripe order.
 
 ## Quantization
 
@@ -184,10 +184,15 @@ Shared execution mechanisms:
 
 ## Image and audio preprocessing
 
-The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images and `WAV`, `FLAC`, `MP3`, `OGG`/Vorbis, `M4A`/`AAC`, and `AIFF` audio in pure Rust without external C libraries.
+The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images and `WAV`, `FLAC`, `MP3`, `OGG`/Vorbis, `M4A`/`AAC`, and `AIFF` audio in pure Rust without external C libraries. Python and Rust decoders share one canonical RGB8 image decoding policy (`src/picurate/common/images.py` and `native/src/image.rs`):
 
-- `peek_image_dimensions` and `decode_image` inspect image headers first and enforce pixel and allocation limits through `image::Limits` before decoding RGB8 pixels.
-- If a PNG file carries a corrupt metadata or chunk CRC checksum, the decoder falls back to `png::Decoder` with `ignore_checksums(true)`.
+- `peek_image_dimensions` and `decode_image_with_policy` inspect headers first and enforce pixel and allocation limits through `image::Limits` before allocating pixel buffers.
+- Every decoder applies EXIF Orientation `1` through `8` (`JPEG` APP1, `PNG` `eXIf`, `WebP` `EXIF`, and `TIFF` IFD0 tag `0x0112`), and reports oriented `(width, height)`.
+- 16-bit channels convert to 8-bit with rounded scaling `((v * 255 + 32767) / 65535)`.
+- Alpha channels and `tRNS` color-key transparency expand to RGBA and composite onto a stage-specific background:
+  - Mid-grey `(128, 128, 128)` (`AlphaPolicy::CompositeGrey128`) for SigLIP2, EmbeddingGemma 2, `pixel_check`, and Curation duplicate views.
+  - White `(255, 255, 255)` (`AlphaPolicy::CompositeWhite255`) for PixAI Tagger and Dataset Editor.
+- If a PNG file carries a corrupt metadata or chunk CRC checksum, the decoder falls back to `png::Decoder` with `ignore_checksums(true)` under the same 16-bit, `tRNS`, and EXIF rules.
 - Uint8 RGB resizing uses `fast_image_resize` with AVX2 convolution kernels in two 1-D passes to match reference rounding order: horizontal-first `CatmullRom` for EmbeddingGemma 2 and Pillow pass-ordered `Bilinear` for SigLIP2 NaFlex.
 - SigLIP2's 16 x 16 x 1152 `f32` position-embedding grid resizes per spatial shape with antialiased FP32 bilinear interpolation and caches results within each batch.
 - `symphonia` decodes audio packets and downmixes multi-channel audio to mono by channel averaging. If the source rate differs from 16,000 Hz, `rubato` resamples the mono stream with AVX-accelerated windowed-sinc interpolation; 16,000 Hz mono streams pass through unchanged.
@@ -207,7 +212,8 @@ The extension exposes:
 - `NativeEmbeddingGemma2(model_dir, *, ram=True, threads=0, worker_groups=0, isa="auto")`: encodes text (`encode_texts`), images (`encode_images`), audio (`encode_audios`), and interleaved tri-modal inputs (`encode_multimodal`) with task prompts and MRL truncation (`128`, `256`, `512`, or `768` dimensions).
 - `NativeTagger(model_dir, *, ram=True, threads=0, worker_groups=0, isa="auto")`: runs `pixai-labs/pixai-tagger-v1.0` (`ViTDetTagger`, 32 blocks with window/global axial-RoPE attention, exact `GELU`, `AttentionPool`, and 30,877-class FP32 head) in FP32 or W8A8 INT8 (`predict_u8_chw`, `predict_image_bytes`, and `stream_files`). Used by `picurate tag run` and `picurate tag update` via `--native-model-dir` (or configured backend) without importing PyTorch.
 - `list_image_files` and `stat_paths`: GIL-free Rust directory walking and sequential metadata `stat` helpers used by `picurate project import` and `picurate project sync`.
-- `SiglipBatchPrefetcher` and `TaggerBatchPrefetcher`: read files sequentially (`io_threads=1` by default so spinning disks do not thrash), compute `BLAKE3` hashes, decode without pixel caps on local collections, apply model-specific alpha rules (drop alpha for SigLIP2, composite on white for `ViTDetTagger`), resize on Rayon threads, and copy compact `uint8` batches into caller-supplied pinned staging buffers. Unsupported or truncated files fall back to Pillow in Python.
+- `SiglipBatchPrefetcher` and `TaggerBatchPrefetcher`: read files sequentially (`io_threads=1` by default so spinning disks do not thrash), compute `BLAKE3` hashes, decode up to 512 Mpx on local collections, apply EXIF orientation and stage alpha compositing (mid-grey `(128, 128, 128)` for SigLIP2, white `(255, 255, 255)` for `ViTDetTagger`), resize on Rayon threads, and copy compact `uint8` batches into caller-supplied pinned staging buffers. Unsupported or truncated files fall back to Pillow in Python.
+- `decode_rgb_u8`: decodes encoded image bytes into EXIF-oriented `uint8` RGB `(width, height, format, array)` with `"grey128"` or `"white255"` alpha compositing.
 - `check_pixel_pairs`: runs the `pixel_check` algorithm in Rust on Rayon threads with mid-grey `(128, 128, 128)` alpha compositing, `Box` resize, Pillow-matching 3-pass extended box `GaussianBlur(1.5)`, integral-image `16 x 16` stride-8 window peaks, connected-component scheduling, and per-worker byte-budgeted LRU caches.
 - `f16_row_norms`, `f16_cosine_scores`, `l2_distance_block_f16`, `l2_distance_block_f32`, `find_close_pairs_f16`, and `find_close_pairs_f32`: `F16C` plus `AVX2` or `AVX512F` direct-difference kernels that let `picurate dedupe` and `picurate gui` Culling run CPU similarity matching and culling without importing PyTorch.
 
@@ -220,7 +226,7 @@ The `picurate-cpu serve` daemon loads any non-empty subset of EmbeddingGemma 2 (
 - Stage 2 enqueues compact text, pre-downscaled image, pre-extracted Log-Mel audio, or preprocessed tagger requests into a lock-free-across-await fair scheduler.
 - Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, enforces `--request-timeout-ms` (`HTTP 504`), and drops disconnected client requests before compute and between image sub-batches.
 
-On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), rejects new work with `HTTP 503`, drains in-flight requests up to `--drain-timeout-ms`, emits a shutdown summary, and unlinks any Unix socket file.
+On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), closes TCP and Unix listeners immediately (new connections receive connection refused), drains accepted in-flight requests up to `--drain-timeout-ms` (a second signal skips the remaining drain), emits a shutdown summary, and unlinks any owned Unix socket file.
 
 Daemon observability and request logging:
 
@@ -229,7 +235,7 @@ Daemon observability and request logging:
 - `--log-timestamps` selects `auto` (default), `on`, or `off`. In `auto` mode, the server omits timestamps in `text` logs when `JOURNAL_STREAM` is set under `systemd`.
 - Each `/v1/embeddings` and `/v1/tag` request preserves a valid printable-ASCII `X-Request-Id` header (up to 128 bytes) or assigns a monotonic ID (`r000001`). The server echoes `X-Request-Id` on every response and attaches `Server-Timing` (`decode`, `queue`, `compute`, `total`) on `HTTP 200`.
 - Request logs record model, request kind (`text`, `image`, `audio`, or `multimodal`), counts, stage timings, pure-inference throughput (`tok_per_s` and `img_per_s`), worker group, and coalesced batch size. Logs never include user prompts or raw media payloads.
-- `--slow-request-ms` logs completed requests at `WARN` with `slow=true` when total latency reaches the threshold. Client disconnects log `status=499` (`code="client_cancelled"`). `--stats-interval-secs` emits periodic rolling throughput and queue-peak summaries whenever traffic occurs.
+- `--slow-request-ms` logs completed requests at `WARN` with `slow=true` when total latency reaches the threshold. Client disconnects log `status=499` (`code="client_cancelled"`), and requests cut by drain expiry log `status=504` (`code="server_drain_timeout"`). `--stats-interval-secs` emits periodic rolling throughput and queue-peak summaries whenever traffic occurs.
 
 CLI commands (`picurate-cpu`):
 
@@ -252,12 +258,12 @@ Built-in benchmarking (`picurate-cpu bench`):
 HTTP endpoints:
 
 - `GET /health`: reports daemon status, active ISA, total threads, worker groups, decode threads, NUMA replicas, and live queue/decode gauges.
-- `GET /readyz`: returns `HTTP 200` when accepting traffic and `HTTP 503` when draining or when queue depth permits are exhausted.
+- `GET /readyz`: returns `HTTP 200` when accepting traffic and `HTTP 503` when queue depth permits are exhausted.
 - `GET /metrics`: exposes Prometheus text counters, gauges, per-`(model, kind)` request/sample/token counters, and total-latency and compute-latency histograms (`picurate_cpu_request_duration_seconds` and `picurate_cpu_compute_duration_seconds`).
 - `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-{fp32|w8a8}@{patch_budget}`), dimensions, `image_supported`, `audio_supported`, `max_audio_seconds`, and SigLIP2 logit parameters.
 - `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"text"`, `"image_url"`, `"input_audio"` (`{"data": "<base64>", "format": "wav"}`), and `"audio_url"` (`"data:audio/...;base64,..."`) content parts (freely interleaved on `embeddinggemma-2`), `"encoding_format"` (`"float"` or `"base64"`), and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate dedupe` and `picurate gui` Culling).
 - `GET /v1/tagger/vocabulary`: returns the loaded `pixai-tagger-v1.0` vocabulary (`tags`, `tags_split`, `category_best_threshold`, `tags_best_threshold`, `model_id`, `precision`, `dtype_name`, `image_size`, `num_classes`).
-- `POST /v1/tag`: tags one or more base64/data-URL images with `pixai-tagger-v1.0`. `"encoding_format"` selects `"sparse"` (default: tags with `prob >= score_floor`, default `0.05`, plus all 4 rating tags), `"probs_base64"` (base64 little-endian `f32[30877]`, used by `picurate tag --native-endpoint`), or `"caption"` (server-rendered caption text and tag entries). Accepts all `picurate tag` captioning options (`style`: `anima`/`sdxl`, `threshold`, per-category `*_threshold`, `no_artist`, `override_artist_tag`, `rating`, `meta`, `resolution`, `prefix`, `always_first_tags`, `undesired_tags`, `tag_replacement`, `caption_separator`, plus `include_caption` and `include_scored`), either flat at top-level or nested under `"caption"`.
+- `POST /v1/tag`: tags one or more base64/data-URL images with `pixai-tagger-v1.0`. `"encoding_format"` selects `"sparse"` (default: tags with `prob >= score_floor`, default `0.05`, plus all 4 rating tags), `"probs_base64"` (base64 little-endian `f32[30877]`, used by `picurate tag --native-endpoint`), or `"caption"` (server-rendered caption text and tag entries). Accepts all `picurate tag` captioning options (`style`: `anima`/`sdxl`, `threshold`, `thresholds`, per-category `*_threshold`, `no_artist`, `override_artist_tag`, `rating`, `meta`, `resolution`, `prefix`, `always_first_tags`, `undesired_tags`, `tag_replacement`, `caption_separator`, plus `include_caption` and `include_scored`), either flat at top-level or nested under `"caption"`.
 
 Python tools in `native/tools/` (run with `.venv/bin/python`):
 
@@ -279,7 +285,7 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 | W8A8 INT8 final embedding | FP32 engine | Mean cosine `>= 0.995`, minimum cosine `>= 0.98` |
 | PixAI Tagger FP32 / W8A8 | PyTorch FP32 `ViTDetTagger` / FP32 engine | FP32 rel L2 `<= 1e-4`; W8A8 mean cosine `>= 0.9999`, Danbooru tag F1 `>= 0.99` |
 | PixAI Tagger server captions | `src/picurate/tagger/captions.py` | Exact character-for-character match across `anima` and `sdxl` options |
-| Determinism | Repeat run on same build and ISA | Bitwise identical output |
+| Determinism | Repeat run on same build, ISA, thread count, and batch shape | Bitwise identical output (cosine `>= 0.9995` when thread count or dynamic micro-batching changes `Split-KV` striping) |
 
 ## Agreed future work
 

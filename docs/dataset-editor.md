@@ -41,8 +41,9 @@ escapes).
 Crop and fill rectangles are in the pixels of the EXIF-oriented original. Mean fill paints a rectangle with the
 average of a ring around it (4 px by default), not counting rectangles already painted with a mean colour (a LaMa
 repair's pixels count as picture). Image undo/redo is separate from
-caption undo. Images are rendered as 8-bit RGB: alpha, higher bit depths and ICC profiles are not kept, and animated
-files use their first frame.
+caption undo. Images decode to 8-bit RGB with alpha and `tRNS` transparency composited onto white `(255, 255, 255)`
+([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)): alpha channels, higher bit depths and ICC
+profiles are not kept in exported outputs, and animated files use their first frame.
 
 **LaMa repair** (Fill method → LaMa, then draw a rectangle) opens a mask editor on that region. A mask is generated
 there (Hi-SAM by default; SAM-TS, or SAM 2.1 with a tight box or points), adjusted with threshold, expand/contract and

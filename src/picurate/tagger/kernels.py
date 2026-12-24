@@ -32,8 +32,15 @@ except ImportError:  # pragma: no cover
     _HAS_TRITON = False
 
 # Tuned fixed tile configurations on SM 8.9 for ViTDetTagger shapes (M = B * 5184, K/N in {1024, 3072, 4736}).
+# Tagger batch size is capped at <= 64 so 32-bit Triton pointer arithmetic stays well below 2^31 - 1.
 _FP_BM, _FP_BN, _FP_BK, _FP_GM, _FP_STAGES, _FP_WARPS = 128, 128, 32, 8, 3, 4
 _I8_BM, _I8_BN, _I8_BK, _I8_GM, _I8_STAGES, _I8_WARPS = 128, 64, 128, 8, 3, 4
+_TRITON_I32_MAX = (1 << 31) - 1
+
+
+def _check_triton_i32_elements(numel: int, op_name: str) -> None:
+    if numel > _TRITON_I32_MAX:
+        raise ValueError(f"{op_name} tensor ({numel} elements) exceeds 32-bit Triton offset limit; use batch_size <= 64")
 
 
 if _HAS_TRITON:
@@ -300,6 +307,7 @@ def _fp_triton_mm(
 ) -> torch.Tensor:
     m, k = x.shape
     n = w.shape[0]
+    _check_triton_i32_elements(m * max(k, n), "fp_triton_mm")
     out = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m == 0 or n == 0:
         return out
@@ -361,6 +369,7 @@ def _w8a8_triton_mm(
 ) -> torch.Tensor:
     m, k = x_q.shape
     n = w_int8.shape[0]
+    _check_triton_i32_elements(m * max(k, n), "w8a8_triton_mm")
     out = torch.empty((m, n), device=x_q.device, dtype=out_dtype)
     if m == 0 or n == 0:
         return out
@@ -477,6 +486,7 @@ def quantize_rowwise_triton(
         return x_q, x_scale_col.squeeze(-1)
     x_c = x_2d.contiguous()
     m, k = x_c.shape
+    _check_triton_i32_elements(m * k, "quantize_rowwise_triton")
     x_q = torch.empty((m, k), device=x_c.device, dtype=torch.int8)
     x_scale = torch.empty((m,), device=x_c.device, dtype=torch.float32)
     if m == 0 or k == 0:
@@ -572,6 +582,7 @@ def qkv_split_rope(
         and half_d > 0
         and (half_d & (half_d - 1)) == 0
     ):
+        _check_triton_i32_elements(b * seq_len * c3, "qkv_split_rope")
         qkv_3d = qkv.reshape(b, seq_len, c3).contiguous()
         q = torch.empty((b, num_heads, seq_len, head_dim), device=qkv.device, dtype=qkv.dtype)
         k = torch.empty_like(q)

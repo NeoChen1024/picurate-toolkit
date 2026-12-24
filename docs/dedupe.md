@@ -15,7 +15,7 @@ human in [curation](curate.md).
 Find the duplicate groups of a project (`picurate project sync` first picks up new and changed files):
 
 ```shell
-picurate dedupe run library -k highest-quality                     # only what the pixel check decides
+picurate dedupe run library                                        # only what the pixel check decides
 picurate dedupe run library --review-threshold 1.5                 # also store looser groups for review
 picurate dedupe status library
 ```
@@ -87,7 +87,7 @@ keeps, and is never re-derived: a human decision is only replaced by another one
   human, and `picurate dedupe import` never counts one as already present.
 * `--pixel-buffer` (default 2048 MiB): decoded pixels the pixel check keeps across all its processes, so an image
   shared by several pairs is decoded once.
-* `-k, --keeping-logic` (default `largest`) and `--keeping-config`: see [keeping policies](#keeping-policies).
+* `-k, --keeping-logic` (default `highest-quality`) and `--keeping-config`: see [keeping policies](#keeping-policies).
 * `picurate dedupe import`: `--trash-dir` (omit it to only report) and `-n, --dry-run`. Images of the project that are
   excluded do not count as already present. `--import-db` keeps the import side's embeddings for the next run or for
   `update-db --reuse-from`; without it they go to a temporary file. Duplicates within the import directory are not
@@ -165,9 +165,11 @@ since attaching the other copies to a page is a guess.
 ## How it works
 
 **Database.** Table `embeddings` has one row per image: the [item ID](project.md#sources-and-identity) with the source
-ID and path (relative to the source folder) it is derived from, `mtime`, `size`, `width`, `height`, `format` as
-observed at encoding time, `blake3` of the file contents (hashed by the decode worker from the bytes it reads anyway),
-and the raw little-endian float16 embedding. Table `meta` records `model_id`, `dim`, `dtype`
+ID and path (relative to the source folder) it is derived from, `mtime`, `size`, EXIF-oriented `width` and `height`,
+`format` as observed at encoding time, `blake3` of the file contents (hashed by the decode worker from the bytes it
+reads anyway), and the raw little-endian float16 embedding. Decoders apply EXIF orientation and composite alpha and
+`tRNS` transparency onto mid-grey `(128, 128, 128)` across every Python and Rust path
+([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Table `meta` records `model_id`, `dim`, `dtype`
 and `schema_version`; a database of another model or schema version is refused unless `--force-update` rebuilds it. FP16 storage is lossless: the model runs in FP16 on CUDA, so
 every value it emits is already an FP16 number. On update, stored mtimes are compared with the files on disk; changed
 or new images are (re)encoded. Writes are committed per batch, so an interrupted run keeps its progress. `update-db --reuse-from OTHER.sqlite` first hashes the images that need encoding and copies

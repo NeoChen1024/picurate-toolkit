@@ -20,7 +20,7 @@ from typing import TypeVar
 import PIL.Image
 from blake3 import blake3
 
-from .images import ImageRecord, Item, Roots
+from .images import ImageRecord, Item, Roots, exif_oriented_size
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ def _load_image(
         digest = blake3(data).digest()
         with PIL.Image.open(io.BytesIO(data)) as img:
             fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
-            width, height = img.size
+            width, height = exif_oriented_size(img)
             arrays = preprocessor(img)
         record = ImageRecord(item.path, st.st_mtime, st.st_size, width, height, fmt, item.source_id, item.id, digest)
         return image_path, (record, arrays)

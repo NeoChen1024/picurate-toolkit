@@ -183,6 +183,27 @@ class ReviewDBTests(unittest.TestCase):
         self.db.upsert_groups(bigger, LARGEST, 0.1)
         self.assertEqual(self.db.group(new.id).status, "pending")
 
+    def test_untouched_policy_change_updates_keeps_and_trashed_loser_keeps_group_open(self):
+        policies = builtin_policies()
+        r_hi = ImageRecord("hi.png", 10.0, 100, 1000, 1000, "PNG")
+        r_lo = ImageRecord("lo.jpg", 20.0, 300, 500, 500, "JPEG")
+        edge = [(r_hi.id, r_lo.id, 0.35)]
+
+        # Untouched group updates keeps when switching from `largest` (lo.jpg) to `highest-quality` (hi.png)
+        self.db.upsert_groups([([r_hi, r_lo], edge)], policies["largest"], 0.1)
+        gid = self.db.groups()[0].id
+        self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"hi.png": False, "lo.jpg": True})
+        self.db.upsert_groups([([r_hi, r_lo], edge)], policies["highest-quality"], 0.1)
+        self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"hi.png": True, "lo.jpg": False})
+        self.assertFalse(self.db.undo(gid))
+
+        # Once decided and lo.jpg is moved to project trash (absent from next matching scope), group stays `decided`
+        self.db.decide(gid, status="decided")
+        stats = self.db.upsert_groups([], policies["highest-quality"], 0.1, preserved_absent={r_lo.id})
+        self.assertEqual(stats.stale, 0)
+        self.assertEqual(self.db.group(gid).status, "decided")
+        self.assertEqual(self.db.losers(), {r_lo.id: (gid, [r_hi.id])})
+
 
 class CliReviewTests(unittest.TestCase):
     def setUp(self):

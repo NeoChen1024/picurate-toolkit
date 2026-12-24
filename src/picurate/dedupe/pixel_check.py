@@ -34,6 +34,8 @@ import PIL.Image
 import PIL.ImageFile
 import PIL.ImageFilter
 
+from ..common.images import ALPHA_BG_GREY128, load_canonical_rgb
+
 logger = logging.getLogger(__name__)
 
 # Same leniency as the encoder.
@@ -84,14 +86,8 @@ def compression_only(peak: float, mean: float) -> bool:
 
 
 def load_rgb(path: str) -> PIL.Image.Image:
-    """Decode to RGB; transparency is composited on mid-grey so hidden colours under alpha do not count."""
-    with PIL.Image.open(path) as img:
-        img.load()
-        if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
-            rgba = img.convert("RGBA")
-            background = PIL.Image.new("RGBA", rgba.size, (128, 128, 128, 255))
-            return PIL.Image.alpha_composite(background, rgba).convert("RGB")
-        return img.convert("RGB")
+    """Decode to canonical EXIF-oriented RGB8; transparency is composited on mid-grey (128, 128, 128)."""
+    return load_canonical_rgb(path, background=ALPHA_BG_GREY128)
 
 
 def _window_means(d: np.ndarray, w: int) -> np.ndarray:

@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -19,6 +20,7 @@ from picurate.tagger.captions import (
     CaptionOptions,
     Vocabulary,
     expand_character,
+    format_replacements,
     parse_replacements,
     prompt_form,
     resolution_tags,
@@ -26,6 +28,7 @@ from picurate.tagger.captions import (
 from picurate.tagger.cli import cli
 from picurate.tagger.model import TaggerConfig, TaggerPreprocess, ViTDetTagger, load_model
 from picurate.tagger.tag_db import Binding, TagDB, TagDBMismatchError
+from picurate.tagger.tagger import MAX_TAGGER_BATCH_SIZE, validate_tagger_batch_size
 
 # A vocabulary in the checkpoint's layout (category blocks in this order, "style" = artists), general tags in
 # popularity order like the real one.
@@ -73,7 +76,18 @@ class CaptionTests(unittest.TestCase):
         self.vocab = Vocabulary.from_config(CONFIG)
 
     def caption(self, probs=SCENE, size=(1000, 1300), **kw) -> str:
-        return Captioner(self.vocab, CaptionOptions(**kw)).caption(probs, *size).text
+        opts = CaptionOptions(**kw)
+        cap_default = Captioner(self.vocab, opts)
+        out_default = cap_default.caption(probs, *size)
+        if cap_default._native is not None:
+            cap_py = Captioner(self.vocab, opts)
+            cap_py._native = None
+            out_py = cap_py.caption(probs, *size)
+            self.assertEqual(out_default.entries, out_py.entries)
+            self.assertEqual(out_default.scored, out_py.scored)
+            batch_out = cap_default.caption_batch(np.expand_dims(probs, 0), [size[0]], [size[1]])
+            self.assertEqual(batch_out[0].entries, out_py.entries)
+        return out_default.text
 
     def test_helpers(self):
         self.assertEqual(prompt_form("long_hair"), "long hair")
@@ -86,8 +100,31 @@ class CaptionTests(unittest.TestCase):
         self.assertEqual(resolution_tags(3200, 100), ["highres", "absurdres"])
         self.assertEqual(resolution_tags(1000, 10000), ["highres", "absurdres", "incredibly_absurdres"])
         self.assertEqual(parse_replacements(r"a b,c;x\,y,z"), {"a_b": "c", "x,y": "z"})
+        tricky = {"a,b": "c;d", r"x\y": "", "simple_background": "white_background"}
+        self.assertEqual(parse_replacements(format_replacements(tricky)), tricky)
         with self.assertRaises(ValueError):
             parse_replacements("a,b,c")
+
+    def test_float32_threshold_boundaries_match_across_python_rust_and_db(self):
+        # IEEE-754 binary32 values where float32(t) < float64(t): 0.24, 0.35, 0.7
+        p = _probs(
+            **{"1girl": 0.24, "fate_(series)": 0.24, "some_artist": 0.35, "artoria_pendragon_(fate)": 0.7},
+            rating__g=0.8,
+        )
+        text = self.caption(
+            p,
+            style="anima",
+            thresholds={"general": 0.24, "copyright": 0.24, "artist": 0.35, "character": 0.7},
+        )
+        for expected_tag in ("1girl", "fate (series)", "@some artist", "artoria pendragon (fate)"):
+            self.assertIn(expected_tag, text)
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = cli_mod.ImageRecord("a.png", 1.0, 10, 800, 800, "PNG")
+            with TagDB(os.path.join(tmp, "t.sqlite")) as db:
+                db.bind(Binding("m@1", "fp16", 0.24), self.vocab)
+                db.store([(rec, p)], self.vocab)
+                ((_, loaded),) = list(db.scores(None, len(TAGS)))
+                self.assertEqual(loaded[TAGS.index("1girl")], np.float32(0.24))
 
     def test_anima_sections(self):
         text = self.caption(style="anima", prefix=["masterpiece", "best quality"], thresholds={"artist": 0.5})
@@ -241,6 +278,18 @@ class CliTests(unittest.TestCase):
                 rows = [json.loads(line) for line in f]
             self.assertEqual(sorted(os.path.basename(row["image_path"]) for row in rows), ["a.png", "b.webp"])
             self.assertEqual(next(row for row in rows if row["image_path"].endswith("a.png"))["image_size"], [64, 32])
+
+            # Guard against overwriting source images via --caption-extension and against >64 Triton batch overflow
+            a_path = Path(image_dir) / "a.png"
+            a_bytes = a_path.read_bytes()
+            bad_ext = runner.invoke(cli, base + ["--caption-extension", ".png"])
+            self.assertNotEqual(bad_ext.exit_code, 0)
+            self.assertEqual(a_path.read_bytes(), a_bytes)
+            bad_bs = runner.invoke(cli, ["run", image_dir, "--model", model_dir, "-b", str(MAX_TAGGER_BATCH_SIZE + 1)])
+            self.assertNotEqual(bad_bs.exit_code, 0)
+            self.assertEqual(validate_tagger_batch_size(MAX_TAGGER_BATCH_SIZE), MAX_TAGGER_BATCH_SIZE)
+            with self.assertRaises(ValueError):
+                validate_tagger_batch_size(MAX_TAGGER_BATCH_SIZE + 1)
 
 
 class TagDBTests(unittest.TestCase):

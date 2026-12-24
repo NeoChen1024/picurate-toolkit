@@ -16,6 +16,48 @@ thread_local! {
     static QUANT_WORKSPACE: RefCell<QuantWorkspace> = RefCell::new(QuantWorkspace::default());
 }
 
+struct Fp32WorkspaceGuard(Vec<f32>);
+
+impl Fp32WorkspaceGuard {
+    fn take() -> Self {
+        let buf = FP32_ACT_WORKSPACE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self(buf)
+    }
+}
+
+impl Drop for Fp32WorkspaceGuard {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        FP32_ACT_WORKSPACE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if buf.capacity() > slot.capacity() {
+                *slot = buf;
+            }
+        });
+    }
+}
+
+struct QuantWorkspaceGuard(QuantWorkspace);
+
+impl QuantWorkspaceGuard {
+    fn take() -> Self {
+        let ws = QUANT_WORKSPACE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self(ws)
+    }
+}
+
+impl Drop for QuantWorkspaceGuard {
+    fn drop(&mut self) {
+        let ws = std::mem::take(&mut self.0);
+        QUANT_WORKSPACE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if ws.q_x.capacity() > slot.q_x.capacity() {
+                *slot = ws;
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 struct QuantWorkspace {
     q_x: Vec<u8>,
@@ -186,96 +228,95 @@ fn run_fp32_parts<I: FloatIsa>(isa: I, x: &[f32], rows: usize, in_dim: usize, sp
         size_of::<f32>(),
     );
 
-    FP32_ACT_WORKSPACE.with(|cell| {
-        let mut packed_act = cell.borrow_mut();
-        let group_stride = in_dim * MR;
-        packed_act.resize(groups * group_stride, 0.0);
-        let packed_slice: &mut [f32] = &mut packed_act;
-        if parallel && rows * in_dim >= 32_768 && groups >= 2 {
-            crate::runtime::install(|| {
-                packed_slice
-                    .par_chunks_mut(group_stride)
-                    .enumerate()
-                    .for_each(|(g, dst_g)| pack_fp32_activation_group(x, rows, in_dim, g, dst_g));
-            });
-        } else {
-            for (g, dst_g) in packed_slice.chunks_exact_mut(group_stride).enumerate() {
-                pack_fp32_activation_group(x, rows, in_dim, g, dst_g);
-            }
+    let mut packed_guard = Fp32WorkspaceGuard::take();
+    let packed_act = &mut packed_guard.0;
+    let group_stride = in_dim * MR;
+    packed_act.resize(groups * group_stride, 0.0);
+    let packed_slice: &mut [f32] = packed_act;
+    if parallel && rows * in_dim >= 32_768 && groups >= 2 {
+        crate::runtime::install(|| {
+            packed_slice
+                .par_chunks_mut(group_stride)
+                .enumerate()
+                .for_each(|(g, dst_g)| pack_fp32_activation_group(x, rows, in_dim, g, dst_g));
+        });
+    } else {
+        for (g, dst_g) in packed_slice.chunks_exact_mut(group_stride).enumerate() {
+            pack_fp32_activation_group(x, rows, in_dim, g, dst_g);
         }
-        let ap_ptr = packed_act.as_ptr() as usize;
+    }
+    let ap_ptr = packed_act.as_ptr() as usize;
 
-        let exec_tile = |start_row: usize, end_row: usize, global_p0: usize, global_p1: usize| {
-            for &(spec_idx, sp0, sp1) in &spec_panel_ranges {
-                let lo = global_p0.max(sp0);
-                let hi = global_p1.min(sp1);
-                if lo >= hi {
-                    continue;
-                }
-                let panel_start = lo - sp0;
-                let panel_end = hi - sp0;
-                let spec = specs[spec_idx];
-                let bias_base = (spec.bias_ptr != 0).then_some(spec.bias_ptr as *const f32);
-                let mut jc = panel_start;
-                while jc < panel_end {
-                    let p_end = (jc + NC_PANELS).min(panel_end);
-                    let mut pc = 0usize;
-                    while pc < in_dim {
-                        let k_len = (in_dim - pc).min(KC);
-                        let accumulate = pc > 0;
-                        let mut ic = start_row;
-                        while ic < end_row {
-                            let m_end = (ic + MC).min(end_row);
-                            unsafe {
-                                isa.gemm_packed_panels(
-                                    ap_ptr as *const f32,
-                                    in_dim,
-                                    pc,
-                                    k_len,
-                                    spec.weight_ptr as *const f32,
-                                    jc,
-                                    p_end,
-                                    spec.out_ptr as *mut f32,
-                                    spec.out_dim,
-                                    ic,
-                                    m_end,
-                                    bias_base,
-                                    accumulate,
-                                );
-                            }
-                            ic += MC;
+    let exec_tile = |start_row: usize, end_row: usize, global_p0: usize, global_p1: usize| {
+        for &(spec_idx, sp0, sp1) in &spec_panel_ranges {
+            let lo = global_p0.max(sp0);
+            let hi = global_p1.min(sp1);
+            if lo >= hi {
+                continue;
+            }
+            let panel_start = lo - sp0;
+            let panel_end = hi - sp0;
+            let spec = specs[spec_idx];
+            let bias_base = (spec.bias_ptr != 0).then_some(spec.bias_ptr as *const f32);
+            let mut jc = panel_start;
+            while jc < panel_end {
+                let p_end = (jc + NC_PANELS).min(panel_end);
+                let mut pc = 0usize;
+                while pc < in_dim {
+                    let k_len = (in_dim - pc).min(KC);
+                    let accumulate = pc > 0;
+                    let mut ic = start_row;
+                    while ic < end_row {
+                        let m_end = (ic + MC).min(end_row);
+                        unsafe {
+                            isa.gemm_packed_panels(
+                                ap_ptr as *const f32,
+                                in_dim,
+                                pc,
+                                k_len,
+                                spec.weight_ptr as *const f32,
+                                jc,
+                                p_end,
+                                spec.out_ptr as *mut f32,
+                                spec.out_dim,
+                                ic,
+                                m_end,
+                                bias_base,
+                                accumulate,
+                            );
                         }
-                        pc += KC;
+                        ic += MC;
                     }
-                    jc += NC_PANELS;
+                    pc += KC;
                 }
+                jc += NC_PANELS;
             }
-        };
-
-        if parallel {
-            let task_count = row_bands * n_chunks;
-            crate::runtime::install(|| {
-                (0..task_count).into_par_iter().for_each(|task| {
-                    let band = task / n_chunks;
-                    let nc = task % n_chunks;
-                    let g0 = band * groups / row_bands;
-                    let g1 = (band + 1) * groups / row_bands;
-                    if g0 >= g1 {
-                        return;
-                    }
-                    let start_row = g0 * MR;
-                    let end_row = (g1 * MR).min(rows);
-                    let p0 = nc * total_panels / n_chunks;
-                    let p1 = (nc + 1) * total_panels / n_chunks;
-                    if p0 < p1 {
-                        exec_tile(start_row, end_row, p0, p1);
-                    }
-                });
-            });
-        } else {
-            exec_tile(0, rows, 0, total_panels);
         }
-    });
+    };
+
+    if parallel {
+        let task_count = row_bands * n_chunks;
+        crate::runtime::install(|| {
+            (0..task_count).into_par_iter().for_each(|task| {
+                let band = task / n_chunks;
+                let nc = task % n_chunks;
+                let g0 = band * groups / row_bands;
+                let g1 = (band + 1) * groups / row_bands;
+                if g0 >= g1 {
+                    return;
+                }
+                let start_row = g0 * MR;
+                let end_row = (g1 * MR).min(rows);
+                let p0 = nc * total_panels / n_chunks;
+                let p1 = (nc + 1) * total_panels / n_chunks;
+                if p0 < p1 {
+                    exec_tile(start_row, end_row, p0, p1);
+                }
+            });
+        });
+    } else {
+        exec_tile(0, rows, 0, total_panels);
+    }
 }
 
 fn run_int8_parts<I: Int8Isa>(
@@ -301,127 +342,126 @@ fn run_int8_parts<I: Int8Isa>(
     let (parallel, row_bands, n_chunks) =
         select_2d_grid(rows, mr, in_dim, total_panels, total_out, threads, 1);
 
-    QUANT_WORKSPACE.with(|cell| {
-        let mut ws = cell.borrow_mut();
-        ws.resize(rows, mr, in_dim);
-        let qx_ptr = ws.q_x.as_ptr() as usize;
-        let ax_ptr = ws.abs_x.as_ptr() as usize;
-        let sa_ptr = ws.scale_a.as_ptr() as usize;
-        let x_ptr = x.as_ptr() as usize;
-        let sm_ptr = smooth_inv.map_or(0, |s| s.as_ptr() as usize);
+    let mut ws_guard = QuantWorkspaceGuard::take();
+    let ws = &mut ws_guard.0;
+    ws.resize(rows, mr, in_dim);
+    let qx_ptr = ws.q_x.as_ptr() as usize;
+    let ax_ptr = ws.abs_x.as_ptr() as usize;
+    let sa_ptr = ws.scale_a.as_ptr() as usize;
+    let x_ptr = x.as_ptr() as usize;
+    let sm_ptr = smooth_inv.map_or(0, |s| s.as_ptr() as usize);
 
-        let exec_tile = |start_row: usize, end_row: usize, global_p0: usize, global_p1: usize| {
-            let mut ic = start_row;
-            while ic < end_row {
-                let m_end = (ic + mc).min(end_row);
-                for &(spec_idx, sp0, sp1) in &spec_panel_ranges {
-                    let lo = global_p0.max(sp0);
-                    let hi = global_p1.min(sp1);
-                    if lo >= hi {
-                        continue;
-                    }
-                    let spec = specs[spec_idx];
-                    unsafe {
-                        isa.gemm_panels(
-                            qx_ptr as *const u8,
-                            ax_ptr as *const u8,
-                            sa_ptr as *const f32,
-                            in_dim,
-                            ic,
-                            m_end,
-                            spec.packed_ptr as *const i8,
-                            spec.scale_ptr as *const f32,
-                            spec.colsum_ptr as *const f32,
-                            spec.bias_ptr as *const f32,
-                            spec.bias_ptr != 0,
-                            lo - sp0,
-                            hi - sp0,
-                            spec.out_ptr as *mut f32,
-                            spec.out_dim,
-                        );
-                    }
+    let exec_tile = |start_row: usize, end_row: usize, global_p0: usize, global_p1: usize| {
+        let mut ic = start_row;
+        while ic < end_row {
+            let m_end = (ic + mc).min(end_row);
+            for &(spec_idx, sp0, sp1) in &spec_panel_ranges {
+                let lo = global_p0.max(sp0);
+                let hi = global_p1.min(sp1);
+                if lo >= hi {
+                    continue;
                 }
-                ic += mc;
-            }
-        };
-
-        if parallel {
-            crate::runtime::install(|| {
-                {
-                    let _qp = crate::profile::scope(crate::profile::Phase::Quantization);
-                    if rows * in_dim >= 16_384 && groups >= 2 {
-                        let q_band = groups.div_ceil(threads).max(1);
-                        let q_tasks = groups.div_ceil(q_band);
-                        (0..q_tasks).into_par_iter().for_each(|t| {
-                            let g0 = t * q_band;
-                            let g1 = ((t + 1) * q_band).min(groups);
-                            if g0 < g1 {
-                                unsafe {
-                                    isa.quantize_activation_rows(
-                                        x_ptr as *const f32,
-                                        g0 * mr,
-                                        (g1 * mr).min(rows),
-                                        in_dim,
-                                        sm_ptr as *const f32,
-                                        qx_ptr as *mut u8,
-                                        ax_ptr as *mut u8,
-                                        sa_ptr as *mut f32,
-                                    );
-                                }
-                            }
-                        });
-                    } else {
-                        unsafe {
-                            isa.quantize_activation_rows(
-                                x_ptr as *const f32,
-                                0,
-                                rows,
-                                in_dim,
-                                sm_ptr as *const f32,
-                                qx_ptr as *mut u8,
-                                ax_ptr as *mut u8,
-                                sa_ptr as *mut f32,
-                            );
-                        }
-                    }
-                }
-                let task_count = row_bands * n_chunks;
-                (0..task_count).into_par_iter().for_each(|task| {
-                    let band = task / n_chunks;
-                    let nc = task % n_chunks;
-                    let g0 = band * groups / row_bands;
-                    let g1 = (band + 1) * groups / row_bands;
-                    if g0 >= g1 {
-                        return;
-                    }
-                    let start_row = g0 * mr;
-                    let end_row = (g1 * mr).min(rows);
-                    let p0 = nc * total_panels / n_chunks;
-                    let p1 = (nc + 1) * total_panels / n_chunks;
-                    if p0 < p1 {
-                        exec_tile(start_row, end_row, p0, p1);
-                    }
-                });
-            });
-        } else {
-            {
-                let _qp = crate::profile::scope(crate::profile::Phase::Quantization);
+                let spec = specs[spec_idx];
                 unsafe {
-                    isa.quantize_activation_rows(
-                        x_ptr as *const f32,
-                        0,
-                        rows,
+                    isa.gemm_panels(
+                        qx_ptr as *const u8,
+                        ax_ptr as *const u8,
+                        sa_ptr as *const f32,
                         in_dim,
-                        sm_ptr as *const f32,
-                        qx_ptr as *mut u8,
-                        ax_ptr as *mut u8,
-                        sa_ptr as *mut f32,
+                        ic,
+                        m_end,
+                        spec.packed_ptr as *const i8,
+                        spec.scale_ptr as *const f32,
+                        spec.colsum_ptr as *const f32,
+                        spec.bias_ptr as *const f32,
+                        spec.bias_ptr != 0,
+                        lo - sp0,
+                        hi - sp0,
+                        spec.out_ptr as *mut f32,
+                        spec.out_dim,
                     );
                 }
             }
-            exec_tile(0, rows, 0, total_panels);
+            ic += mc;
         }
-    });
+    };
+
+    if parallel {
+        crate::runtime::install(|| {
+            {
+                let _qp = crate::profile::scope(crate::profile::Phase::Quantization);
+                if rows * in_dim >= 16_384 && groups >= 2 {
+                    let q_band = groups.div_ceil(threads).max(1);
+                    let q_tasks = groups.div_ceil(q_band);
+                    (0..q_tasks).into_par_iter().for_each(|t| {
+                        let g0 = t * q_band;
+                        let g1 = ((t + 1) * q_band).min(groups);
+                        if g0 < g1 {
+                            unsafe {
+                                isa.quantize_activation_rows(
+                                    x_ptr as *const f32,
+                                    g0 * mr,
+                                    (g1 * mr).min(rows),
+                                    in_dim,
+                                    sm_ptr as *const f32,
+                                    qx_ptr as *mut u8,
+                                    ax_ptr as *mut u8,
+                                    sa_ptr as *mut f32,
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    unsafe {
+                        isa.quantize_activation_rows(
+                            x_ptr as *const f32,
+                            0,
+                            rows,
+                            in_dim,
+                            sm_ptr as *const f32,
+                            qx_ptr as *mut u8,
+                            ax_ptr as *mut u8,
+                            sa_ptr as *mut f32,
+                        );
+                    }
+                }
+            }
+            let task_count = row_bands * n_chunks;
+            (0..task_count).into_par_iter().for_each(|task| {
+                let band = task / n_chunks;
+                let nc = task % n_chunks;
+                let g0 = band * groups / row_bands;
+                let g1 = (band + 1) * groups / row_bands;
+                if g0 >= g1 {
+                    return;
+                }
+                let start_row = g0 * mr;
+                let end_row = (g1 * mr).min(rows);
+                let p0 = nc * total_panels / n_chunks;
+                let p1 = (nc + 1) * total_panels / n_chunks;
+                if p0 < p1 {
+                    exec_tile(start_row, end_row, p0, p1);
+                }
+            });
+        });
+    } else {
+        {
+            let _qp = crate::profile::scope(crate::profile::Phase::Quantization);
+            unsafe {
+                isa.quantize_activation_rows(
+                    x_ptr as *const f32,
+                    0,
+                    rows,
+                    in_dim,
+                    sm_ptr as *const f32,
+                    qx_ptr as *mut u8,
+                    ax_ptr as *mut u8,
+                    sa_ptr as *mut f32,
+                );
+            }
+        }
+        exec_tile(0, rows, 0, total_panels);
+    }
 }
 
 /// `out = x @ weight^T + bias`, with `x` `[rows, in_dim]` and pre-packed `weight`.

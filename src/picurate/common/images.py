@@ -8,14 +8,20 @@ go through the same code. The file is ``roots[source_id] / path``.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
+import numpy as np
 import PIL.Image
 import PIL.ImageFile
+import PIL.ImageOps
 from blake3 import blake3
+
+logger = logging.getLogger(__name__)
 
 # This is a tool for the user's own collection, not a server decoding untrusted uploads: behave like an image viewer.
 # Pillow's defaults reject images above ~179 Mpixel ("decompression bomb") and files whose data ends early, both of
@@ -27,9 +33,96 @@ PIL.ImageFile.LOAD_TRUNCATED_IMAGES = True
 # Extensions Pillow knows how to open. Anything else in the image dir (sidecar .txt, .json, ...) is ignored silently.
 IMAGE_EXTENSIONS = frozenset(ext for ext, fmt in PIL.Image.registered_extensions().items() if fmt in PIL.Image.OPEN)
 
+# Canonical alpha/tRNS compositing backgrounds:
+# - Mid-grey (128, 128, 128) for SigLIP2, EmbeddingGemma 2, pixel_check, and Curate duplicate comparison.
+# - White (255, 255, 255) for PixAI Tagger and Dataset Editor.
+ALPHA_BG_GREY128 = 128
+ALPHA_BG_WHITE255 = 255
+_EXIF_ORIENTATION_TAG = 0x0112
+_INTEGER_16_MODES = frozenset({"I;16", "I;16L", "I;16B", "I;16N", "I"})
+_ALPHA_MODES = frozenset({"RGBA", "LA", "PA", "RGBa", "La"})
+
+
+def exif_oriented_size(img: PIL.Image.Image) -> tuple[int, int]:
+    """Return ``(width, height)`` in EXIF-oriented visual coordinates without consuming ``img.fp``."""
+    w, h = img.size
+    tile_size = getattr(img, "_tile_size", None)
+    if tile_size is not None and tile_size != (w, h):
+        # Pillow's TiffImageFile pre-swaps ``img.size`` relative to ``_tile_size`` when IFD0 Orientation is 5..8.
+        return w, h
+    try:
+        orient = img.getexif().get(_EXIF_ORIENTATION_TAG, 1)
+    except Exception:  # noqa: BLE001 - malformed EXIF falls back to unrotated dimensions
+        orient = 1
+    if orient in (5, 6, 7, 8):
+        return h, w
+    return w, h
+
+
+def canonicalize_pil_rgb(img: PIL.Image.Image, *, background: int) -> PIL.Image.Image:
+    """Convert an open PIL image into canonical EXIF-oriented 8-bit ``"RGB"``, matching Rust ``decode_image_with_policy``.
+
+    * Applies EXIF Orientation ``1..8`` (JPEG APP1, PNG ``eXIf``, WebP ``EXIF``, TIFF IFD0 ``0x0112``).
+    * Scales 16-bit grayscale modes via ``(v * 255 + 32767) // 65535`` (with 16-bit ``tRNS`` color-key matching
+      evaluated at full 16-bit depth before rounding).
+    * Expands alpha channels and ``tRNS`` color-key transparency (``P``, ``L``, ``RGB``) to RGBA and composites onto
+      ``(background, background, background)``.
+    """
+    if not (0 <= background <= 255):
+        raise ValueError(f"background must be in 0..255, got {background}")
+    raw_transparency = img.info.get("transparency")
+    oriented = PIL.ImageOps.exif_transpose(img)
+    assert oriented is not None
+    transparency = oriented.info.get("transparency", raw_transparency)
+
+    if oriented.mode == "RGB" and transparency is None:
+        oriented.load()
+        return oriented
+
+    if oriented.mode in _INTEGER_16_MODES:
+        arr = np.asarray(oriented, dtype=np.int64)
+        u8 = ((np.clip(arr, 0, 65535) * 255 + 32767) // 65535).astype(np.uint8)
+        if isinstance(transparency, int):
+            u8 = np.where(arr == transparency, np.uint8(background), u8)
+        rgb_arr = np.repeat(u8[:, :, None], 3, axis=2)
+        return PIL.Image.fromarray(rgb_arr)
+
+    if oriented.mode in _ALPHA_MODES or transparency is not None:
+        if "transparency" not in oriented.info and transparency is not None:
+            oriented.info["transparency"] = transparency
+        rgba = oriented.convert("RGBA")
+        canvas = PIL.Image.new("RGBA", rgba.size, (background, background, background, 255))
+        return PIL.Image.alpha_composite(canvas, rgba).convert("RGB")
+
+    return oriented.convert("RGB")
+
+
+def load_canonical_rgb(
+    source: Any,
+    *,
+    background: int,
+    draft_size: tuple[int, int] | None = None,
+) -> PIL.Image.Image:
+    """Open ``source`` (path or file-like object) and decode to canonical EXIF-oriented 8-bit ``"RGB"``."""
+    with PIL.Image.open(source) as img:
+        if draft_size is not None:
+            raw_w, raw_h = img.size
+            out_w, out_h = exif_oriented_size(img)
+            req_draft = (draft_size[1], draft_size[0]) if (out_w, out_h) != (raw_w, raw_h) and raw_w != raw_h else draft_size
+            img.draft("RGB", req_draft)
+        return canonicalize_pil_rgb(img, background=background)
+
 
 def is_hidden(name: str) -> bool:
     return name.startswith(".")
+
+
+def _is_valid_utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def _glob_regex(pattern: str) -> str:
@@ -118,11 +211,21 @@ def walk_directory_relative(
     for root, dirs, files in os.walk(directory):
         base = os.path.relpath(root, directory)
         base = "" if base == "." else base + "/"
-        if not include_hidden:
-            dirs[:] = [d for d in dirs if not is_hidden(d)]
-        if path_filter:
-            dirs[:] = [d for d in dirs if path_filter.included(base + d, is_dir=True)]
+        kept_dirs: list[str] = []
+        for d in dirs:
+            if not _is_valid_utf8(d):
+                logger.warning("Skipping non-UTF-8 directory inside %s: %r", directory, base + d)
+                continue
+            if not include_hidden and is_hidden(d):
+                continue
+            if path_filter and not path_filter.included(base + d, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
         for file in files:
+            if not _is_valid_utf8(file):
+                logger.warning("Skipping non-UTF-8 file inside %s: %r", directory, base + file)
+                continue
             if (include_hidden or not is_hidden(file)) and (not path_filter or path_filter.included(base + file)):
                 yield base + file
 
@@ -137,7 +240,12 @@ def list_directory_relative(
         yield from walk_directory_relative(directory, include_hidden=include_hidden, path_filter=path_filter)
         return
     for entry in os.scandir(directory):
-        if not entry.is_file() or not (include_hidden or not is_hidden(entry.name)):
+        if not entry.is_file():
+            continue
+        if not _is_valid_utf8(entry.name):
+            logger.warning("Skipping non-UTF-8 file inside %s: %r", directory, entry.name)
+            continue
+        if not (include_hidden or not is_hidden(entry.name)):
             continue
         if not path_filter or path_filter.included(entry.name):
             yield entry.name

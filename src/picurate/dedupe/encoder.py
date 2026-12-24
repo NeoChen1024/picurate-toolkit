@@ -18,9 +18,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import PIL.Image
+from blake3 import blake3
 
-from ..common.images import ImageRecord, Item, Roots
-from ..common.native_client import DEFAULT_SIGLIP_SEQ_LEN, SIGLIP_IMAGE_TOWER, NativeDaemonClient
+from ..common.images import ALPHA_BG_GREY128, ImageRecord, Item, Roots, canonicalize_pil_rgb, exif_oriented_size
+from ..common.native_client import DEFAULT_SIGLIP_SEQ_LEN, SIGLIP_IMAGE_TOWER, NativeDaemonClient, NativeDaemonError
 
 if TYPE_CHECKING:
     import torch
@@ -80,7 +81,8 @@ class _NaFlexPreprocess:
     def __call__(self, img: PIL.Image.Image) -> Preprocessed:
         from ..common.siglip_image import to_patches
 
-        patches, coords = to_patches(img.convert("RGB"), self.seq_len)
+        rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128)
+        patches, coords = to_patches(rgb, self.seq_len)
         normalized = (patches.astype(np.float32) / 255.0 - 0.5) / 0.5
         return normalized.astype(self.dtype, copy=False), coords.astype(np.int32, copy=False)
 
@@ -127,6 +129,7 @@ class CLIPImageEncoder:
         if dtype is None:
             dtype = "fp16" if "cuda" in device else "fp32"
         self.tdtype = _resolve_torch_dtype(dtype)
+        self.encoder_dtype = "fp16" if self.tdtype == torch.float16 else ("bf16" if self.tdtype == torch.bfloat16 else "fp32")
         if seq_len < 1:
             raise ValueError("seq_len must be positive")
         self.device = device
@@ -260,80 +263,83 @@ class CLIPImageEncoder:
             store_batch(recs, vecs)
             stored_total += len(recs)
 
-        with torch.no_grad():
-            while True:
-                if is_cuda and h2d_done is not None:
-                    h2d_done[slot].synchronize()
-                fetched = prefetcher.next_into(
-                    patches_ring[slot].numpy(),
-                    coords_ring[slot].numpy(),
-                    valid_ring[slot].numpy(),
-                )
-                if fetched is None:
-                    break
-                metas, grids, lengths, failures = fetched
-
-                for kind, idx, mtime, size, b3, msg in failures:
-                    item = candidates[idx]
-                    if kind == "io":
-                        logger.warning("Skipping %s: %s", paths[idx], msg)
-                        if progress is not None:
-                            progress(1)
-                    else:
-                        fallback_queue.append((item, paths[idx], mtime, size, b3))
-
-                n = len(metas)
-                if n > 0:
-                    records = [
-                        ImageRecord(
-                            candidates[idx].path,
-                            mtime,
-                            size,
-                            w,
-                            h,
-                            fmt,
-                            candidates[idx].source_id,
-                            candidates[idx].id,
-                            b3,
-                        )
-                        for idx, mtime, size, w, h, fmt, b3 in metas
-                    ]
-                    cu_np = cu_ring[slot].numpy()
-                    cu_np[0] = 0
-                    np.cumsum(lengths, dtype=np.int32, out=cu_np[1 : n + 1])
-
-                    if is_cuda and h2d_stream is not None and h2d_done is not None:
-                        with torch.cuda.stream(h2d_stream):
-                            dev_p_u8 = patches_ring[slot][:n].to(self.device, non_blocking=True)
-                            dev_c = coords_ring[slot][:n].to(self.device, dtype=torch.int64, non_blocking=True)
-                            dev_v = valid_ring[slot][:n].to(self.device, dtype=torch.bool, non_blocking=True)
-                            dev_cu = cu_ring[slot][: n + 1].to(self.device, non_blocking=True)
-                            h2d_done[slot].record(h2d_stream)
-                        torch.cuda.current_stream(self.device).wait_event(h2d_done[slot])
-                        dev_patches = dev_p_u8.to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
-                    else:
-                        dev_patches = patches_ring[slot][:n].to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
-                        dev_c = coords_ring[slot][:n].to(torch.int64)
-                        dev_v = valid_ring[slot][:n].to(torch.bool)
-                        dev_cu = cu_ring[slot][: n + 1].clone()
-
-                    out = self._forward(
-                        {
-                            "patches": dev_patches,
-                            "patch_coord": dev_c,
-                            "patch_valid": dev_v,
-                            "grids": list(grids),
-                            "cu_seqlens": dev_cu,
-                        }
+        try:
+            with torch.no_grad():
+                while True:
+                    if is_cuda and h2d_done is not None:
+                        h2d_done[slot].synchronize()
+                    fetched = prefetcher.next_into(
+                        patches_ring[slot].numpy(),
+                        coords_ring[slot].numpy(),
+                        valid_ring[slot].numpy(),
                     )
-                    # Commit the previous batch to SQLite while the GPU executes `out`.
-                    drain_in_flight()
-                    in_flight = (records, out)
-                    if progress is not None:
-                        progress(n)
-                    slot ^= 1
+                    if fetched is None:
+                        break
+                    metas, grids, lengths, failures = fetched
 
-            drain_in_flight()
+                    for kind, idx, mtime, size, b3, msg in failures:
+                        item = candidates[idx]
+                        if kind == "io":
+                            logger.warning("Skipping %s: %s", paths[idx], msg)
+                            if progress is not None:
+                                progress(1)
+                        else:
+                            fallback_queue.append((item, paths[idx], mtime, size, b3))
+
+                    n = len(metas)
+                    if n > 0:
+                        records = [
+                            ImageRecord(
+                                candidates[idx].path,
+                                mtime,
+                                size,
+                                w,
+                                h,
+                                fmt,
+                                candidates[idx].source_id,
+                                candidates[idx].id,
+                                b3,
+                            )
+                            for idx, mtime, size, w, h, fmt, b3 in metas
+                        ]
+                        cu_np = cu_ring[slot].numpy()
+                        cu_np[0] = 0
+                        np.cumsum(lengths, dtype=np.int32, out=cu_np[1 : n + 1])
+
+                        if is_cuda and h2d_stream is not None and h2d_done is not None:
+                            with torch.cuda.stream(h2d_stream):
+                                dev_p_u8 = patches_ring[slot][:n].to(self.device, non_blocking=True)
+                                dev_c = coords_ring[slot][:n].to(self.device, dtype=torch.int64, non_blocking=True)
+                                dev_v = valid_ring[slot][:n].to(self.device, dtype=torch.bool, non_blocking=True)
+                                dev_cu = cu_ring[slot][: n + 1].to(self.device, non_blocking=True)
+                                h2d_done[slot].record(h2d_stream)
+                            torch.cuda.current_stream(self.device).wait_event(h2d_done[slot])
+                            dev_patches = dev_p_u8.to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
+                        else:
+                            dev_patches = patches_ring[slot][:n].to(self.tdtype).mul_(1.0 / 127.5).sub_(1.0)
+                            dev_c = coords_ring[slot][:n].to(torch.int64)
+                            dev_v = valid_ring[slot][:n].to(torch.bool)
+                            dev_cu = cu_ring[slot][: n + 1].clone()
+
+                        out = self._forward(
+                            {
+                                "patches": dev_patches,
+                                "patch_coord": dev_c,
+                                "patch_valid": dev_v,
+                                "grids": list(grids),
+                                "cu_seqlens": dev_cu,
+                            }
+                        )
+                        # Commit the previous batch to SQLite while the GPU executes `out`.
+                        drain_in_flight()
+                        in_flight = (records, out)
+                        if progress is not None:
+                            progress(n)
+                        slot ^= 1
+
+                drain_in_flight()
+        finally:
+            prefetcher.close()
 
         if fallback_queue:
             fb_records: list[ImageRecord] = []
@@ -342,17 +348,20 @@ class CLIPImageEncoder:
                 try:
                     with PIL.Image.open(fpath) as img:
                         fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
-                        w, h = img.size
-                        rgb = img.convert("RGB")
-                    fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
-                    fb_imgs.append(rgb)
-                    if len(fb_imgs) >= batch_size:
-                        store_batch(fb_records, self.encode_pil_images(fb_imgs))
-                        stored_total += len(fb_records)
-                        fb_records.clear()
-                        fb_imgs.clear()
+                        rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128)
+                        w, h = rgb.size
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Skipping %s: %s", fpath, exc)
+                    if progress is not None:
+                        progress(1)
+                    continue
+                fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
+                fb_imgs.append(rgb)
+                if len(fb_imgs) >= batch_size:
+                    store_batch(fb_records, self.encode_pil_images(fb_imgs))
+                    stored_total += len(fb_records)
+                    fb_records.clear()
+                    fb_imgs.clear()
                 if progress is not None:
                     progress(1)
             if fb_imgs:
@@ -369,7 +378,7 @@ class CLIPImageEncoder:
         """Preprocess and encode PIL images in one batch (convenience for small inputs)."""
         if not images:
             return np.empty((0, 0), dtype=np.float32)
-        return self.encode_images([self.preprocess(img.convert("RGB")) for img in images])
+        return self.encode_images([self.preprocess(img) for img in images])
 
     def close(self) -> None:
         """Drop the model and free device memory."""
@@ -387,25 +396,34 @@ _PASSTHROUGH_FORMATS: dict[str, str] = {
     "BMP": "image/bmp",
 }
 _PASSTHROUGH_MAX_BYTES = 16 * 1024 * 1024
+_MAX_UNCOMPRESSED_BMP_BYTES = 12 * 1024 * 1024
 NativePreprocessed = tuple[bytes, str]
+
+
+def _serialize_rgb_for_daemon(rgb: PIL.Image.Image) -> NativePreprocessed:
+    """Serialize an RGB PIL image losslessly for ``picurate-cpu serve``: zero-compression BMP up to ~4 Mpx, and fast
+    level-1 PNG above that so 24-64 Mpx conversions stay compact and well under ``--max-body-bytes``."""
+    buf = io.BytesIO()
+    if rgb.width * rgb.height * 3 <= _MAX_UNCOMPRESSED_BMP_BYTES:
+        rgb.save(buf, format="BMP")
+        return buf.getvalue(), "image/bmp"
+    rgb.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue(), "image/png"
 
 
 class _NativeImagePreprocess:
     """Worker preprocessor for ``picurate-cpu serve``: validates readability in the worker, reuses original compressed
-    bytes for standard RGB/L files up to 16 MiB, and otherwise serializes RGB pixels as uncompressed BMP so the daemon
-    can downscale them directly in Stage 1 without zlib re-compression overhead."""
+    bytes for supported formats up to 16 MiB (decoded with identical EXIF + grey-128 alpha rules on the daemon), and
+    otherwise serializes canonical RGB pixels losslessly."""
 
     def __call__(self, img: PIL.Image.Image) -> NativePreprocessed:
         fp = getattr(img, "fp", None)
         fmt = (img.format or "").upper()
         raw = fp.getvalue() if isinstance(fp, io.BytesIO) else None
-        if raw is not None and fmt in _PASSTHROUGH_FORMATS and img.mode in ("RGB", "L") and len(raw) <= _PASSTHROUGH_MAX_BYTES:
+        if raw is not None and fmt in _PASSTHROUGH_FORMATS and len(raw) <= _PASSTHROUGH_MAX_BYTES:
             img.load()
             return raw, _PASSTHROUGH_FORMATS[fmt]
-        rgb = img.convert("RGB")
-        buf = io.BytesIO()
-        rgb.save(buf, format="BMP")
-        return buf.getvalue(), "image/bmp"
+        return _serialize_rgb_for_daemon(canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128))
 
 
 class NativeImageEncoder:
@@ -424,6 +442,7 @@ class NativeImageEncoder:
         info = self._client.siglip_info(expected_seq_len=seq_len, require_image=True)
         self.endpoint = info.endpoint
         self.precision = info.precision
+        self.encoder_dtype = f"native-{self.precision}"
         self.seq_len = info.patch_budget
         self.model_id = info.bound_database_model_id
         self.preprocess = _NativeImagePreprocess()
@@ -458,6 +477,132 @@ class NativeImageEncoder:
             return np.empty((0, 0), dtype=np.float32)
         return self.encode_images([self.preprocess(img) for img in images])
 
+    def _encode_with_fallback(
+        self,
+        batch_meta: list[tuple[ImageRecord, str, bytes, str, bool]],
+    ) -> tuple[list[ImageRecord], np.ndarray]:
+        payload = [(enc_bytes, mime) for _, _, enc_bytes, mime, _ in batch_meta]
+        try:
+            vecs = self._client.encode_image_bytes(payload, normalize=False)
+            return [rec for rec, _, _, _, _ in batch_meta], vecs
+        except NativeDaemonError as exc:
+            if exc.status not in (400, 413):
+                raise
+            logger.warning(
+                "picurate-cpu daemon rejected batch of %d images (%s); isolating per image",
+                len(batch_meta),
+                exc,
+            )
+
+        out_recs: list[ImageRecord] = []
+        out_vecs: list[np.ndarray] = []
+        for rec, fpath, enc_bytes, mime, was_passthrough in batch_meta:
+            try:
+                vec = self._client.encode_image_bytes([(enc_bytes, mime)], normalize=False)
+                out_recs.append(rec)
+                out_vecs.append(vec[0])
+                continue
+            except NativeDaemonError as exc:
+                if exc.status not in (400, 413):
+                    raise
+                if not was_passthrough:
+                    logger.warning("Skipping %s: %s", fpath, exc)
+                    continue
+            try:
+                with PIL.Image.open(fpath) as img:
+                    fb_bytes, fb_mime = _serialize_rgb_for_daemon(canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128))
+                vec = self._client.encode_image_bytes([(fb_bytes, fb_mime)], normalize=False)
+                out_recs.append(rec)
+                out_vecs.append(vec[0])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping %s: %s", fpath, exc)
+
+        if not out_vecs:
+            return [], np.empty((0, 0), dtype=np.float32)
+        return out_recs, np.stack(out_vecs, axis=0)
+
+    def encode_candidates(
+        self,
+        roots: Roots,
+        candidates: Sequence[Item],
+        store_batch: Callable[[list[ImageRecord], np.ndarray], None],
+        *,
+        batch_size: int,
+        workers: int | None = None,
+        progress: Callable[[int], object] | None = None,
+    ) -> int:
+        """Stream candidate files to ``picurate-cpu serve`` with per-image error isolation so corrupt, exotic or
+        oversized files are logged and skipped instead of aborting the whole batch."""
+        if not candidates:
+            return 0
+        stored_total = 0
+        max_pixels = self._client.limits.max_image_pixels
+        in_flight: tuple[concurrent.futures.Future[tuple[list[ImageRecord], np.ndarray]], int] | None = None
+
+        def drain() -> None:
+            nonlocal in_flight, stored_total
+            if in_flight is None:
+                return
+            fut, submitted = in_flight
+            in_flight = None
+            recs, vecs = fut.result()
+            if recs:
+                store_batch(recs, vecs)
+                stored_total += len(recs)
+            if progress is not None:
+                progress(submitted)
+
+        batch_meta: list[tuple[ImageRecord, str, bytes, str, bool]] = []
+        for item in candidates:
+            fpath = item.file(roots)
+            try:
+                st = os.stat(fpath)
+                with open(fpath, "rb") as f:
+                    raw = f.read()
+                b3 = blake3(raw).digest()
+            except OSError as exc:
+                logger.warning("Skipping %s: %s", fpath, exc)
+                if progress is not None:
+                    progress(1)
+                continue
+
+            try:
+                with PIL.Image.open(io.BytesIO(raw)) as img:
+                    fmt = (img.format or os.path.splitext(item.path)[1].lstrip(".")).upper()
+                    w, h = exif_oriented_size(img)
+                    if w <= 0 or h <= 0 or (max_pixels > 0 and w * h > max_pixels):
+                        raise ValueError(f"image dimensions {w}x{h} exceed daemon limit ({max_pixels} pixels)")
+                    if fmt in _PASSTHROUGH_FORMATS and len(raw) <= _PASSTHROUGH_MAX_BYTES:
+                        enc_bytes, mime, passthrough = raw, _PASSTHROUGH_FORMATS[fmt], True
+                    else:
+                        rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128)
+                        w, h = rgb.size
+                        enc_bytes, mime = _serialize_rgb_for_daemon(rgb)
+                        passthrough = False
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping %s: %s", fpath, exc)
+                if progress is not None:
+                    progress(1)
+                continue
+
+            rec = ImageRecord(item.path, st.st_mtime, st.st_size, w, h, fmt, item.source_id, item.id, b3)
+            batch_meta.append((rec, fpath, enc_bytes, mime, passthrough))
+            if len(batch_meta) >= batch_size:
+                submitted = len(batch_meta)
+                fut = self._pool.submit(self._encode_with_fallback, batch_meta)
+                batch_meta = []
+                drain()
+                in_flight = (fut, submitted)
+
+        if batch_meta:
+            submitted = len(batch_meta)
+            fut = self._pool.submit(self._encode_with_fallback, batch_meta)
+            drain()
+            in_flight = (fut, submitted)
+
+        drain()
+        return stored_total
+
     def close(self) -> None:
         self._pool.shutdown(wait=True)
         self._client.close()
@@ -470,7 +615,7 @@ class _NativeRgbPreprocess:
     """Picklable PIL -> ``(width, height, rgb_bytes)`` adapter for ``calibrate`` / ``run_pipeline`` callers."""
 
     def __call__(self, img: PIL.Image.Image) -> RgbPayload:
-        rgb = img.convert("RGB")
+        rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128)
         return rgb.width, rgb.height, rgb.tobytes()
 
 
@@ -512,6 +657,7 @@ class NativeLocalImageEncoder:
             raise ValueError(f"SigLIP2 model directory {model_dir!r} is text-only; image encoding needs full weights")
         self.model_dir = self._engine.model_dir
         self.precision = self._engine.precision
+        self.encoder_dtype = f"native-{self.precision}"
         self.seq_len = self._engine.seq_len
         self.model_id = self._engine.model_id
         self.preprocess = _NativeRgbPreprocess()
@@ -574,33 +720,37 @@ class NativeLocalImageEncoder:
         stored_total = 0
         fallback_queue: list[tuple[Item, str, float, int, bytes]] = []
 
-        for metas, vecs, failures in self._engine.stream_files(paths, batch_size=batch_size, io_threads=1):
-            for kind, idx, mtime, size, b3, msg in failures:
-                if kind == "io":
-                    logger.warning("Skipping %s: %s", paths[idx], msg)
+        streamer = self._engine.stream_files(paths, batch_size=batch_size, io_threads=1)
+        try:
+            for metas, vecs, failures in streamer:
+                for kind, idx, mtime, size, b3, msg in failures:
+                    if kind == "io":
+                        logger.warning("Skipping %s: %s", paths[idx], msg)
+                        if progress is not None:
+                            progress(1)
+                    else:
+                        fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
+                if metas:
+                    records = [
+                        ImageRecord(
+                            candidates[idx].path,
+                            mtime,
+                            size,
+                            w,
+                            h,
+                            fmt,
+                            candidates[idx].source_id,
+                            candidates[idx].id,
+                            b3,
+                        )
+                        for idx, mtime, size, w, h, fmt, b3 in metas
+                    ]
+                    store_batch(records, vecs)
+                    stored_total += len(records)
                     if progress is not None:
-                        progress(1)
-                else:
-                    fallback_queue.append((candidates[idx], paths[idx], mtime, size, b3))
-            if metas:
-                records = [
-                    ImageRecord(
-                        candidates[idx].path,
-                        mtime,
-                        size,
-                        w,
-                        h,
-                        fmt,
-                        candidates[idx].source_id,
-                        candidates[idx].id,
-                        b3,
-                    )
-                    for idx, mtime, size, w, h, fmt, b3 in metas
-                ]
-                store_batch(records, vecs)
-                stored_total += len(records)
-                if progress is not None:
-                    progress(len(records))
+                        progress(len(records))
+        finally:
+            streamer.close()
 
         if fallback_queue:
             fb_records: list[ImageRecord] = []
@@ -609,17 +759,20 @@ class NativeLocalImageEncoder:
                 try:
                     with PIL.Image.open(fpath) as img:
                         fmt = img.format or os.path.splitext(item.path)[1].lstrip(".").upper()
-                        w, h = img.size
                         payload = self.preprocess(img)
-                    fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
-                    fb_rgb.append(payload)
-                    if len(fb_rgb) >= batch_size:
-                        store_batch(fb_records, self.encode_images(fb_rgb))
-                        stored_total += len(fb_records)
-                        fb_records.clear()
-                        fb_rgb.clear()
+                        w, h, _ = payload
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Skipping %s: %s", fpath, exc)
+                    if progress is not None:
+                        progress(1)
+                    continue
+                fb_records.append(ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3))
+                fb_rgb.append(payload)
+                if len(fb_rgb) >= batch_size:
+                    store_batch(fb_records, self.encode_images(fb_rgb))
+                    stored_total += len(fb_records)
+                    fb_records.clear()
+                    fb_rgb.clear()
                 if progress is not None:
                     progress(1)
             if fb_rgb:

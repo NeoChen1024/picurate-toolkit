@@ -32,6 +32,14 @@ EG2_QUERY_TEXT = "What causes the northern lights?"
 EG2_DOCUMENT_TEXT = "The northern lights are caused by charged particles from the sun."
 EG2_ZH_TEXT = "程式碼 def foo(x): return x + 1"
 EG2_LONG_TEXT = "The northern lights are caused by charged particles from the sun. " * 42 + "The northern lights are caused by"
+# >1,050 tokens with non-multiple-of-32 tail so both the 512-token sliding window and partial 32-key PV blocks are exercised.
+EG2_SLIDING_WINDOW_TEXT = (
+    " ".join(
+        f"Section {i}: geomagnetic substorms accelerate magnetospheric electrons into high-latitude oxygen and nitrogen bands."
+        for i in range(68)
+    )
+    + " Final tail check."
+)
 
 SIGLIP2_TEXTS = [
     "a photo of a cat",

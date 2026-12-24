@@ -72,7 +72,7 @@ class DuplicatesTab(QWidget):
         self.review = review
         self.roots = {source: str(path) for source, path in project.sources.items()}
         self.policies = policies or load_policies()
-        self.policy = self.policies.get(self.review.get_meta("policy") or "largest") or next(iter(self.policies.values()))
+        self.policy = self.policies.get(self.review.get_meta("policy") or "highest-quality") or next(iter(self.policies.values()))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 

@@ -19,6 +19,7 @@ import torch
 from _common import (
     EG2_DOCUMENT_TEXT,
     EG2_QUERY_TEXT,
+    EG2_SLIDING_WINDOW_TEXT,
     EG2_ZH_TEXT,
     EMBEDDINGGEMMA2_REPO,
     EMBEDDINGGEMMA2_REVISION,
@@ -96,6 +97,11 @@ def dump_embeddinggemma2(out_dir: Path, threads: int) -> Path:
             "name": "text_zh",
             "inputs": [EG2_ZH_TEXT],
             "manifest": {"inputs": [EG2_ZH_TEXT]},
+        },
+        {
+            "name": "text_sliding_window",
+            "inputs": [EG2_SLIDING_WINDOW_TEXT],
+            "manifest": {"inputs": [EG2_SLIDING_WINDOW_TEXT]},
         },
         {
             "name": "text_batch",

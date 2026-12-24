@@ -9,6 +9,7 @@ import PIL.Image
 import PIL.ImageFile
 from PySide6.QtGui import QImage
 
+from ..common.images import ALPHA_BG_GREY128, load_canonical_rgb
 from ..common.qt import Job, qimage
 
 # Same leniency as the encoder: this is the user's own collection, behave like an image viewer.
@@ -17,14 +18,11 @@ PIL.ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
 def load_image(path: str) -> PIL.Image.Image:
-    with PIL.Image.open(path) as img:
-        return img.convert("RGB")  # animated: first frame
+    return load_canonical_rgb(path, background=ALPHA_BG_GREY128)  # animated: first frame
 
 
 def thumbnail(path: str, size: tuple[int, int]) -> QImage:
-    with PIL.Image.open(path) as img:
-        img.draft("RGB", size)  # JPEG: decode at a reduced scale
-        im = img.convert("RGB")
+    im = load_canonical_rgb(path, background=ALPHA_BG_GREY128, draft_size=size)
     im.thumbnail(size)
     return qimage(im)
 
@@ -36,8 +34,8 @@ def diff_images(a: PIL.Image.Image, b: PIL.Image.Image, gain: int = 4) -> tuple[
         b = b.resize(a.size, PIL.Image.Resampling.LANCZOS)
     arr_a = np.asarray(a, dtype=np.int16)
     diff = np.abs(arr_a - np.asarray(b, dtype=np.int16)) * gain
-    plain = PIL.Image.fromarray(np.clip(diff, 0, 255).astype(np.uint8), "RGB")
-    overlay = PIL.Image.fromarray(np.clip(arr_a // 2 + diff, 0, 255).astype(np.uint8), "RGB")
+    plain = PIL.Image.fromarray(np.clip(diff, 0, 255).astype(np.uint8))
+    overlay = PIL.Image.fromarray(np.clip(arr_a // 2 + diff, 0, 255).astype(np.uint8))
     return qimage(overlay), qimage(plain)
 
 

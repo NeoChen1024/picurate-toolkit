@@ -380,6 +380,8 @@ class PicurateWindow(QMainWindow):
         if self.task_manager.is_running:
             QMessageBox.warning(self, "Task Running", "Wait for or cancel the running background task first.")
             return
+        if self.project is not None and not self.editor.save():
+            return
         try:
             proj = Project(directory, create=create)
         except Exception as exc:  # noqa: BLE001
@@ -392,7 +394,9 @@ class PicurateWindow(QMainWindow):
             QMessageBox.warning(self, "Project Locked", str(exc))
             return
 
-        self.close_project()
+        if not self.close_project():
+            proj.close()
+            return
         self.project = proj
         try:
             record_recent_project(proj.directory)
@@ -411,12 +415,14 @@ class PicurateWindow(QMainWindow):
         self.select_workspace(initial_workspace if initial_workspace in self.nav_buttons else "overview")
         self.task_dock.set_idle_text(f"Ready: {proj.directory.name} ({len(proj.items):,} images)")
 
-    def close_project(self) -> None:
+    def close_project(self) -> bool:
         if self.task_manager.is_running:
             QMessageBox.warning(self, "Task Running", "Wait for or cancel the running background task first.")
-            return
+            return False
         if self.project is None:
-            return
+            return True
+        if not self.editor.save():
+            return False
         self.editor.attach_shared_project(None)
         self._unmount_duplicates()
         self._unmount_culling()
@@ -425,6 +431,7 @@ class PicurateWindow(QMainWindow):
         self.project.close()
         self.project = None
         self._show_welcome()
+        return True
 
     def _clear_layout(self, layout: QVBoxLayout) -> None:
         while layout.count():
@@ -524,7 +531,9 @@ class PicurateWindow(QMainWindow):
             return
         # Save pending editor changes whenever leaving Editor
         if self.stack.currentWidget() is self.editor and key != "editor":
-            self.editor.save()
+            if not self.editor.save():
+                self.nav_buttons["editor"].setChecked(True)
+                return
         btn = self.nav_buttons[key]
         btn.setChecked(True)
         for k, b in self.nav_buttons.items():
@@ -639,6 +648,10 @@ class PicurateWindow(QMainWindow):
                 event.ignore()
                 return
             self.task_manager.terminate_immediately()
-        self.editor.shutdown_embedded()
-        self.close_project()
+        if not self.editor.shutdown_embedded():
+            event.ignore()
+            return
+        if not self.close_project():
+            event.ignore()
+            return
         super().closeEvent(event)

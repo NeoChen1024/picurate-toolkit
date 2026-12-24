@@ -73,7 +73,7 @@ Everything works on a project (a library is just a project over your image folde
 picurate project init library
 picurate project import library -r ~/pictures
 picurate project status library
-picurate dedupe run library -k highest-quality
+picurate dedupe run library
 ```
 
 A few things I want from anything touching my own pictures:
@@ -84,7 +84,7 @@ A few things I want from anything touching my own pictures:
   downscales. `picurate dedupe calibrate` shows where variants land on your collection.
 * Every automatic match passes a pixel check first, so a signed, cropped or revised copy is never excluded without a
   human, no matter how close its embedding is.
-* Keeping rules (`largest`, `highest-quality`, `newest`, or custom TOML) decide which copy survives.
+* Keeping rules (`highest-quality` by default, or `largest`, `newest`, or custom TOML) decide which copy survives.
 
 For borderline cases, match with a looser review threshold and decide in the GUI, or check incoming downloads against
 an existing library before importing them:

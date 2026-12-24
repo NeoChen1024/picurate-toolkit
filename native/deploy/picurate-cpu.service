@@ -10,6 +10,7 @@ Group=picurate
 EnvironmentFile=/etc/picurate-cpu/picurate-cpu.env
 RuntimeDirectory=picurate-cpu
 RuntimeDirectoryMode=0750
+UMask=0007
 ExecStart=/usr/local/bin/picurate-cpu serve $PICURATE_CPU_ARGS
 Restart=on-failure
 RestartSec=3s

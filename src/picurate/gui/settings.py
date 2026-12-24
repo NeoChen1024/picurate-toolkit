@@ -321,6 +321,12 @@ class SettingsDialog(QDialog):
         }
         for k, v in updates.items():
             set_backend_config(k, v, project_dir=proj_dir)
+        if proj_dir is not None and self.project is not None:
+            b_cfg = load_project_backend_config(proj_dir)
+            if b_cfg:
+                self.project.settings["backend"] = b_cfg
+            else:
+                self.project.settings.pop("backend", None)
 
     def _run_probe(self) -> None:
         try:

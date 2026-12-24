@@ -7,6 +7,7 @@ Resolution order (highest wins):
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tomllib
@@ -166,23 +167,42 @@ def load_project_backend_config(project_dir: str | Path | None) -> dict[str, Any
     return out
 
 
-def set_backend_config(key: str, value: Any, *, project_dir: str | Path | None = None) -> Path:
+def set_backend_config(
+    key: str,
+    value: Any,
+    *,
+    project_dir: str | Path | None = None,
+    lock_project: bool = False,
+) -> Path:
     coerced = validate_backend_value(key, value)
     if project_dir is not None:
-        cfg_path = Path(project_dir).expanduser().resolve() / "project.json"
+        proj_root = Path(project_dir).expanduser().resolve()
+        cfg_path = proj_root / "project.json"
         if not cfg_path.is_file():
             raise ValueError(f"No project.json found in {cfg_path.parent}")
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        backend = dict(data.get("backend") or {})
-        if coerced is None:
-            backend.pop(key, None)
-        else:
-            backend[key] = coerced
-        if backend:
-            data["backend"] = backend
-        else:
-            data.pop("backend", None)
-        write_text_atomic(cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        lock_stream = None
+        if lock_project:
+            lock_stream = open(proj_root / "project.lock", "a")
+            try:
+                fcntl.flock(lock_stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_stream.close()
+                raise ValueError("The project is open in another editor") from None
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            backend = dict(data.get("backend") or {})
+            if coerced is None:
+                backend.pop(key, None)
+            else:
+                backend[key] = coerced
+            if backend:
+                data["backend"] = backend
+            else:
+                data.pop("backend", None)
+            write_text_atomic(cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        finally:
+            if lock_stream is not None:
+                lock_stream.close()
         return cfg_path
 
     cfg = load_global_config()

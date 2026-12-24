@@ -2,13 +2,17 @@
 //! byte-budgeted LRU-cached lossy-compression vs local/global-edit pixel comparison.
 //!
 //! Matches Pillow's mid-grey `(128, 128, 128)` alpha compositing, `Resampling.BOX` reduction to
-//! `<= WORK_EDGE` (`1024`), Gwosdek 3-pass extended box `GaussianBlur(1.5)` with symmetric boundary
-//! reflection, per-pixel `max_c |a - b|`, and `16x16` stride-8 integral-image window peak and mean.
+//! `<= WORK_EDGE` (`1024`), Pillow `BoxBlur.c` 3-pass horizontal + 3-pass vertical extended box
+//! `GaussianBlur(1.5)` with edge clamping and per-pass `u8` rounding, per-pixel `max_c |a - b|`,
+//! and `16x16` stride-8 integral-image window peak and mean.
 
-use crate::image::{AlphaPolicy, RgbImage, decode_image_with_policy, resize_u8_rgb_box};
+use crate::image::{
+    AlphaPolicy, BATCH_MAX_IMAGE_PIXELS, RgbImage, decode_image_with_policy, resize_u8_rgb_box,
+};
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const WORK_EDGE: usize = 1024;
 pub const WINDOW: usize = 16;
@@ -19,13 +23,12 @@ pub const MAX_PEAK: f64 = 12.0;
 pub const MAX_MEAN: f64 = 3.0;
 pub const MAX_PEAK_TO_MEAN: f64 = 20.0;
 
-/// Exact 11-tap separable 1-D kernel of Pillow's 3-pass Gwosdek extended box filter for
-/// `GaussianBlur(radius = 1.5)` (`l = 3, r = 1, alpha = 1/26`), scaled to `Q16` (`sum = 65536`).
-/// Verified against `PIL.ImageFilter.GaussianBlur(1.5)` to `<= 1-2/255` across interior and edges.
-const GWOSDEK_SIGMA_1_5_Q16: [u32; 11] = [
-    10, 270, 2779, 7529, 14038, 16284, 14038, 7529, 2779, 270, 10,
-];
-const KERNEL_RADIUS: isize = 5;
+// Exact Q24 fixed-point weights of Pillow `libImaging/BoxBlur.c` for `GaussianBlur(1.5)`:
+// `passes = 3`, `sigma2 = 2.25 / 3 = 0.75`, `l = 1`, `a = 1/26`, `radius = 27/26`:
+// `ww = round((1 << 24) / (2 * radius + 1)) = 5_452_595`, `fw = ((1 << 24) - 3 * ww) / 2 = 209_715`.
+const BOX_BLUR_WW: u32 = 5_452_595;
+const BOX_BLUR_FW: u32 = 209_715;
+const BOX_BLUR_BIAS: u32 = 1 << 23;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelStatus {
@@ -82,118 +85,128 @@ pub fn compression_only(peak: f64, mean: f64) -> bool {
 }
 
 #[inline]
-fn symmetric_index(mut idx: isize, len: usize) -> usize {
-    let n = len as isize;
-    if n <= 1 {
-        return 0;
+fn clamp_index(idx: isize, len: usize) -> usize {
+    if idx <= 0 {
+        0
+    } else if (idx as usize) >= len {
+        len - 1
+    } else {
+        idx as usize
     }
-    while idx < 0 || idx >= n {
-        if idx < 0 {
-            idx = -idx - 1;
-        }
-        if idx >= n {
-            idx = 2 * n - idx - 1;
-        }
-    }
-    idx as usize
 }
 
-/// Apply Pillow-matching `GaussianBlur(1.5)` to an `RgbImage`.
-pub fn gaussian_blur_1_5(image: &RgbImage) -> RgbImage {
-    let w = image.width;
-    let h = image.height;
-    let src = &image.rgb;
-    let mut mid = vec![0u8; w * h * 3];
-
-    // Horizontal pass with symmetric reflection (`mode="symmetric"`).
+fn box_blur_1_5_pass_h(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
+    let row_bytes = w * 3;
     for y in 0..h {
-        let row_off = y * w * 3;
-        let src_row = &src[row_off..row_off + w * 3];
-        let dst_row = &mut mid[row_off..row_off + w * 3];
-        if w > (2 * KERNEL_RADIUS as usize) {
-            for x in 0..(KERNEL_RADIUS as usize) {
-                let mut acc = [32768u32; 3];
-                for (k, &weight) in GWOSDEK_SIGMA_1_5_Q16.iter().enumerate() {
-                    let sx = symmetric_index(x as isize + k as isize - KERNEL_RADIUS, w) * 3;
-                    acc[0] += src_row[sx] as u32 * weight;
-                    acc[1] += src_row[sx + 1] as u32 * weight;
-                    acc[2] += src_row[sx + 2] as u32 * weight;
+        let src_row = &src[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        if w > 4 {
+            for x in 0..2 {
+                let xm2 = clamp_index(x as isize - 2, w) * 3;
+                let xm1 = clamp_index(x as isize - 1, w) * 3;
+                let x0 = x * 3;
+                let xp1 = (x + 1) * 3;
+                let xp2 = (x + 2) * 3;
+                for c in 0..3 {
+                    let core =
+                        src_row[xm1 + c] as u32 + src_row[x0 + c] as u32 + src_row[xp1 + c] as u32;
+                    let flanks = src_row[xm2 + c] as u32 + src_row[xp2 + c] as u32;
+                    dst_row[x0 + c] =
+                        ((core * BOX_BLUR_WW + flanks * BOX_BLUR_FW + BOX_BLUR_BIAS) >> 24) as u8;
                 }
-                let d = x * 3;
-                dst_row[d] = (acc[0] >> 16) as u8;
-                dst_row[d + 1] = (acc[1] >> 16) as u8;
-                dst_row[d + 2] = (acc[2] >> 16) as u8;
             }
-            for x in (KERNEL_RADIUS as usize)..(w - KERNEL_RADIUS as usize) {
-                let mut acc0 = 32768u32;
-                let mut acc1 = 32768u32;
-                let mut acc2 = 32768u32;
-                let base = (x - KERNEL_RADIUS as usize) * 3;
-                for k in 0..11 {
-                    let weight = GWOSDEK_SIGMA_1_5_Q16[k];
-                    let sx = base + k * 3;
-                    acc0 += src_row[sx] as u32 * weight;
-                    acc1 += src_row[sx + 1] as u32 * weight;
-                    acc2 += src_row[sx + 2] as u32 * weight;
-                }
+            for x in 2..(w - 2) {
+                let base = (x - 2) * 3;
                 let d = x * 3;
-                dst_row[d] = (acc0 >> 16) as u8;
-                dst_row[d + 1] = (acc1 >> 16) as u8;
-                dst_row[d + 2] = (acc2 >> 16) as u8;
+                for c in 0..3 {
+                    let core = src_row[base + 3 + c] as u32
+                        + src_row[base + 6 + c] as u32
+                        + src_row[base + 9 + c] as u32;
+                    let flanks = src_row[base + c] as u32 + src_row[base + 12 + c] as u32;
+                    dst_row[d + c] =
+                        ((core * BOX_BLUR_WW + flanks * BOX_BLUR_FW + BOX_BLUR_BIAS) >> 24) as u8;
+                }
             }
-            for x in (w - KERNEL_RADIUS as usize)..w {
-                let mut acc = [32768u32; 3];
-                for (k, &weight) in GWOSDEK_SIGMA_1_5_Q16.iter().enumerate() {
-                    let sx = symmetric_index(x as isize + k as isize - KERNEL_RADIUS, w) * 3;
-                    acc[0] += src_row[sx] as u32 * weight;
-                    acc[1] += src_row[sx + 1] as u32 * weight;
-                    acc[2] += src_row[sx + 2] as u32 * weight;
+            for x in (w - 2)..w {
+                let xm2 = (x - 2) * 3;
+                let xm1 = (x - 1) * 3;
+                let x0 = x * 3;
+                let xp1 = clamp_index(x as isize + 1, w) * 3;
+                let xp2 = clamp_index(x as isize + 2, w) * 3;
+                for c in 0..3 {
+                    let core =
+                        src_row[xm1 + c] as u32 + src_row[x0 + c] as u32 + src_row[xp1 + c] as u32;
+                    let flanks = src_row[xm2 + c] as u32 + src_row[xp2 + c] as u32;
+                    dst_row[x0 + c] =
+                        ((core * BOX_BLUR_WW + flanks * BOX_BLUR_FW + BOX_BLUR_BIAS) >> 24) as u8;
                 }
-                let d = x * 3;
-                dst_row[d] = (acc[0] >> 16) as u8;
-                dst_row[d + 1] = (acc[1] >> 16) as u8;
-                dst_row[d + 2] = (acc[2] >> 16) as u8;
             }
         } else {
             for x in 0..w {
-                let mut acc = [32768u32; 3];
-                for (k, &weight) in GWOSDEK_SIGMA_1_5_Q16.iter().enumerate() {
-                    let sx = symmetric_index(x as isize + k as isize - KERNEL_RADIUS, w) * 3;
-                    acc[0] += src_row[sx] as u32 * weight;
-                    acc[1] += src_row[sx + 1] as u32 * weight;
-                    acc[2] += src_row[sx + 2] as u32 * weight;
+                let xm2 = clamp_index(x as isize - 2, w) * 3;
+                let xm1 = clamp_index(x as isize - 1, w) * 3;
+                let x0 = x * 3;
+                let xp1 = clamp_index(x as isize + 1, w) * 3;
+                let xp2 = clamp_index(x as isize + 2, w) * 3;
+                for c in 0..3 {
+                    let core =
+                        src_row[xm1 + c] as u32 + src_row[x0 + c] as u32 + src_row[xp1 + c] as u32;
+                    let flanks = src_row[xm2 + c] as u32 + src_row[xp2 + c] as u32;
+                    dst_row[x0 + c] =
+                        ((core * BOX_BLUR_WW + flanks * BOX_BLUR_FW + BOX_BLUR_BIAS) >> 24) as u8;
                 }
-                let d = x * 3;
-                dst_row[d] = (acc[0] >> 16) as u8;
-                dst_row[d + 1] = (acc[1] >> 16) as u8;
-                dst_row[d + 2] = (acc[2] >> 16) as u8;
             }
         }
     }
+}
 
-    // Vertical pass with symmetric reflection (`mode="symmetric"`).
+fn box_blur_1_5_pass_v(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
     let row_bytes = w * 3;
-    let mut out = vec![0u8; w * h * 3];
     for y in 0..h {
-        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-        let mut rows: [&[u8]; 11] = [&[]; 11];
-        for (k, slot) in rows.iter_mut().enumerate() {
-            let sy = symmetric_index(y as isize + k as isize - KERNEL_RADIUS, h);
-            *slot = &mid[sy * row_bytes..(sy + 1) * row_bytes];
-        }
+        let ym2 = clamp_index(y as isize - 2, h);
+        let ym1 = clamp_index(y as isize - 1, h);
+        let yp1 = clamp_index(y as isize + 1, h);
+        let yp2 = clamp_index(y as isize + 2, h);
+        let r_m2 = &src[ym2 * row_bytes..(ym2 + 1) * row_bytes];
+        let r_m1 = &src[ym1 * row_bytes..(ym1 + 1) * row_bytes];
+        let r_0 = &src[y * row_bytes..(y + 1) * row_bytes];
+        let r_p1 = &src[yp1 * row_bytes..(yp1 + 1) * row_bytes];
+        let r_p2 = &src[yp2 * row_bytes..(yp2 + 1) * row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
         for i in 0..row_bytes {
-            let mut acc = 32768u32;
-            for k in 0..11 {
-                acc += rows[k][i] as u32 * GWOSDEK_SIGMA_1_5_Q16[k];
-            }
-            dst_row[i] = (acc >> 16) as u8;
+            let core = r_m1[i] as u32 + r_0[i] as u32 + r_p1[i] as u32;
+            let flanks = r_m2[i] as u32 + r_p2[i] as u32;
+            dst_row[i] = ((core * BOX_BLUR_WW + flanks * BOX_BLUR_FW + BOX_BLUR_BIAS) >> 24) as u8;
         }
     }
+}
+
+/// Apply bit-identical Pillow `ImageFilter.GaussianBlur(1.5)` to an `RgbImage`
+/// (three horizontal extended-box passes followed by three vertical extended-box passes).
+pub fn gaussian_blur_1_5(image: &RgbImage) -> RgbImage {
+    let w = image.width;
+    let h = image.height;
+    let len = w * h * 3;
+    if len == 0 {
+        return image.clone();
+    }
+    let mut buf_a = vec![0u8; len];
+    let mut buf_b = vec![0u8; len];
+
+    // 3 horizontal passes: image.rgb -> buf_a -> buf_b -> buf_a
+    box_blur_1_5_pass_h(&image.rgb, &mut buf_a, w, h);
+    box_blur_1_5_pass_h(&buf_a, &mut buf_b, w, h);
+    box_blur_1_5_pass_h(&buf_b, &mut buf_a, w, h);
+
+    // 3 vertical passes: buf_a -> buf_b -> buf_a -> buf_b
+    box_blur_1_5_pass_v(&buf_a, &mut buf_b, w, h);
+    box_blur_1_5_pass_v(&buf_b, &mut buf_a, w, h);
+    box_blur_1_5_pass_v(&buf_a, &mut buf_b, w, h);
 
     RgbImage {
         width: w,
         height: h,
-        rgb: out,
+        rgb: buf_b,
     }
 }
 
@@ -357,12 +370,14 @@ impl WorkerImageCache {
             return;
         }
         let entry = match fs::read(path) {
-            Ok(bytes) => {
-                match decode_image_with_policy(&bytes, usize::MAX, AlphaPolicy::CompositeGrey128) {
-                    Ok(decoded) => CachedEntry::Image(decoded.image),
-                    Err(err) => CachedEntry::DecodeFallback(err.to_string()),
-                }
-            }
+            Ok(bytes) => match decode_image_with_policy(
+                &bytes,
+                BATCH_MAX_IMAGE_PIXELS,
+                AlphaPolicy::CompositeGrey128,
+            ) {
+                Ok(decoded) => CachedEntry::Image(decoded.image),
+                Err(err) => CachedEntry::DecodeFallback(err.to_string()),
+            },
             Err(err) => CachedEntry::IoError(format!("{path}: {err}")),
         };
         self.used += entry.byte_size();
@@ -394,10 +409,14 @@ fn check_component(
     paths: &[String],
     pairs: &[(usize, usize, usize)],
     budget: usize,
+    cancel: &AtomicBool,
 ) -> Vec<(usize, RustPixelVerdict)> {
     let mut cache = WorkerImageCache::new(budget);
     let mut out = Vec::with_capacity(pairs.len());
     for &(orig_idx, a, b) in pairs {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         cache.ensure_loaded(a, &paths[a], None);
         cache.ensure_loaded(b, &paths[b], Some(a));
         let va = cache.entries.get(&a).expect("entry a cached");
@@ -426,11 +445,12 @@ fn check_component(
 
 /// Compare `pairs` of filesystem paths in parallel across `workers` threads with a total
 /// decoded-pixel cache cap of `buffer_bytes`, invoking `on_component_done(pair_count)` after each
-/// connected component completes.
+/// connected component completes and aborting remaining work promptly when `cancel` is set.
 pub fn check_pixel_pairs_parallel<F>(
     pairs: &[(String, String)],
     workers: usize,
     buffer_bytes: usize,
+    cancel: &AtomicBool,
     mut on_component_done: F,
 ) -> Vec<RustPixelVerdict>
 where
@@ -512,11 +532,17 @@ where
     let eff_workers = workers.max(1).min(tasks.len());
     if eff_workers <= 1 {
         for (task_paths, task_pairs) in &tasks {
-            let count = task_pairs.len();
-            for (k, verdict) in check_component(task_paths, task_pairs, buffer_bytes.max(1)) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let out = check_component(task_paths, task_pairs, buffer_bytes.max(1), cancel);
+            let count = out.len();
+            for (k, verdict) in out {
                 results[k] = Some(verdict);
             }
-            on_component_done(count);
+            if count > 0 {
+                on_component_done(count);
+            }
         }
     } else {
         let budget = (buffer_bytes / eff_workers).max(1);
@@ -532,8 +558,13 @@ where
                     scope.spawn(move || {
                         pool.install(|| {
                             tasks_ref.par_iter().for_each_with(tx, |sender, (p, q)| {
-                                let out = check_component(p, q, budget);
-                                let _ = sender.send(out);
+                                if cancel.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let out = check_component(p, q, budget, cancel);
+                                if !out.is_empty() {
+                                    let _ = sender.send(out);
+                                }
                             });
                         });
                     });
@@ -548,11 +579,17 @@ where
             }
             Err(_) => {
                 for (task_paths, task_pairs) in &tasks {
-                    let count = task_pairs.len();
-                    for (k, verdict) in check_component(task_paths, task_pairs, budget) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let out = check_component(task_paths, task_pairs, budget, cancel);
+                    let count = out.len();
+                    for (k, verdict) in out {
                         results[k] = Some(verdict);
                     }
-                    on_component_done(count);
+                    if count > 0 {
+                        on_component_done(count);
+                    }
                 }
             }
         }
@@ -560,6 +597,13 @@ where
 
     results
         .into_iter()
-        .map(|opt| opt.expect("every pair receives a verdict"))
+        .map(|opt| {
+            opt.unwrap_or(RustPixelVerdict {
+                status: PixelStatus::Error,
+                peak: None,
+                mean: None,
+                message: "cancelled".to_owned(),
+            })
+        })
         .collect()
 }

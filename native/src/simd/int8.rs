@@ -1065,9 +1065,14 @@ unsafe fn pv_block_avx2(
     out_head_offset: usize,
 ) {
     unsafe {
+        debug_assert!(key_count <= 32);
         let ones = _mm256_set1_epi16(1);
         let panels = padded_head_dim / 16;
-        let key_groups = key_count.div_ceil(4);
+        // `pack_value_block_avx2` sums `128 * V` over all valid keys in the 32-key block, and
+        // `exp_rows_quant_p_avx2` fills `p_buf[key_count..32]` with `0x80` (`-128i8`). Iterating
+        // all 8 groups cancels `+128 * V[k]` for `k in key_count..32` when a sliding window ends
+        // mid-block.
+        let key_groups = 8usize;
         let mut q_start = 0usize;
         while q_start < queries {
             let rows = (queries - q_start).min(4);

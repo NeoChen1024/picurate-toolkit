@@ -22,13 +22,14 @@ from click.core import ParameterSource
 
 from ..common.config import resolve_tagger_backend
 from ..common.files import write_text_atomic
-from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
+from ..common.images import IMAGE_EXTENSIONS, ImageRecord, Item, Roots, standalone_items, standalone_roots
 from ..common.log import setup_logging
 from ..common.pipeline import run_pipeline
 
 _DEFAULT_RUN_PIPELINE = run_pipeline
 from ..common.native_client import NativeDaemonError
 from ..project.captions import COMBINE_MODES, TAGS, settings
+from ..project.project import EXTENSIONS as PROJECT_IMAGE_EXTENSIONS
 from ..project.project import Project
 from .captions import (
     META_MODES,
@@ -44,7 +45,16 @@ from .captions import (
     split_tag_list,
 )
 from .tag_db import Binding, TagDB, TagDBMismatchError, default_score_floor
-from .tagger import DEFAULT_TAGGER_REPO, PRECISIONS, NativeTagger, PendingProbs, RemoteNativeTagger, Tagger
+from .tagger import (
+    DEFAULT_TAGGER_REPO,
+    MAX_TAGGER_BATCH_SIZE,
+    PRECISIONS,
+    NativeTagger,
+    PendingProbs,
+    RemoteNativeTagger,
+    Tagger,
+    validate_tagger_batch_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +94,31 @@ def _mtimes(items: list[Item], roots: Roots) -> list[float | None]:
     return [_mtime(item, roots) for item in items]
 
 
+_FORBIDDEN_CAPTION_EXTENSIONS = frozenset(ext.lower() for ext in (IMAGE_EXTENSIONS | PROJECT_IMAGE_EXTENSIONS))
+
+
+def validate_caption_extension(extension: str) -> str:
+    if (
+        not extension
+        or not extension.startswith(".")
+        or len(extension) < 2
+        or "/" in extension
+        or "\\" in extension
+        or os.sep in extension
+    ):
+        raise ValueError(f"Invalid caption extension {extension!r}: must start with '.' (for example '.txt')")
+    if extension.lower() in _FORBIDDEN_CAPTION_EXTENSIONS:
+        raise ValueError(f"Refusing image extension {extension!r} for captions: caption sidecars must never overwrite image files")
+    return extension
+
+
+def _caption_extension_callback(_ctx: click.Context, _param: click.Parameter, value: str) -> str:
+    try:
+        return validate_caption_extension(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--caption-extension") from exc
+
+
 def _caption_path(image_dir: str, rel: str, extension: str) -> str:
     return os.path.splitext(os.path.join(image_dir, rel))[0] + extension
 
@@ -118,7 +153,7 @@ class CaptionWriter:
     def __init__(self, image_dir: str, *, existing: str, extension: str, separator: str, output_path: str | None, debug: bool):
         self.image_dir = image_dir
         self.existing = existing
-        self.extension = extension
+        self.extension = extension if output_path else validate_caption_extension(extension)
         self.separator = separator
         self.output_path = output_path
         self.debug = debug
@@ -134,6 +169,10 @@ class CaptionWriter:
             self.results[path] = {"tags": caption.text, "image_size": [rec.width, rec.height]}
         else:
             txt = _caption_path(self.image_dir, rec.path, self.extension)
+            if os.path.normcase(os.path.abspath(txt)) == os.path.normcase(os.path.abspath(path)) or (
+                os.path.exists(txt) and os.path.exists(path) and os.path.samefile(txt, path)
+            ):
+                raise RuntimeError(f"Refusing to overwrite source image {path} with caption {txt}")
             text = caption.text
             if self.existing == "append" and os.path.exists(txt):
                 with open(txt, encoding="utf-8") as f:
@@ -233,7 +272,8 @@ render_options = _options(
 run_options = _options(
     click.option("--existing", type=click.Choice(EXISTING_MODES), default="overwrite", show_default=True,
                  help="What to do with an image that already has a caption file: replace it, leave it alone, or add the new tags it lacks."),
-    click.option("--caption-extension", default=".txt", show_default=True, help="Extension of the caption file written next to each image."),
+    click.option("--caption-extension", default=".txt", show_default=True, callback=_caption_extension_callback,
+                 help="Extension of the caption file written next to each image (must start with '.' and must not be an image extension)."),
     click.option("--output-path", "-o", type=click.Path(dir_okay=False), default=None,
                  help="Write all captions to this .json (path -> {tags, image_size}) or .jsonl file instead of caption files."),
     click.option("--frequency", is_flag=True, help="Print how often each emitted tag occurred."),
@@ -249,8 +289,8 @@ model_options = _options(
     click.option("--device", "-c", default=None, help="PyTorch device (default: cuda if available, else cpu). Ignored with --native-model-dir or --native-endpoint."),
     click.option("--dtype", type=click.Choice(PRECISIONS), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),
     click.option("--compile", "compile_", is_flag=True, help="torch.compile for a fixed batch shape: ~1.5x faster on an RTX 4080 SUPER, slower start."),
-    click.option("--batch-size", "-b", type=click.IntRange(1), default=None,
-                 help="Images per forward pass (default: 16 on CUDA, 4 on CPU/native). VRAM ~1 GiB + 0.15 GiB per image in fp16."),
+    click.option("--batch-size", "-b", type=click.IntRange(1, MAX_TAGGER_BATCH_SIZE), default=None,
+                 help=f"Images per forward pass (1..{MAX_TAGGER_BATCH_SIZE}; default: 16 on CUDA, 4 on CPU/native). VRAM ~1 GiB + 0.15 GiB per image in fp16."),
     click.option("--workers", "-j", type=int, default=None, help="Image decoder threads/processes (default: number of CPUs)."),
 )  # fmt: skip
 
@@ -319,21 +359,58 @@ def _tagger(kw: dict, *, project_dir: str | None = None) -> Tagger | NativeTagge
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+
+    is_native = resolved.native_endpoint is not None or resolved.native_model_dir is not None
+    ctx = click.get_current_context(silent=True)
+    if is_native and ctx is not None:
+        ignored = [
+            flag
+            for param_name, flag in (
+                ("model", "--model"),
+                ("revision", "--revision"),
+                ("device", "--device"),
+                ("dtype", "--dtype"),
+                ("compile_", "--compile"),
+            )
+            if ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE
+        ]
+        if ignored:
+            target_desc = (
+                f"native daemon {resolved.native_endpoint}"
+                if resolved.native_endpoint is not None
+                else f"native model dir {resolved.native_model_dir}"
+            )
+            logger.warning(
+                "Active tagger backend is %s; ignoring PyTorch CLI option(s): %s "
+                "(set backend mode to 'pytorch' or unset native backend config to run PyTorch)",
+                target_desc,
+                ", ".join(ignored),
+            )
+
     if resolved.native_endpoint is not None:
         kw["batch_size"] = resolved.batch_size if resolved.batch_size is not None else 4
         try:
+            validate_tagger_batch_size(kw["batch_size"])
             return RemoteNativeTagger(resolved.native_endpoint, batch_size=kw["batch_size"])
         except (ValueError, NativeDaemonError) as exc:
             raise click.ClickException(str(exc)) from exc
     if resolved.native_model_dir is not None:
         kw["batch_size"] = resolved.batch_size if resolved.batch_size is not None else 4
-        return NativeTagger(resolved.native_model_dir, isa=resolved.native_isa, batch_size=kw["batch_size"])
+        try:
+            validate_tagger_batch_size(kw["batch_size"])
+            return NativeTagger(resolved.native_model_dir, isa=resolved.native_isa, batch_size=kw["batch_size"])
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
     eff_device = resolved.device
     if eff_device is None:
         import torch
 
         eff_device = "cuda" if torch.cuda.is_available() else "cpu"
     kw["batch_size"] = resolved.batch_size if resolved.batch_size is not None else (16 if eff_device.startswith("cuda") else 4)
+    try:
+        validate_tagger_batch_size(kw["batch_size"])
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     return Tagger(
         model,
         revision=revision,
@@ -626,6 +703,8 @@ def export(project_dir: str, dry_run: bool, force: bool, output_path: str | None
                 results[str(image)] = {"tags": caption}
                 continue
             target = image.with_suffix(".txt")
+            if target == image or (target.exists() and image.exists() and os.path.samefile(target, image)):
+                raise click.ClickException(f"Refusing to overwrite source image {image} with caption {target}")
             text = caption if caption.endswith("\n") else caption + "\n"
             data = text.encode("utf-8")
             if target.exists():

@@ -522,11 +522,13 @@ class Window(QMainWindow):
         self.thumbs.setCurrentIndex(self.model.index(idx))
         return True
 
-    def shutdown_embedded(self) -> None:
-        self.save()
+    def shutdown_embedded(self) -> bool:
+        if not self.save():
+            return False
         QApplication.instance().removeEventFilter(self)
         self.caption.dismiss()
         self.pool.waitForDone()
+        return True
 
     def start_project(self, directory, create=False):
         if not self.save():

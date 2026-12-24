@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -12,6 +13,7 @@ import click
 import humanize
 import numpy as np
 import tqdm
+from click.core import ParameterSource
 
 from ..common.config import resolve_siglip_backend
 from ..common.images import ImageRecord, Item, Roots, standalone_items, standalone_roots
@@ -263,9 +265,13 @@ def _encoder(
 
 def _project(project_dir: str) -> Project:
     try:
-        return Project(project_dir)
+        proj = Project(project_dir)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(proj.close)
+    return proj
 
 
 def _lock_review(project: Project, *, check_only: bool = False) -> None:
@@ -323,15 +329,30 @@ def _update_project(
         raise click.ClickException(str(e)) from e
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
 def _update_dir(
-    encoder: ImageEncoder, image_dir: str, db: str, *, include_hidden: bool, batch_size: int, workers: int | None
+    encoder: ImageEncoder,
+    image_dir: str,
+    db: str,
+    *,
+    include_hidden: bool,
+    batch_size: int,
+    workers: int | None,
+    exclude_prefix: str | None = None,
 ) -> None:
     logger.info("Updating %s from %s", db, image_dir)
+    items = standalone_items(image_dir, include_hidden=include_hidden)
+    if exclude_prefix:
+        prefix_slash = exclude_prefix + "/"
+        items = [it for it in items if it.path != exclude_prefix and not it.path.startswith(prefix_slash)]
     try:
         update_database(
             encoder,
             standalone_roots(image_dir),
-            standalone_items(image_dir, include_hidden=include_hidden),
+            items,
             db,
             batch_size=batch_size,
             workers=workers,
@@ -416,6 +437,7 @@ def _resolve_backend_args(
     native_model_dir: str | None,
     native_isa: str | None,
     native_endpoint: str | None,
+    uses_matching_device: bool = True,
 ) -> tuple[str, int, int, str | None, str, str | None]:
     try:
         resolved = resolve_siglip_backend(
@@ -429,6 +451,35 @@ def _resolve_backend_args(
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+
+    is_native = bool(resolved.native_model_dir or resolved.native_endpoint)
+    ctx = click.get_current_context(silent=True)
+    if is_native and ctx is not None:
+        target_desc = (
+            f"native daemon {resolved.native_endpoint}"
+            if resolved.native_endpoint is not None
+            else f"native model dir {resolved.native_model_dir}"
+        )
+        ignored: list[str] = []
+        if ctx.get_parameter_source("compile_") == ParameterSource.COMMANDLINE:
+            ignored.append("--compile")
+        if ctx.get_parameter_source("device") == ParameterSource.COMMANDLINE:
+            if not uses_matching_device:
+                ignored.append("--device")
+            elif device is not None and device != "cpu":
+                logger.warning(
+                    "Active image encoder is %s (CPU); --device %s applies only to similarity matching",
+                    target_desc,
+                    device,
+                )
+        if ignored:
+            logger.warning(
+                "Active image encoder is %s; ignoring PyTorch CLI option(s): %s "
+                "(set backend mode to 'pytorch' or unset native backend config to run PyTorch)",
+                target_desc,
+                ", ".join(ignored),
+            )
+
     eff_device = _resolve_device(
         resolved.device, native_model_dir=resolved.native_model_dir, native_endpoint=resolved.native_endpoint
     )
@@ -458,7 +509,11 @@ def _resolve_backend_args(
     "(default: --threshold, so only the groups decided automatically are stored).",
 )
 @click.option(
-    "--keeping-logic", "-k", default="largest", show_default=True, help="Which copy of a duplicate group to keep (a policy name)."
+    "--keeping-logic",
+    "-k",
+    default="highest-quality",
+    show_default=True,
+    help="Which copy of a duplicate group to keep (a policy name).",
 )
 @click.option(
     "--keeping-config",
@@ -545,7 +600,15 @@ def dedupe(
             raise click.ClickException(str(e)) from e
         review.set_meta("pixel_check", "on" if pixel_check else "off")
         pixel = _review_pixel_check(review, edges, records, roots, workers, pixel_buffer) if pixel_check else None
-        stats = store_matches(review, group_edges(index.n, edges), records, policy, threshold, pixel)
+        stats = store_matches(
+            review,
+            group_edges(index.n, edges),
+            records,
+            policy,
+            threshold,
+            pixel,
+            preserved_absent=project.trashed,
+        )
         counts = review.counts()
         excluded = review.excluded_count()
     rule = "every pair differs by compression only" if pixel_check else f"within {threshold:g}"
@@ -663,6 +726,32 @@ def dedupe_import(
         native_endpoint=native_endpoint,
     )
     project = _project(project_dir)
+    import_root = Path(import_image_dir).expanduser().resolve()
+    proj_root = project.directory
+    if _paths_overlap(import_root, proj_root):
+        raise click.ClickException(f"--import-image-dir ({import_root}) must not overlap project directory ({proj_root}).")
+    source_roots = [p.expanduser().resolve() for p in project.sources.values()]
+    for src_root in source_roots:
+        if _paths_overlap(import_root, src_root):
+            raise click.ClickException(
+                f"--import-image-dir ({import_root}) overlaps project source folder ({src_root}); "
+                "'dedupe import' compares external incoming folders against the project (use 'dedupe run' for project sources)."
+            )
+    exclude_trash_rel: str | None = None
+    if trash_dir is not None:
+        trash_root = Path(trash_dir).expanduser().resolve()
+        if trash_root == import_root or import_root.is_relative_to(trash_root):
+            raise click.ClickException(f"--trash-dir ({trash_root}) must not equal or contain --import-image-dir ({import_root}).")
+        if _paths_overlap(trash_root, proj_root):
+            raise click.ClickException(f"--trash-dir ({trash_root}) must not overlap project directory ({proj_root}).")
+        for src_root in source_roots:
+            if _paths_overlap(trash_root, src_root):
+                raise click.ClickException(f"--trash-dir ({trash_root}) must not overlap project source folder ({src_root}).")
+        if trash_root.is_relative_to(import_root):
+            exclude_trash_rel = trash_root.relative_to(import_root).as_posix()
+
+    proj_emb_path = _embeddings(project)
+
     with contextlib.ExitStack() as stack:
         if import_db is None:
             import_db = str(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="picurate-import-"))) / "import.sqlite")
@@ -675,15 +764,69 @@ def dedupe_import(
             native_isa=native_isa,
             native_endpoint=native_endpoint,
         ) as encoder:
-            if not skip_update:
+            if skip_update:
+                enc_model_id = getattr(encoder, "model_id", None)
+                if os.path.exists(proj_emb_path) and isinstance(enc_model_id, str):
+                    with EmbeddingDB(proj_emb_path) as proj_db:
+                        try:
+                            proj_db.ensure_model(
+                                enc_model_id,
+                                encoder_dtype=getattr(encoder, "encoder_dtype", None),
+                                reset_on_mismatch=False,
+                            )
+                        except ModelMismatchError as e:
+                            raise click.ClickException(str(e)) from e
+            else:
                 _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
-            _update_dir(encoder, import_image_dir, import_db, include_hidden=include_hidden, batch_size=batch_size, workers=workers)
+            _update_dir(
+                encoder,
+                import_image_dir,
+                import_db,
+                include_hidden=include_hidden,
+                batch_size=batch_size,
+                workers=workers,
+                exclude_prefix=exclude_trash_rel,
+            )
+        if os.path.exists(proj_emb_path) and os.path.exists(import_db):
+            with EmbeddingDB(proj_emb_path) as proj_db, EmbeddingDB(import_db) as imp_db:
+                if (
+                    proj_db.model_id is not None
+                    and imp_db.model_id is not None
+                    and (
+                        proj_db.model_id != imp_db.model_id
+                        or (
+                            proj_db.encoder_dtype is not None
+                            and imp_db.encoder_dtype is not None
+                            and proj_db.encoder_dtype != imp_db.encoder_dtype
+                        )
+                    )
+                ):
+                    raise click.ClickException(
+                        f"Project database ({proj_db.model_id}, {proj_db.encoder_dtype}) does not match import database "
+                        f"({imp_db.model_id}, {imp_db.encoder_dtype})."
+                    )
         roots, items = _scope(project)
         excluded = {state["item_id"] for state in project.states(captions=False) if state["excluded"]}
         base_records, base_index = _load_index(
-            _embeddings(project), device, "project database", only={item.id for item in items} - excluded
+            proj_emb_path, device, "project database", only={item.id for item in items} - excluded
         )
         import_records, import_index = _load_index(import_db, device, "import database")
+    if exclude_trash_rel:
+        prefix_slash = exclude_trash_rel + "/"
+        keep_rows = [
+            idx for idx, r in enumerate(import_records) if r.path != exclude_trash_rel and not r.path.startswith(prefix_slash)
+        ]
+        if len(keep_rows) != len(import_records):
+            imp_embs = (
+                np.asarray([import_index.embeddings[idx] for idx in keep_rows]) if hasattr(import_index, "embeddings") else None
+            )
+            import_index.release()
+            all_recs, all_embs = _load(import_db)
+            import_records = [all_recs[idx] for idx in keep_rows]
+            if not import_records:
+                raise click.ClickException(f"No entries outside --trash-dir in import database {import_db}.")
+            import_index = DistanceIndex(all_embs[keep_rows], device)
+            del imp_embs
     base_paths = [r.path for r in base_records]
     import_paths = [r.path for r in import_records]
     with _progress(import_index.n, "Matching") as progress:
@@ -691,6 +834,25 @@ def dedupe_import(
     base_index.release()
     import_index.release()
     import_roots = standalone_roots(import_image_dir)
+    # Guard against bind-mounted or symlinked directory aliases resolving to the exact same real file entry.
+    safe_pairs: list[tuple[int, int, float]] = []
+    for i, j, dist in pairs:
+        imp_file = import_records[i].file(import_roots)
+        base_file = base_records[j].file(roots)
+        if (
+            not os.path.islink(imp_file)
+            and os.path.exists(imp_file)
+            and os.path.exists(base_file)
+            and os.path.realpath(imp_file) == os.path.realpath(base_file)
+        ):
+            logger.warning(
+                'Ignoring self-match "%s" == "%s" (incoming path aliases project source file on disk)',
+                imp_file,
+                base_file,
+            )
+            continue
+        safe_pairs.append((i, j, dist))
+    pairs = safe_pairs
     if pixel_check and pairs:
         verdicts = _pixel_check(
             [(import_records[i].file(import_roots), base_records[j].file(roots)) for i, j, _ in pairs], workers, pixel_buffer
@@ -760,6 +922,7 @@ def update_db(
         native_model_dir=native_model_dir,
         native_isa=native_isa,
         native_endpoint=native_endpoint,
+        uses_matching_device=False,
     )
     project = _project(project_dir)
     if not skip_update:
@@ -802,6 +965,8 @@ def encode_test(
     """Encode a few images and print their pairwise distance matrix (for picking a threshold)."""
     import PIL.Image
 
+    from ..common.images import ALPHA_BG_GREY128, load_canonical_rgb
+
     device, _, seq_len, native_model_dir, native_isa, native_endpoint = _resolve_backend_args(
         None,
         device=device,
@@ -810,6 +975,7 @@ def encode_test(
         native_model_dir=native_model_dir,
         native_isa=native_isa,
         native_endpoint=native_endpoint,
+        uses_matching_device=False,
     )
     with _encoder(
         model_id,
@@ -824,8 +990,7 @@ def encode_test(
         images = []
         for p in image_paths:
             try:
-                with PIL.Image.open(p) as img:
-                    images.append(img.convert("RGB"))
+                images.append(load_canonical_rgb(p, background=ALPHA_BG_GREY128))
             except (OSError, PIL.UnidentifiedImageError) as e:
                 logger.warning("Skipping %s: %s", p, e)
         if not images:

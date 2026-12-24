@@ -103,36 +103,61 @@ class EmbeddingDB:
         return self.get_meta("model_id")
 
     @property
+    def encoder_dtype(self) -> str | None:
+        return self.get_meta("encoder_dtype")
+
+    @property
     def dim(self) -> int | None:
         value = self.get_meta("dim")
         return None if value is None else int(value)
 
-    def _bind(self, model_id: str) -> None:
+    def _bind(self, model_id: str, *, encoder_dtype: str | None = None) -> None:
         self.set_meta("schema_version", SCHEMA_VERSION)
         self.set_meta("model_id", model_id)
         self.set_meta("dtype", np.dtype(EMBEDDING_DTYPE).name)
+        if encoder_dtype is not None:
+            self.set_meta("encoder_dtype", encoder_dtype)
         self.conn.commit()
 
-    def ensure_model(self, model_id: str, *, reset_on_mismatch: bool = False) -> None:
-        """Bind the database to ``model_id`` and the current schema.
+    def ensure_model(
+        self,
+        model_id: str,
+        *,
+        encoder_dtype: str | None = None,
+        reset_on_mismatch: bool = False,
+    ) -> None:
+        """Bind the database to ``model_id`` (and optional ``encoder_dtype``) and the current schema.
 
-        A fresh database adopts them. An existing database must match both, unless ``reset_on_mismatch`` is set, in
-        which case all rows are dropped and the database is re-bound (used by ``--force-update``).
+        A fresh database adopts them. An existing database must match ``model_id`` and, when already recorded on the
+        database, ``encoder_dtype`` (leaving legacy databases without ``encoder_dtype`` valid), unless
+        ``reset_on_mismatch`` is set, in which case all rows are dropped and the database is re-bound.
         """
         current_model = self.model_id
         if current_model is None:
-            self._bind(model_id)
+            self._bind(model_id, encoder_dtype=encoder_dtype)
             return
+        current_enc_dtype = self.encoder_dtype
         if current_model == model_id:
-            return
-        if not reset_on_mismatch:
+            if current_enc_dtype is None:
+                if encoder_dtype is not None and len(self) == 0:
+                    self.set_meta("encoder_dtype", encoder_dtype)
+                    self.conn.commit()
+                return
+            if encoder_dtype is None or current_enc_dtype == encoder_dtype:
+                return
+            if not reset_on_mismatch:
+                raise ModelMismatchError(
+                    f"Database {self.path} was encoded with precision '{current_enc_dtype}' (model '{current_model}'), "
+                    f"but '{encoder_dtype}' was requested. Pass --force-update to re-encode everything, or use a different database file."
+                )
+        elif not reset_on_mismatch:
             raise ModelMismatchError(
                 f"Database {self.path} was encoded with model '{current_model}', but '{model_id}' was requested. "
                 "Pass --force-update to re-encode everything, or use a different database file."
             )
         self.conn.execute("DELETE FROM embeddings")
         self.conn.execute("DELETE FROM meta")
-        self._bind(model_id)
+        self._bind(model_id, encoder_dtype=encoder_dtype)
 
     # -- rows ------------------------------------------------------------------------------------------------------
 

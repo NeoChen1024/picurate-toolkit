@@ -85,8 +85,9 @@ skipped and listed unless `--force`. `-n` lists what would be written.
 ## Score database (`tags.sqlite`)
 
 Tables `meta`, `tags(id, name, category)`, `images(id, item, source_id, path, mtime, size, width, height, format)`
-and `scores(image_id, tag_id, prob)`; `item` is the [item ID](project.md#sources-and-identity), and the small integer
-`id` keeps the score rows short. Every tag scoring at least `--score-floor` (default 0.05) is kept, plus all
+and `scores(image_id, tag_id, prob)`; `item` is the [item ID](project.md#sources-and-identity), `width` and `height`
+are EXIF-oriented, and transparency composites onto white `(255, 255, 255)`
+([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Every tag scoring at least `--score-floor` (default 0.05) is kept, plus all
 ratings: about 60 rows per image. `sidecars(item, digest)` holds the BLAKE3 of the caption file `export` last wrote
 for each image, and `meta` the options `configure` recorded. The database is bound to the model revision, dtype and
 floor, like the embedding database is to its model; a mismatch, or a database of another schema version, is refused
@@ -100,8 +101,8 @@ fp16 (the default on CUDA) stays within ~1e-3 of fp32. On CUDA, fp16 and bf16 tr
 exact GELU and fuse `mlp.fc2` and global `attn.proj` with residual addition in Triton (with fp32 accumulation), and
 eager runs also fuse QKV splitting with 2D axial RoPE; this brings eager fp16 to ~16.5-17.5 img/s (~1.4x faster at
 batch 16, ~2.4 GiB peak VRAM) on an RTX 4080-class GPU. Explicit fp32 on CUDA lets matmuls use TF32
-(`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--batch-size` defaults to `16` on CUDA
-and `4` on CPU.
+(`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--batch-size` accepts `1` to `64` and
+defaults to `16` on CUDA and `4` on CPU.
 
 `--model` also accepts a packed `picurate-cpu` W8A8 INT8 tagger directory or Hugging Face repo (such as
 `NeoChen1024/pixai-tagger-v1.0-picurate`, ~605 MiB). On CUDA SM >= 7.5, transformer block linears share the same

@@ -53,7 +53,9 @@ impl Siglip2Tokenizer {
             let encoding = self
                 .tokenizer
                 .encode(lowered.as_str(), false)
-                .map_err(|error| Error::new(format!("tokenizer encode failed: {error}")))?;
+                .map_err(|error| {
+                    Error::invalid_input(format!("tokenizer encode failed: {error}"))
+                })?;
             let ids = encoding.get_ids();
             let take = ids.len().min(self.context - 1);
             let row_start = flat.len();
@@ -93,6 +95,7 @@ pub struct EmbeddingGemma2Tokenizer {
     audio_token_id: u32,
     boa_id: u32,
     eoa_id: u32,
+    max_token_bytes: usize,
 }
 
 impl EmbeddingGemma2Tokenizer {
@@ -119,6 +122,15 @@ impl EmbeddingGemma2Tokenizer {
         let eoa_id = tokenizer
             .token_to_id("<audio|>")
             .ok_or_else(|| Error::new("tokenizer is missing <audio|>"))?;
+        // Upper bound on UTF-8 bytes represented by one vocabulary token (SentencePiece `▁` is 3 bytes
+        // in vocab keys for 1 ASCII space, so `tok.len()` is a strict upper bound on input UTF-8 bytes).
+        let max_token_bytes = tokenizer
+            .get_vocab(true)
+            .keys()
+            .map(|tok| tok.len())
+            .max()
+            .unwrap_or(64)
+            .max(16);
         Ok(Self {
             tokenizer,
             pad,
@@ -128,6 +140,7 @@ impl EmbeddingGemma2Tokenizer {
             audio_token_id,
             boa_id,
             eoa_id,
+            max_token_bytes,
         })
     }
 
@@ -159,17 +172,27 @@ impl EmbeddingGemma2Tokenizer {
         self.pad
     }
 
+    /// Strict upper bound on UTF-8 byte length of a string that can fit within `max_tokens` tokens.
+    pub fn max_input_bytes_for_tokens(&self, max_tokens: usize) -> usize {
+        max_tokens.saturating_mul(self.max_token_bytes)
+    }
+
+    pub fn contains_media_placeholders(&self, ids: &[u32]) -> bool {
+        ids.iter()
+            .any(|&id| id == self.image_token_id || id == self.audio_token_id)
+    }
+
     pub fn encode_text_ids(&self, text: &str) -> Result<Vec<u32>> {
         let encoding = self
             .tokenizer
             .encode(text, true)
-            .map_err(|error| Error::new(format!("tokenizer encode failed: {error}")))?;
+            .map_err(|error| Error::invalid_input(format!("tokenizer encode failed: {error}")))?;
         Ok(encoding.get_ids().to_vec())
     }
 
     pub fn encode_batch(&self, texts: &[String]) -> Result<GemmaTokenBatch> {
         if texts.is_empty() {
-            return Err(Error::new("tokenizer input batch is empty"));
+            return Err(Error::invalid_input("tokenizer input batch is empty"));
         }
         let mut rows = Vec::with_capacity(texts.len());
         for text in texts {
@@ -177,7 +200,7 @@ impl EmbeddingGemma2Tokenizer {
         }
         let seq_len = rows.iter().map(Vec::len).max().unwrap_or(0);
         if seq_len == 0 {
-            return Err(Error::new("tokenizer produced an empty sequence"));
+            return Err(Error::invalid_input("tokenizer produced an empty sequence"));
         }
         let mut input_ids = Vec::with_capacity(rows.len() * seq_len);
         let mut attention_mask = Vec::with_capacity(rows.len() * seq_len);
@@ -201,7 +224,7 @@ impl EmbeddingGemma2Tokenizer {
 
     pub fn encode_batch_packed(&self, texts: &[String]) -> Result<PackedGemmaTokenBatch> {
         if texts.is_empty() {
-            return Err(Error::new("tokenizer input batch is empty"));
+            return Err(Error::invalid_input("tokenizer input batch is empty"));
         }
         let mut input_ids = Vec::new();
         let mut cu_seqlens = Vec::with_capacity(texts.len() + 1);
@@ -210,7 +233,7 @@ impl EmbeddingGemma2Tokenizer {
         for text in texts {
             let ids = self.encode_text_ids(text)?;
             if ids.is_empty() {
-                return Err(Error::new("tokenizer produced an empty sequence"));
+                return Err(Error::invalid_input("tokenizer produced an empty sequence"));
             }
             max_seq_len = max_seq_len.max(ids.len());
             input_ids.extend_from_slice(&ids);

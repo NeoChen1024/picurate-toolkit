@@ -23,6 +23,7 @@ from typing import Any, Callable
 from _common import (
     EG2_LONG_TEXT,
     EG2_QUERY_TEXT,
+    EG2_SLIDING_WINDOW_TEXT,
     SIGLIP2_TEXTS,
     host_info,
     make_audio,
@@ -87,6 +88,13 @@ def build_cases() -> list[BenchCase]:
             "text",
             MODEL_GEMMA,
             {"model": MODEL_GEMMA, "input": EG2_LONG_TEXT},
+        ),
+        BenchCase(
+            "embeddinggemma2",
+            "text_sliding_window",
+            "text",
+            MODEL_GEMMA,
+            {"model": MODEL_GEMMA, "input": EG2_SLIDING_WINDOW_TEXT},
         ),
         BenchCase(
             "embeddinggemma2",

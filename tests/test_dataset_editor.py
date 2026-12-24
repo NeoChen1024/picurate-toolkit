@@ -194,6 +194,87 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "artifact changed"):
             render(self.im, self.state, project_dir=self.project.directory)
 
+    def test_trash_protects_shared_caption_missing_keeper_and_symlinks(self):
+        from picurate.common.images import ImageRecord
+        from picurate.dedupe.keeping import builtin_policies
+        from picurate.dedupe.pixel_check import PixelVerdict
+        from picurate.dedupe.review import ReviewDB
+
+        # Intra-batch symlink targeting an existing/sibling image is skipped on import
+        (self.root / "image.txt").write_text("shared stem caption", encoding="utf-8")
+        self.im.save(self.root / "image.jpg", format="JPEG", quality=90)
+        (self.root / "a_alias.png").symlink_to("image.png")
+
+        proj2 = Project(self.base / "project2", create=True)
+        try:
+            imported, skipped = proj2.import_images([self.root])
+            self.assertEqual((imported, skipped), (2, 1))
+            sid = next(iter(proj2.sources))
+            id_png = item_id(sid, "image.png")
+            id_jpg = item_id(sid, "image.jpg")
+
+            with ReviewDB(str(proj2.directory / "review.sqlite")) as rev:
+                r_png = ImageRecord("image.png", 1.0, 200, 120, 100, "PNG", sid, id_png)
+                r_jpg = ImageRecord("image.jpg", 2.0, 300, 120, 100, "JPEG", sid, id_jpg)
+                rev.upsert_groups(
+                    [([r_png, r_jpg], [(id_png, id_jpg, 0.05)])],
+                    builtin_policies()["highest-quality"],
+                    0.1,
+                    {(id_png, id_jpg): PixelVerdict.measured(1.0, 0.2)},
+                )
+
+            # If kept image.png is missing on disk, loser image.jpg must not be trashed
+            moved_away = self.base / "temp_image.png"
+            (self.root / "image.png").rename(moved_away)
+            self.assertEqual(proj2.trash_candidates("all"), [])
+            moved_away.rename(self.root / "image.png")
+
+            # Trashing image.jpg leaves shared image.txt in place for active image.png
+            op = proj2.trash_excluded("all")
+            self.assertGreater(op, 0)
+            self.assertFalse((self.root / "image.jpg").exists())
+            self.assertTrue(proj2.trash_path(id_jpg).is_file())
+            self.assertTrue((self.root / "image.txt").is_file())
+        finally:
+            proj2.close()
+
+    def test_trash_survives_relink_rollback_replacement_and_clean_output_export(self):
+        op_excl, _ = self.project.set_exclusions([self.item_id], "exclude", reason="dup")
+        self.assertIsNotNone(op_excl)
+        trash_op = self.project.trash_excluded("human")
+        self.assertGreater(trash_op, 0)
+        self.assertTrue(self.project.trash_path(self.item_id).is_file())
+
+        # Relink to a folder with a different basename: trash subdir follows, gc does not purge it, rollback works
+        sid = self.project.items[self.item_id]["source_id"]
+        renamed_root = self.base / "input_renamed"
+        shutil.move(self.root, renamed_root)
+        self.project.relink(sid, renamed_root)
+        self.assertTrue(self.project.trash_path(self.item_id).is_file())
+        self.assertEqual(self.project.trash_gone(), [])
+        _, skipped, restored, moved = self.project.rollback(trash_op)
+        self.assertEqual((skipped, restored, moved), ([], 1, 1))
+        self.assertTrue((renamed_root / "image.png").is_file())
+
+        # Trash again, delete trash copy by hand, and place a different file at original_path: reconcile leaves it untouched
+        trash_op2 = self.project.trash_excluded("human")
+        self.assertGreater(trash_op2, 0)
+        self.project.trash_path(self.item_id).unlink()
+        Image.new("RGB", (64, 64), (1, 2, 3)).save(renamed_root / "image.png")
+        replacement_bytes = (renamed_root / "image.png").read_bytes()
+        self.assertEqual(self.project.reconcile_trash(), 0)
+        self.assertEqual((renamed_root / "image.png").read_bytes(), replacement_bytes)
+
+        # Export succeeds even when project/output was removed beforehand
+        self.project.set_exclusions([self.item_id], None)
+        self.project.gc()
+        self.project.sync()
+        shutil.rmtree(self.project.directory / "output")
+        states = [s for s in self.project.states() if not s["excluded"]]
+        snap = self.project.export_snapshot(states, "PNG")
+        self.assertEqual(export_project(self.project.directory, snap), (1, False))
+        self.assertTrue((self.project.directory / "output" / "image.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

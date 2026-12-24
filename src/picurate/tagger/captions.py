@@ -16,7 +16,7 @@ spelling whatever the output style.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -91,22 +91,33 @@ def split_tag_list(text: str | None) -> list[str]:
 
 
 def parse_replacements(text: str | None) -> dict[str, str]:
-    """``"src1,dst1;src2,dst2"`` (``\\,`` and ``\\;`` escape literal commas/semicolons) -> {src: dst}, Danbooru names."""
+    """``"src1,dst1;src2,dst2"`` (``\\\\``, ``\\,`` and ``\\;`` escape literal backslashes/commas/semicolons) ->
+    ``{src: dst}``, Danbooru names."""
     if not text:
         return {}
     out: dict[str, str] = {}
-    escaped = text.replace("\\,", "\0c").replace("\\;", "\0s")
+    escaped = text.replace("\\\\", "\0b").replace("\\,", "\0c").replace("\\;", "\0s")
     for pair in escaped.split(";"):
         if not pair.strip():
             continue
         parts = pair.split(",")
         if len(parts) != 2:
-            raise ValueError(
-                f"Tag replacement must be 'source,target': {pair.replace(chr(0) + 'c', ',').replace(chr(0) + 's', ';')!r}"
-            )
-        src, dst = (normalize(p.replace("\0c", ",").replace("\0s", ";")) for p in parts)
+            raw_pair = pair.replace("\0c", ",").replace("\0s", ";").replace("\0b", "\\")
+            raise ValueError(f"Tag replacement must be 'source,target': {raw_pair!r}")
+        src, dst = (normalize(p.replace("\0c", ",").replace("\0s", ";").replace("\0b", "\\")) for p in parts)
         out[src] = dst
     return out
+
+
+def format_replacements(replacements: Mapping[str, str]) -> str:
+    """Lossless inverse of :func:`parse_replacements` for GUI display and round-tripping."""
+    if not replacements:
+        return ""
+
+    def _esc(token: str) -> str:
+        return token.replace("\\", "\\\\").replace(",", "\\,").replace(";", "\\;")
+
+    return ";".join(f"{_esc(k)},{_esc(v)}" for k, v in sorted(replacements.items()))
 
 
 def resolution_tags(width: int, height: int) -> list[str]:
@@ -258,7 +269,8 @@ class Captioner:
             if th > 1:
                 continue
             p = probs[self.vocab.slices[cat]]
-            idx = np.flatnonzero(p >= th)
+            th_cmp = np.float32(th) if p.dtype == np.float32 else th
+            idx = np.flatnonzero(p >= th_cmp)
             start = self.vocab.slices[cat].start
             out[cat] = [(tags[start + int(i)], float(p[i])) for i in idx[np.argsort(-p[idx], kind="stable")]]
         if o.meta == "none":

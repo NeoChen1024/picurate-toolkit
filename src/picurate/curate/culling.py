@@ -195,7 +195,7 @@ class QueryEncoders:
     def encode_image(self, path: str) -> np.ndarray:
         if self.native_model_dir:
             engine = self._local_encoder(require_image=True)
-            rgb = load_image(path).convert("RGB")
+            rgb = load_image(path)
             return engine.encode_rgb_images([(rgb.width, rgb.height, rgb.tobytes())], normalize=False)[0]
         if self.native_endpoint:
             if self.image is None:

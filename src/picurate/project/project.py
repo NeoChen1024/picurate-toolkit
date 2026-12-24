@@ -235,10 +235,21 @@ class Project:
         self.db.close()
 
     def save_settings(self) -> None:
-        self.settings["sources"] = {
-            key.hex(): {"path": str(value), **self.source_modes[key]} for key, value in self.sources.items()
-        }
-        atomic_json(self.directory / "project.json", self.settings)
+        with self._lock:
+            self.settings["sources"] = {
+                key.hex(): {"path": str(value), **self.source_modes[key]} for key, value in self.sources.items()
+            }
+            cfg_path = self.directory / "project.json"
+            merged = dict(self.settings)
+            if cfg_path.is_file():
+                try:
+                    on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    on_disk = {}
+                if isinstance(on_disk, dict) and "backend" in on_disk and "backend" not in self.settings:
+                    merged["backend"] = on_disk["backend"]
+                    self.settings["backend"] = on_disk["backend"]
+            atomic_json(cfg_path, merged)
 
     def source_path(self, item: bytes) -> Path:
         """Where the image is now: in its source folder, or in the project's trash."""
@@ -248,11 +259,22 @@ class Project:
         row = self.items[item]
         return self.sources[row["source_id"]] / safe_relative(row["path"])
 
+    def _source_trash_dir(self, source_id: bytes) -> Path:
+        suffix = f"-{source_id.hex()[:8]}"
+        preferred = self.directory / TRASH / f"{self.sources[source_id].name}{suffix}"
+        if preferred.is_dir():
+            return preferred
+        trash_root = self.directory / TRASH
+        if trash_root.is_dir():
+            for entry in trash_root.iterdir():
+                if entry.is_dir() and entry.name.endswith(suffix):
+                    return entry
+        return preferred
+
     def trash_path(self, item: bytes) -> Path:
         """``trash/<source folder name>-<first 8 hex digits of its ID>/<path>``."""
         row = self.items[item]
-        source = row["source_id"]
-        return self.directory / TRASH / f"{self.sources[source].name}-{source.hex()[:8]}" / safe_relative(row["path"])
+        return self._source_trash_dir(row["source_id"]) / safe_relative(row["path"])
 
     def _caption_paths(self, item: bytes, sidecars: dict[bytes, bytes]) -> tuple[Path, Path] | None:
         """The image's caption file in the source folder and its place in the trash, which it follows the image to:
@@ -267,16 +289,39 @@ class Project:
         source = row["source_id"]
         return (
             self.sources[source] / relative,
-            self.directory / TRASH / f"{self.sources[source].name}-{source.hex()[:8]}" / relative,
+            self._source_trash_dir(source) / relative,
         )
 
-    def _move_caption(self, item: bytes, inside: bool, sidecars: dict[bytes, bytes]) -> None:
+    def _active_caption_users(self, sidecars: dict[bytes, bytes]) -> dict[Path, set[bytes]]:
+        """Map each source caption file to the set of non-trashed, non-missing items sharing it."""
+        users: dict[Path, set[bytes]] = {}
+        for item, row in self.items.items():
+            if item in self.trashed or row["missing"]:
+                continue
+            captions = self._caption_paths(item, sidecars)
+            if captions is not None:
+                users.setdefault(captions[0], set()).add(item)
+        return users
+
+    def _move_caption(
+        self,
+        item: bytes,
+        inside: bool,
+        sidecars: dict[bytes, bytes],
+        active_users: dict[Path, set[bytes]] | None = None,
+    ) -> None:
         """Move the image's caption file into the trash (``inside``) or out of it, if it is only at the other place.
-        A caption file export wrote moves only while it is unchanged since."""
+        A caption file shared with another non-trashed item stays in the source folder; a caption file export wrote
+        moves only while it is unchanged since."""
         captions = self._caption_paths(item, sidecars)
         if captions is None:
             return
         source, target = captions if inside else captions[::-1]
+        if inside:
+            if active_users is None:
+                active_users = self._active_caption_users(sidecars)
+            if active_users.get(source):
+                return
         if not source.exists() or target.exists():
             return
         if self.items[item]["caption_path"] is None and file_digest(source) != sidecars[item]:
@@ -353,11 +398,40 @@ class Project:
             }
             candidates += [(root, source_id, path) for path in files if path.suffix.lower() in EXTENSIONS]
 
+        # Import real files before symlinks so intra-batch symlinks targeting a sibling file resolve to an already-known item.
+        candidates.sort(key=lambda entry_tuple: entry_tuple[2].is_symlink())
+        existing_symlink_targets: set[Path] = set()
+        if len(self.items) <= 50_000:
+            for item, row in self.items.items():
+                if item in self.trashed or row["missing"]:
+                    continue
+                orig = self.sources[row["source_id"]] / row["path"]
+                if orig.is_symlink():
+                    try:
+                        existing_symlink_targets.add(orig.resolve(strict=True))
+                    except OSError:
+                        pass
+
         def present(path: Path) -> bool:
-            return any(
+            if any(
                 path.is_relative_to(root) and item_id(sid, path.relative_to(root).as_posix()) in known
                 for sid, root in self.sources.items()
-            )
+            ):
+                return True
+            if path in existing_symlink_targets:
+                return True
+            if path.is_symlink():
+                try:
+                    target = path.resolve(strict=True)
+                except OSError:
+                    return False
+                if target in existing_symlink_targets:
+                    return True
+                return any(
+                    target.is_relative_to(root.resolve()) and item_id(sid, target.relative_to(root.resolve()).as_posix()) in known
+                    for sid, root in self.sources.items()
+                )
+            return False
 
         imported = skipped = 0
         rows = []
@@ -371,6 +445,16 @@ class Project:
                 skipped += 1
                 continue
             relative = path.relative_to(root).as_posix()
+            try:
+                relative.encode("utf-8")
+            except UnicodeEncodeError:
+                logger.warning("Skipping non-UTF-8 path inside %s: %r", root, relative)
+                continue
+            if path.is_symlink():
+                try:
+                    existing_symlink_targets.add(path.resolve(strict=True))
+                except OSError:
+                    pass
             identifier = item_id(source_id, relative)
             stem = str(Path(relative).with_suffix(""))
             if stem.casefold() in names:
@@ -467,8 +551,12 @@ class Project:
                 updates.append((stat.st_size, stat.st_mtime_ns, 0, key))
         with self._lock:
             self.db.execute("BEGIN")
-            self.db.executemany("UPDATE items SET size = ?, mtime_ns = ?, missing = ? WHERE id = ?", updates)
-            self.db.execute("COMMIT")
+            try:
+                self.db.executemany("UPDATE items SET size = ?, mtime_ns = ?, missing = ? WHERE id = ?", updates)
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
         for size, mtime_ns, missing, key in updates:
             self.items[key].update(size=size, mtime_ns=mtime_ns, missing=missing)
         for key, mode in list(self.source_modes.items()):
@@ -485,28 +573,37 @@ class Project:
         return {
             **counts,
             "unavailable": [self.sources[key] for key in unavailable],
-            "trash_gone": [self.trash_path(item) for item in self.trashed if not self.trash_path(item).exists()],
+            "trash_gone": [self.trash_path(item) for item in self.trash_gone()],
         }
 
     def _insert_items(self, rows: list[tuple]) -> None:
+        if not rows:
+            return
         with self._lock:
             self.db.execute("BEGIN")
-            self.db.executemany(
-                f"INSERT INTO items ({', '.join(ITEM_COLUMNS)}) VALUES ({', '.join('?' * len(ITEM_COLUMNS))})", rows
-            )
-            self.db.execute("COMMIT")
+            try:
+                self.db.executemany(
+                    f"INSERT INTO items ({', '.join(ITEM_COLUMNS)}) VALUES ({', '.join('?' * len(ITEM_COLUMNS))})", rows
+                )
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
             for row in rows:
                 self.items[row[0]] = self._item(row)
 
     def relink(self, source_id: bytes, root) -> None:
         """Point a source folder elsewhere, after checking that every image in it is there with the same file size and,
         if the embedding database has it, the same content hash (images already marked missing may stay missing, but at
-        least one image must be found)."""
+        least one image must be found unless every non-missing image of the source is currently in the trash)."""
         root = Path(root).expanduser().resolve()
         hashes = self.content_hashes()
         found = 0
+        has_active = False
         for item, row in self.items.items():
             if row["source_id"] == source_id and item not in self.trashed:
+                if not row["missing"]:
+                    has_active = True
                 path = root / row["path"]
                 if path.is_file() and path.stat().st_size == row["size"]:
                     if item in hashes and file_digest(path) != hashes[item][1]:
@@ -514,9 +611,13 @@ class Project:
                     found += 1
                 elif path.exists() or not row["missing"]:
                     raise ValueError(f"Missing or different source image: {path}")
-        if not found:
+        if not found and (has_active or not root.is_dir()):
             raise ValueError(f"None of the source's images are in {root}")
+        old_trash = self._source_trash_dir(source_id)
         self.sources[source_id] = root
+        new_trash = self.directory / TRASH / f"{root.name}-{source_id.hex()[:8]}"
+        if old_trash != new_trash and old_trash.exists() and not new_trash.exists():
+            old_trash.rename(new_trash)
         self.save_settings()
 
     # Human decisions.
@@ -601,7 +702,13 @@ class Project:
             group, kept = losers[state["item_id"]]
             if decisions is None:
                 decisions = self._decisions(kept)
-            if not kept or any(self._human_exclusion(decisions.get(k, {})) != "exclude" for k in kept):
+            if not kept or any(
+                k in self.items
+                and k not in self.trashed
+                and not self.items[k]["missing"]
+                and self._human_exclusion(decisions.get(k, {})) != "exclude"
+                for k in kept
+            ):
                 state["excluded_by"] = {"by": "dedupe", "group": group, "kept": [k.hex() for k in kept]}
         state["excluded"] = state["excluded_by"] is not None
 
@@ -780,7 +887,9 @@ class Project:
             ).fetchall()
             if not changes:
                 raise ValueError(f"Operation {op} has no changes left in the history")
-            self.reconcile_trash()
+            touches_trash = any(field == TRASHED for _, field, _, _ in changes)
+            if touches_trash:
+                self.reconcile_trash()
             self.db.execute("BEGIN")
             try:
                 new = self.begin_op("rollback", f"rollback of {op} ({row[0]}{': ' + row[1] if row[1] else ''})")
@@ -796,19 +905,28 @@ class Project:
                 self.db.execute("ROLLBACK")
                 self.trashed = {r[0] for r in self.db.execute("SELECT item FROM state WHERE field = ?", (TRASHED,))}
                 raise
-            moved = self.reconcile_trash()
+            moved = self.reconcile_trash() if touches_trash else 0
         return new, skipped, restored, moved
 
     def _can_untrash(self, item: bytes, before: str | None) -> bool:
         """Whether a rollback can set ``trashed`` back to ``before``: moving out of the trash needs the trash file
-        (one deleted by hand means the image is gone; gc removes it) and a free place in the source folder."""
+        (one deleted by hand means the image is gone; gc removes it), an available source folder, and a free place."""
         if item not in self.items:
             return False
         if before is not None:  # rolling back a rollback: into the trash again
             return self.original_path(item).exists() or self.trash_path(item).exists()
-        return self.trash_path(item).exists() and not self.original_path(item).exists()
+        source_root = self.sources[self.items[item]["source_id"]]
+        return source_root.is_dir() and self.trash_path(item).exists() and not self.original_path(item).exists()
 
     # The trash.
+
+    def _matches_recorded_stat(self, item: bytes, path: Path) -> bool:
+        try:
+            st = path.lstat()
+        except OSError:
+            return False
+        row = self.items[item]
+        return (st.st_size, st.st_mtime_ns) == (row["size"], row["mtime_ns"])
 
     def reconcile_trash(self) -> int:
         """Move every image (and its caption file, see :meth:`_caption_paths`) to where its ``trashed`` field says it
@@ -816,18 +934,45 @@ class Project:
         the number of images moved."""
         moved = 0
         sidecars = tag_captions.sidecar_digests(self.directory / tag_captions.TAGS)
+        active_users = self._active_caption_users(sidecars)
+        hashes: dict[bytes, tuple[float, bytes]] | None = None
         candidates = set(self.trashed) | self._in_trash_directory()
         for item in candidates:
             if item not in self.items:
                 continue
+            row = self.items[item]
             inside = item in self.trashed
             source, target = (self.original_path(item), self.trash_path(item))
             if not inside:
                 source, target = target, source
             if source.exists() and not target.exists():
+                if inside:
+                    if not self._matches_recorded_stat(item, source):
+                        logger.warning(
+                            "Leaving %s in place: trashed copy %s is gone and source file changed since trashing",
+                            source,
+                            target,
+                        )
+                        continue
+                    if hashes is None:
+                        hashes = self.content_hashes()
+                    if item in hashes and not source.is_symlink() and file_digest(source) != hashes[item][1]:
+                        logger.warning(
+                            "Leaving %s in place: trashed copy %s is gone and source contents differ from encoded digest",
+                            source,
+                            target,
+                        )
+                        continue
+                elif not self.sources[row["source_id"]].is_dir():
+                    logger.warning(
+                        "Source folder %s is unavailable; deferring restore of %s from trash",
+                        self.sources[row["source_id"]],
+                        source,
+                    )
+                    continue
                 move_file(source, target)
                 moved += 1
-            self._move_caption(item, inside, sidecars)
+            self._move_caption(item, inside, sidecars, active_users)
         if moved:
             logger.warning("Finished %d moves into or out of the trash that an interrupted run left undone", moved)
         return moved
@@ -835,8 +980,8 @@ class Project:
     def _in_trash_directory(self) -> set[bytes]:
         """Items with a file in the trash, found by walking the trash rather than statting every item."""
         found = set()
-        for source, root in self.sources.items():
-            directory = self.directory / TRASH / f"{root.name}-{source.hex()[:8]}"
+        for source in self.sources:
+            directory = self._source_trash_dir(source)
             for parent, _, files in os.walk(directory):
                 for name in files:
                     relative = (Path(parent) / name).relative_to(directory).as_posix()
@@ -844,17 +989,93 @@ class Project:
                         found.add(item)
         return found
 
+    def _has_live_kept_copy(self, state: dict) -> bool:
+        by = state.get("excluded_by")
+        if not by or by.get("by") != "dedupe":
+            return True
+        kept_hexes = by.get("kept") or []
+        if not kept_hexes:
+            return True  # reviewer explicitly marked the whole group discard
+        for kh in kept_hexes:
+            k = bytes.fromhex(kh)
+            if k in self.items and k not in self.trashed and not self.items[k]["missing"] and self.original_path(k).is_file():
+                return True
+        return False
+
+    def _active_symlink_target_inodes(self, states: Sequence[dict]) -> set[tuple[int, int]]:
+        inodes: set[tuple[int, int]] = set()
+        for st in states:
+            item = st["item_id"]
+            if st["excluded"] or self.items[item]["missing"]:
+                continue
+            orig = self.original_path(item)
+            if orig.is_symlink():
+                try:
+                    tst = orig.stat()
+                    inodes.add((tst.st_dev, tst.st_ino))
+                except OSError:
+                    pass
+        return inodes
+
     def trash_candidates(self, move_type: str = "all") -> list[dict]:
         """States of the excluded images ``gc --trash-excluded`` would move: excluded as duplicates (``dedupe``), by a
         person (``human``) or either (``all``), present in their source folder and not in the trash yet."""
         if move_type not in MOVE_TYPES:
             raise ValueError(f"Unknown move type {move_type!r}")
         wanted = {"dedupe", "human"} if move_type == "all" else {move_type}
-        return [
-            state
-            for state in self.states(captions=False)
-            if state["excluded"] and state["excluded_by"]["by"] in wanted and self.original_path(state["item_id"]).is_file()
-        ]
+        all_states = self.states(captions=False)
+        protected_inodes = self._active_symlink_target_inodes(all_states)
+        out: list[dict] = []
+        for state in all_states:
+            if not state["excluded"] or state["excluded_by"]["by"] not in wanted:
+                continue
+            item = state["item_id"]
+            orig = self.original_path(item)
+            if not orig.is_file():
+                continue
+            if not self._has_live_kept_copy(state):
+                logger.warning(
+                    "Not trashing duplicate %s: none of its kept copies exist on disk (run 'picurate project sync')",
+                    orig,
+                )
+                continue
+            if protected_inodes and not orig.is_symlink():
+                try:
+                    lst = orig.lstat()
+                except OSError:
+                    continue
+                if (lst.st_dev, lst.st_ino) in protected_inodes:
+                    logger.warning("Not trashing %s: an active symlink in the project points to it", orig)
+                    continue
+            out.append(state)
+        return out
+
+    def preview_trash_captions(self, candidates: Sequence[dict]) -> list[tuple[Path, Path]]:
+        """Caption moves ``trash_excluded`` would perform for ``candidates`` (honoring shared-caption protection)."""
+        will_trash = self.trashed | {st["item_id"] for st in candidates}
+        sidecars = tag_captions.sidecar_digests(self.directory / tag_captions.TAGS)
+        still_active: set[Path] = set()
+        for item, row in self.items.items():
+            if item in will_trash or row["missing"]:
+                continue
+            captions = self._caption_paths(item, sidecars)
+            if captions is not None:
+                still_active.add(captions[0])
+        moves: list[tuple[Path, Path]] = []
+        seen_src: set[Path] = set()
+        for st in candidates:
+            item = st["item_id"]
+            captions = self._caption_paths(item, sidecars)
+            if captions is None:
+                continue
+            src, dst = captions
+            if src in still_active or src in seen_src or not src.exists() or dst.exists():
+                continue
+            if self.items[item]["caption_path"] is None and file_digest(src) != sidecars[item]:
+                continue
+            seen_src.add(src)
+            moves.append((src, dst))
+        return moves
 
     def trash_excluded(self, move_type: str = "all", progress: Callable[[int, int], None] = lambda done, total: None) -> int:
         """Move the :meth:`trash_candidates` into the project's trash as one operation (see :meth:`rollback`), with
@@ -864,39 +1085,80 @@ class Project:
         if not candidates:
             return 0
         sidecars = tag_captions.sidecar_digests(self.directory / tag_captions.TAGS)
+        active_users = self._active_caption_users(sidecars)
         op = self.begin_op("trash", f"{len(candidates)} excluded images ({move_type})")
         for done, state in enumerate(candidates):
             progress(done, len(candidates))
             item = state["item_id"]
+            orig = self.original_path(item)
+            if not self._has_live_kept_copy(state):
+                logger.warning("Not trashing duplicate %s: none of its kept copies exist on disk", orig)
+                continue
+            try:
+                lst = orig.lstat()
+            except OSError as error:
+                logger.error("Cannot stat %s before moving to the trash: %s", orig, error)
+                continue
             with self._lock:
                 self.db.execute("BEGIN")
-                self._write(item, TRASHED, "true", op)
-                self.db.execute("COMMIT")
+                try:
+                    self._write(item, TRASHED, "true", op)
+                    if (lst.st_size, lst.st_mtime_ns) != (self.items[item]["size"], self.items[item]["mtime_ns"]):
+                        self.db.execute(
+                            "UPDATE items SET size = ?, mtime_ns = ? WHERE id = ?",
+                            (lst.st_size, lst.st_mtime_ns, item),
+                        )
+                        self.items[item].update(size=lst.st_size, mtime_ns=lst.st_mtime_ns)
+                    self.db.execute("COMMIT")
+                except BaseException:
+                    self.db.execute("ROLLBACK")
+                    self.trashed.discard(item)
+                    raise
+            captions = self._caption_paths(item, sidecars)
+            if captions is not None and captions[0] in active_users:
+                active_users[captions[0]].discard(item)
             try:
-                move_file(self.original_path(item), self.trash_path(item))
+                move_file(orig, self.trash_path(item))
             except OSError as error:
-                logger.error("Cannot move %s to the trash: %s", self.original_path(item), error)
+                logger.error("Cannot move %s to the trash: %s", orig, error)
+                if captions is not None and not self.items[item]["missing"]:
+                    active_users.setdefault(captions[0], set()).add(item)
                 with self._lock:
                     self.db.execute("BEGIN")
-                    self._write(item, TRASHED, None, op)  # back where the operation started: no history entry
-                    self.db.execute("COMMIT")
+                    try:
+                        self._write(item, TRASHED, None, op)  # back where the operation started: no history entry
+                        self.db.execute("COMMIT")
+                    except BaseException:
+                        self.db.execute("ROLLBACK")
+                        raise
                 continue
-            self._move_caption(item, True, sidecars)
+            self._move_caption(item, True, sidecars, active_users)
         progress(len(candidates), len(candidates))
         return op
 
     def trash_gone(self) -> list[bytes]:
-        """Trashed items whose file was removed from the trash by hand (and is not back in the source folder)."""
-        return [item for item in self.trashed if not self.trash_path(item).exists() and not self.original_path(item).exists()]
+        """Trashed items whose file was removed from the trash by hand (and is not an unfinished move in its available
+        source folder)."""
+        return [
+            item
+            for item in self.trashed
+            if not self.trash_path(item).exists()
+            and self.sources[self.items[item]["source_id"]].is_dir()
+            and not self._matches_recorded_stat(item, self.original_path(item))
+        ]
 
     def remove_items(self, items: Iterable[bytes]) -> None:
         """Forget items with their decisions and history (the image no longer exists)."""
         items = list(items)
         with self._lock:
             self.db.execute("BEGIN")
-            for table, column in (("state", "item"), ("history", "item"), ("items", "id")):
-                self.db.executemany(f"DELETE FROM {table} WHERE {column} = ?", [(item,) for item in items])
-            self.db.execute("COMMIT")
+            try:
+                for table, column in (("state", "item"), ("history", "item"), ("items", "id")):
+                    self.db.executemany(f"DELETE FROM {table} WHERE {column} = ?", [(item,) for item in items])
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
         for item in items:
             self.items.pop(item, None)
             self.trashed.discard(item)

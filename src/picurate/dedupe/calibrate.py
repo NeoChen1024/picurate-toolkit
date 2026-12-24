@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import PIL.Image
 
-from ..common.images import ImageRecord, Roots
+from ..common.images import ALPHA_BG_GREY128, ImageRecord, Roots, canonicalize_pil_rgb
 from ..common.pipeline import run_pipeline
 from .encoder import ImageEncoder
 from .similarity import DistanceIndex
@@ -65,7 +65,7 @@ class _VariantPreprocess:
         self.variants = tuple(variants)
 
     def __call__(self, img: PIL.Image.Image) -> list[object]:
-        base = img.convert("RGB")
+        base = canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128)
         return [self.preprocess(VARIANTS[v](base)) for v in self.variants]
 
 

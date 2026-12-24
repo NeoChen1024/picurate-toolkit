@@ -18,10 +18,17 @@ AGE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 def _open(project_dir: str, *, lock: bool = False) -> Project:
     try:
         project = Project(project_dir)
-        if lock:
-            project.lock()
     except ValueError as e:
         raise click.ClickException(str(e)) from e
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None:
+        ctx.call_on_close(project.close)
+    if lock:
+        try:
+            project.lock()
+        except ValueError as e:
+            project.close()
+            raise click.ClickException(str(e)) from e
     return project
 
 
@@ -109,10 +116,7 @@ def import_(
     The rules are recorded with the source folder for 'sync'.
     """
     setup_logging(verbose)
-    try:
-        project = Project(project_dir)
-    except ValueError as e:
-        raise click.ClickException(str(e)) from e
+    project = _open(project_dir, lock=True)
     with tqdm.tqdm(unit="img", desc="Importing", dynamic_ncols=True) as bar:
 
         def progress(done: int, total: int) -> None:
@@ -318,9 +322,12 @@ def gc(
     project = _open(project_dir, lock=True)
     if trash_excluded:
         if dry_run:
-            for state in project.trash_candidates(move_type):
+            candidates = project.trash_candidates(move_type)
+            for state in candidates:
                 item = state["item_id"]
                 click.echo(f"Would move {project.original_path(item)} -> {project.trash_path(item)}", err=True)
+            for cap_src, cap_dst in project.preview_trash_captions(candidates):
+                click.echo(f"Would move {cap_src} -> {cap_dst}", err=True)
         else:
             with tqdm.tqdm(unit="img", desc="Moving to trash", dynamic_ncols=True) as bar:
 

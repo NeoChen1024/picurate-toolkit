@@ -97,7 +97,7 @@ def config_show(project_dir: str | None, as_json: bool) -> None:
 def config_set(key: str, value: str, project_dir: str | None) -> None:
     """Set a shared backend configuration key (global or per-project)."""
     try:
-        target = set_backend_config(key, value, project_dir=project_dir)
+        target = set_backend_config(key, value, project_dir=project_dir, lock_project=project_dir is not None)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"Set {key} = {value} in {target}", err=True)
@@ -115,7 +115,7 @@ def config_set(key: str, value: str, project_dir: str | None) -> None:
 def config_unset(key: str, project_dir: str | None) -> None:
     """Remove a backend configuration key (falls back to global or built-in default)."""
     try:
-        target = set_backend_config(key, None, project_dir=project_dir)
+        target = set_backend_config(key, None, project_dir=project_dir, lock_project=project_dir is not None)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"Unset {key} in {target}", err=True)

@@ -83,6 +83,10 @@ def reuse_embeddings(db: EmbeddingDB, roots: Roots, candidates: Sequence[Item], 
     with EmbeddingDB(source_path) as source:
         if source.model_id != db.model_id or (db.dim is not None and source.dim != db.dim):
             raise RuntimeError(f"{source_path} was encoded with model '{source.model_id}', not '{db.model_id}'; nothing to reuse")
+        if source.encoder_dtype is not None and db.encoder_dtype is not None and source.encoder_dtype != db.encoder_dtype:
+            raise RuntimeError(
+                f"{source_path} was encoded with precision '{source.encoder_dtype}', not '{db.encoder_dtype}'; nothing to reuse"
+            )
         digests = {}
         for item in candidates:
             try:
@@ -128,7 +132,11 @@ def update_database(
     """
     with EmbeddingDB(db_path, rebuild=force_update) as db:
         try:
-            db.ensure_model(encoder.model_id, reset_on_mismatch=force_update)
+            db.ensure_model(
+                encoder.model_id,
+                encoder_dtype=getattr(encoder, "encoder_dtype", None),
+                reset_on_mismatch=force_update,
+            )
         except ModelMismatchError as e:
             raise RuntimeError(str(e)) from e
 

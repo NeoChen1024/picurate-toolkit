@@ -15,11 +15,11 @@ use crate::distance::{
 use crate::embeddinggemma2::EmbeddingGemma2TextModel;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples};
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::image::{
-    AlphaPolicy, DEFAULT_SIGLIP_SEQ_LEN, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, SIGLIP_PATCH,
-    decode_image, decode_image_with_policy, preprocess_siglip_image, preprocess_siglip_u8_compact,
-    preprocess_tagger_u8_chw,
+    AlphaPolicy, BATCH_MAX_IMAGE_PIXELS, DEFAULT_SIGLIP_SEQ_LEN, GEMMA_SOFT_TOKEN_BUDGETS,
+    RgbImage, SIGLIP_PATCH, decode_image, decode_image_with_policy, preprocess_siglip_image,
+    preprocess_siglip_u8_compact, preprocess_tagger_u8_chw,
 };
 use crate::model_dir::ModelDir;
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
@@ -48,13 +48,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const SIGLIP_DATABASE_MODEL_ID: &str = "naflexvit_so400m_patch16_siglip.v2_webli";
 const GEMMA_DIMENSIONS: [usize; 4] = [128, 256, 512, 768];
 
 fn to_py_err(err: Error) -> PyErr {
-    PyRuntimeError::new_err(err.to_string())
+    match err.kind() {
+        ErrorKind::InvalidInput => PyValueError::new_err(err.to_string()),
+        ErrorKind::TooLarge | ErrorKind::Internal => PyRuntimeError::new_err(err.to_string()),
+    }
 }
 
 fn apply_isa_arg(isa: &str) -> PyResult<String> {
@@ -286,6 +289,10 @@ impl SiglipFileStreamer {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Some((py_metas, arr, py_fails).into_pyobject(py)?))
     }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.inner.shutdown());
+    }
 }
 
 #[pyclass(module = "picurate_native")]
@@ -505,11 +512,11 @@ impl NativeSiglip2 {
                         .par_iter()
                         .enumerate()
                         .map(|(idx, bytes)| {
-                            let img = decode_image(bytes, usize::MAX).map_err(|e| {
-                                Error::new(format!("image {idx} decode failed: {e}"))
+                            let img = decode_image(bytes, BATCH_MAX_IMAGE_PIXELS).map_err(|e| {
+                                e.with_context(format!("image {idx} decode failed"))
                             })?;
                             preprocess_siglip_image(&img, seq_len).map_err(|e| {
-                                Error::new(format!("image {idx} preprocess failed: {e}"))
+                                e.with_context(format!("image {idx} preprocess failed"))
                             })
                         })
                         .collect::<crate::error::Result<Vec<_>>>()
@@ -1232,7 +1239,10 @@ impl PySiglipBatchPrefetcher {
         let max_slots = p_shape[0];
 
         let next = py.detach(|| {
-            let batch = self.inner.next_batch()?;
+            let batch = match self.inner.next_batch()? {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
             if batch.items.len() > max_slots {
                 return Some(Err(Error::new(format!(
                     "staging buffer holds {max_slots} items, but batch has {}",
@@ -1279,6 +1289,10 @@ impl PySiglipBatchPrefetcher {
         Ok(Some(
             (py_metas, py_grids, py_lengths, py_fails).into_pyobject(py)?,
         ))
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.inner.shutdown());
     }
 }
 
@@ -1379,7 +1393,10 @@ impl PyTaggerBatchPrefetcher {
         let item_bytes = 3 * s * s;
 
         let next = py.detach(|| {
-            let batch = self.inner.next_batch()?;
+            let batch = match self.inner.next_batch()? {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
             if batch.chw_images.len() > max_slots {
                 return Some(Err(Error::new(format!(
                     "staging buffer holds {max_slots} items, but batch has {}",
@@ -1406,6 +1423,10 @@ impl PyTaggerBatchPrefetcher {
             py_fails.append(failure_to_py(py, f)?)?;
         }
         Ok(Some((py_metas, count, py_fails).into_pyobject(py)?))
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.inner.shutdown());
     }
 }
 
@@ -1449,21 +1470,25 @@ fn check_pixel_pairs<'py>(
     };
     let progress_unbound = progress.map(Bound::unbind);
     let mut cb_err: Option<PyErr> = None;
+    let cancel = AtomicBool::new(false);
 
     let verdicts: Vec<RustPixelVerdict> = py.detach(|| {
-        check_pixel_pairs_parallel(&pairs, eff_workers, buffer_bytes, |done_count| {
+        check_pixel_pairs_parallel(&pairs, eff_workers, buffer_bytes, &cancel, |done_count| {
             if cb_err.is_some() {
+                cancel.store(true, Ordering::Relaxed);
                 return;
             }
             Python::attach(|py_inner| {
                 if let Err(sig) = py_inner.check_signals() {
                     cb_err = Some(sig);
+                    cancel.store(true, Ordering::Relaxed);
                     return;
                 }
                 if let Some(ref cb) = progress_unbound
                     && let Err(err) = cb.bind(py_inner).call1((done_count,))
                 {
                     cb_err = Some(err);
+                    cancel.store(true, Ordering::Relaxed);
                 }
             });
         })
@@ -1726,6 +1751,10 @@ impl TaggerFileStreamer {
             .unbind(),
         ))
     }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.inner.shutdown());
+    }
 }
 
 #[pyclass]
@@ -1922,7 +1951,7 @@ impl NativeTagger {
                         .map(|b| {
                             let dec = decode_image_with_policy(
                                 b,
-                                usize::MAX,
+                                BATCH_MAX_IMAGE_PIXELS,
                                 AlphaPolicy::CompositeWhite255,
                             )?;
                             preprocess_tagger_u8_chw(&dec.image, img_size)
@@ -1985,6 +2014,37 @@ fn metadata_size_mtime_ns(meta: &fs::Metadata) -> (u64, i64) {
     (size, mtime_ns)
 }
 
+/// Decode an encoded image buffer into EXIF-oriented RGB8 `(width, height, format, rgb_hwc_u8)`
+/// with canonical alpha compositing (`"grey128"` or `"white255"`).
+#[pyfunction]
+#[pyo3(signature = (data, *, alpha = "grey128", max_pixels = BATCH_MAX_IMAGE_PIXELS))]
+fn decode_rgb_u8<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    alpha: &str,
+    max_pixels: usize,
+) -> PyResult<(usize, usize, &'static str, Bound<'py, PyArray3<u8>>)> {
+    let policy = match alpha {
+        "grey128" => AlphaPolicy::CompositeGrey128,
+        "white255" => AlphaPolicy::CompositeWhite255,
+        "drop" => AlphaPolicy::Drop,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown alpha policy {other:?}; expected 'grey128' or 'white255'"
+            )));
+        }
+    };
+    let dec = py
+        .detach(|| decode_image_with_policy(data, max_pixels, policy))
+        .map_err(to_py_err)?;
+    let w = dec.image.width;
+    let h = dec.image.height;
+    let arr = PyArray1::from_vec(py, dec.image.rgb)
+        .reshape([h, w, 3])
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok((w, h, dec.format, arr))
+}
+
 /// Stat a list of file paths without holding the GIL, returning `(size, mtime_ns)` or `None` on OSError.
 #[pyfunction]
 fn stat_paths(py: Python<'_>, paths: Vec<String>) -> Vec<Option<(u64, i64)>> {
@@ -2011,74 +2071,104 @@ fn list_image_files(
         .into_iter()
         .map(|e| e.to_ascii_lowercase())
         .collect();
-    py.detach(|| -> std::io::Result<Vec<(String, u64, i64)>> {
-        let root = PathBuf::from(&directory);
-        let mut results: Vec<(String, u64, i64)> = Vec::new();
-        let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
-        while let Some((dir, prefix)) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(rd) => rd,
-                Err(_) if !prefix.is_empty() => continue,
-                Err(e) => return Err(e),
-            };
-            let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
-            for entry in entries.flatten() {
-                let name_os = entry.file_name();
-                let Some(name) = name_os.to_str() else {
-                    continue;
-                };
-                if !include_hidden && name.starts_with('.') {
-                    continue;
-                }
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                let rel = if prefix.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                if ft.is_dir() {
-                    if recursive {
-                        subdirs.push((entry.path(), rel));
+    let (results, skipped_non_utf8) = py
+        .detach(
+            || -> std::io::Result<(Vec<(String, u64, i64)>, Vec<String>)> {
+                let root = PathBuf::from(&directory);
+                let mut results: Vec<(String, u64, i64)> = Vec::new();
+                let mut skipped_non_utf8: Vec<String> = Vec::new();
+                let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
+                while let Some((dir, prefix)) = stack.pop() {
+                    let entries = match fs::read_dir(&dir) {
+                        Ok(rd) => rd,
+                        Err(_) if !prefix.is_empty() => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+                    for entry in entries.flatten() {
+                        let name_os = entry.file_name();
+                        let Some(name) = name_os.to_str() else {
+                            let lossy = name_os.to_string_lossy();
+                            if include_hidden || !lossy.starts_with('.') {
+                                let bad_rel = if prefix.is_empty() {
+                                    lossy.into_owned()
+                                } else {
+                                    format!("{prefix}/{lossy}")
+                                };
+                                skipped_non_utf8.push(bad_rel);
+                            }
+                            continue;
+                        };
+                        if !include_hidden && name.starts_with('.') {
+                            continue;
+                        }
+                        let Ok(ft) = entry.file_type() else {
+                            continue;
+                        };
+                        let rel = if prefix.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{prefix}/{name}")
+                        };
+                        // Match `os.walk(..., followlinks=False)` (`IO-09`): recurse only into real
+                        // directories, never symlinked directories; follow symlinks only for files.
+                        if ft.is_dir() {
+                            if recursive {
+                                subdirs.push((entry.path(), rel));
+                            }
+                            continue;
+                        }
+                        let meta = if ft.is_file() {
+                            match entry.metadata() {
+                                Ok(m) => m,
+                                Err(_) => continue,
+                            }
+                        } else if ft.is_symlink() {
+                            match fs::metadata(entry.path()) {
+                                Ok(m) if m.is_file() => m,
+                                _ => continue,
+                            }
+                        } else {
+                            continue;
+                        };
+                        if !ext_set.is_empty() {
+                            let matched = Path::new(name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    ext_set.contains(&format!(".{}", e.to_ascii_lowercase()))
+                                });
+                            if !matched {
+                                continue;
+                            }
+                        }
+                        let (size, mtime_ns) = metadata_size_mtime_ns(&meta);
+                        results.push((rel, size, mtime_ns));
                     }
-                    continue;
-                }
-                // Follow symlinks via metadata for files (matching os.walk / Path.is_file).
-                let meta = match fs::metadata(entry.path()) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                if meta.is_dir() {
-                    if recursive {
-                        subdirs.push((entry.path(), rel));
-                    }
-                    continue;
-                }
-                if !meta.is_file() {
-                    continue;
-                }
-                if !ext_set.is_empty() {
-                    let matched = Path::new(name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| ext_set.contains(&format!(".{}", e.to_ascii_lowercase())));
-                    if !matched {
-                        continue;
+                    subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+                    for sub in subdirs.into_iter().rev() {
+                        stack.push(sub);
                     }
                 }
-                let (size, mtime_ns) = metadata_size_mtime_ns(&meta);
-                results.push((rel, size, mtime_ns));
-            }
-            subdirs.sort_by(|a, b| a.1.cmp(&b.1));
-            for sub in subdirs.into_iter().rev() {
-                stack.push(sub);
-            }
+                results.sort_by(|a, b| a.0.cmp(&b.0));
+                skipped_non_utf8.sort();
+                Ok((results, skipped_non_utf8))
+            },
+        )
+        .map_err(|e| PyIOError::new_err(e.to_string()))?;
+
+    if !skipped_non_utf8.is_empty()
+        && let Ok(logging) = py.import("logging")
+        && let Ok(logger) = logging.call_method1("getLogger", ("picurate.common.images",))
+    {
+        for bad in &skipped_non_utf8 {
+            let _ = logger.call_method1(
+                "warning",
+                ("Skipping non-UTF-8 path in %s: %s", &directory, bad),
+            );
         }
-        results.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(results)
-    })
-    .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+    Ok(results)
 }
 
 #[pyclass(module = "picurate_native")]
@@ -2188,7 +2278,8 @@ impl NativeCaptioner {
                 self.vocab.tags.len()
             )));
         }
-        let rendered = py.detach(|| render_caption(&self.vocab, slice, width, height, &self.options));
+        let rendered =
+            py.detach(|| render_caption(&self.vocab, slice, width, height, &self.options));
         let scored = CAPTION_CATEGORIES
             .iter()
             .map(|&cat| {
@@ -2251,7 +2342,12 @@ impl NativeCaptioner {
             .map(|r| {
                 let scored = CAPTION_CATEGORIES
                     .iter()
-                    .map(|&cat| (cat.to_owned(), r.scored.get(cat).cloned().unwrap_or_default()))
+                    .map(|&cat| {
+                        (
+                            cat.to_owned(),
+                            r.scored.get(cat).cloned().unwrap_or_default(),
+                        )
+                    })
                     .collect();
                 (r.entries, scored)
             })
@@ -2274,6 +2370,7 @@ fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTaggerBatchPrefetcher>()?;
     m.add_function(wrap_pyfunction!(preprocess_siglip_rgb_into, m)?)?;
     m.add_function(wrap_pyfunction!(preprocess_tagger_rgb_u8, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_rgb_u8, m)?)?;
     m.add_function(wrap_pyfunction!(check_pixel_pairs, m)?)?;
     m.add_function(wrap_pyfunction!(f16_row_norms, m)?)?;
     m.add_function(wrap_pyfunction!(f16_cosine_scores, m)?)?;

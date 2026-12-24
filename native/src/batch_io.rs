@@ -7,17 +7,18 @@
 
 use crate::error::{Error, Result};
 use crate::image::{
-    AlphaPolicy, SiglipCompactU8, SiglipPreprocessedImage, decode_image_with_policy,
-    preprocess_siglip_image, preprocess_siglip_u8_compact, preprocess_tagger_u8_chw,
+    AlphaPolicy, BATCH_MAX_IMAGE_PIXELS, SiglipCompactU8, SiglipPreprocessedImage,
+    decode_image_with_policy, preprocess_siglip_image, preprocess_siglip_u8_compact,
+    preprocess_tagger_u8_chw,
 };
 use crate::runtime::WorkerGroup;
 use crate::siglip2_image::Siglip2Model;
 use crate::tagger::PixaiTaggerModel;
 use rayon::prelude::*;
 use std::fs;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::UNIX_EPOCH;
 
@@ -44,7 +45,7 @@ pub struct DecodedFileMeta {
 pub enum FileFailure {
     /// I/O failure (`fs::metadata` / `fs::read`); Python logs a warning without retrying.
     IoError { index: usize, message: String },
-    /// Rust image decoder did not handle this file (truncated JPEG, exotic format, etc.);
+    /// Rust image decoder did not handle this file (truncated JPEG, exotic format, huge pixels, etc.);
     /// includes already-computed `(mtime, size, blake3)` so Python can fall back to Pillow
     /// without re-hashing the file.
     DecodeFallback { meta: FileReadMeta, message: String },
@@ -53,6 +54,36 @@ pub enum FileFailure {
 struct RawReadItem {
     index: usize,
     result: std::result::Result<(FileReadMeta, Vec<u8>), String>,
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected worker panic".to_owned()
+    }
+}
+
+fn decode_with_catch<T, F>(
+    read_meta: FileReadMeta,
+    f: F,
+) -> std::result::Result<(DecodedFileMeta, T), FileFailure>
+where
+    F: FnOnce(&FileReadMeta) -> std::result::Result<(DecodedFileMeta, T), String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&read_meta))) {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(message)) => Err(FileFailure::DecodeFallback {
+            meta: read_meta,
+            message,
+        }),
+        Err(payload) => Err(FileFailure::DecodeFallback {
+            meta: read_meta,
+            message: format!("preprocess panicked: {}", panic_payload_message(payload)),
+        }),
+    }
 }
 
 fn read_and_hash_file(index: usize, path: &str) -> RawReadItem {
@@ -142,6 +173,79 @@ fn spawn_chunked_file_readers(
     (rx, handles)
 }
 
+/// Shared lifecycle controller for background batch pipelines:
+/// - `shutdown()` cancels, drops the output receiver, and joins the coordinator thread without `&mut self`
+///   (so Python can release the GIL via `py.detach(|| inner.shutdown())`).
+/// - `check_eof()` verifies after channel EOF that the background pipeline finished cleanly rather
+///   than dying from an unexpected panic (`IO-15`).
+struct PipelineState<T> {
+    rx: Mutex<Option<Receiver<T>>>,
+    cancel: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
+    error_reported: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl<T> PipelineState<T> {
+    fn new(
+        rx: Receiver<T>,
+        cancel: Arc<AtomicBool>,
+        completed: Arc<AtomicBool>,
+        worker: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            rx: Mutex::new(Some(rx)),
+            cancel,
+            completed,
+            error_reported: AtomicBool::new(false),
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    fn join_worker(&self) -> bool {
+        let handle_opt = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle_opt {
+            return handle.join().is_ok();
+        }
+        true
+    }
+
+    fn recv_item(&self) -> Option<std::result::Result<T, Error>> {
+        let recv_res = {
+            let guard = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+            let rx_ref = guard.as_ref()?;
+            rx_ref.recv().ok()
+        };
+        if let Some(item) = recv_res {
+            return Some(Ok(item));
+        }
+        let joined_ok = self.join_worker();
+        if !self.cancel.load(Ordering::Acquire)
+            && (!joined_ok || !self.completed.load(Ordering::Acquire))
+            && !self.error_reported.swap(true, Ordering::AcqRel)
+        {
+            return Some(Err(Error::internal(
+                "background image batch worker terminated unexpectedly",
+            )));
+        }
+        None
+    }
+
+    fn shutdown(&self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.rx.lock() {
+            guard.take();
+        }
+        let _ = self.join_worker();
+    }
+}
+
+impl<T> Drop for PipelineState<T> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Background GPU SigLIP2 Batch Prefetcher
 // ---------------------------------------------------------------------------
@@ -153,9 +257,7 @@ pub struct PrefetchedSiglipBatch {
 }
 
 pub struct SiglipBatchPrefetcher {
-    rx: std::sync::Mutex<Option<Receiver<PrefetchedSiglipBatch>>>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    state: PipelineState<PrefetchedSiglipBatch>,
     seq_len: usize,
     batch_size: usize,
 }
@@ -170,7 +272,9 @@ impl SiglipBatchPrefetcher {
         prefetch_batches: usize,
     ) -> Result<Self> {
         if seq_len == 0 || batch_size == 0 {
-            return Err(Error::new("seq_len and batch_size must be positive"));
+            return Err(Error::invalid_input(
+                "seq_len and batch_size must be positive",
+            ));
         }
         let n_decode = if decode_threads == 0 {
             std::thread::available_parallelism()
@@ -187,7 +291,9 @@ impl SiglipBatchPrefetcher {
             .map_err(|err| Error::new(format!("build SigLIP2 prefetch pool: {err}")))?;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
+        let completed_worker = Arc::clone(&completed);
         let (tx, rx) = sync_channel::<PrefetchedSiglipBatch>(prefetch_batches.max(1));
         let paths_arc = Arc::new(paths);
 
@@ -218,41 +324,28 @@ impl SiglipBatchPrefetcher {
                                 index: raw.index,
                                 message,
                             }),
-                            Ok((read_meta, bytes)) => {
-                                match decode_image_with_policy(
+                            Ok((read_meta, bytes)) => decode_with_catch(read_meta, |rm| {
+                                let dec = decode_image_with_policy(
                                     &bytes,
-                                    usize::MAX,
-                                    AlphaPolicy::Drop,
-                                ) {
-                                    Ok(dec) => {
-                                        let width = dec.image.width;
-                                        let height = dec.image.height;
-                                        let format = dec.format;
-                                        match preprocess_siglip_u8_compact(&dec.image, seq_len) {
-                                            Ok(compact) => Ok((
-                                                DecodedFileMeta {
-                                                    index: read_meta.index,
-                                                    mtime: read_meta.mtime,
-                                                    size: read_meta.size,
-                                                    width,
-                                                    height,
-                                                    format,
-                                                    blake3: read_meta.blake3,
-                                                },
-                                                compact,
-                                            )),
-                                            Err(err) => Err(FileFailure::DecodeFallback {
-                                                meta: read_meta,
-                                                message: err.to_string(),
-                                            }),
-                                        }
-                                    }
-                                    Err(err) => Err(FileFailure::DecodeFallback {
-                                        meta: read_meta,
-                                        message: err.to_string(),
-                                    }),
-                                }
-                            }
+                                    BATCH_MAX_IMAGE_PIXELS,
+                                    AlphaPolicy::CompositeGrey128,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let compact = preprocess_siglip_u8_compact(&dec.image, seq_len)
+                                    .map_err(|e| e.to_string())?;
+                                Ok((
+                                    DecodedFileMeta {
+                                        index: rm.index,
+                                        mtime: rm.mtime,
+                                        size: rm.size,
+                                        width: dec.image.width,
+                                        height: dec.image.height,
+                                        format: dec.format,
+                                        blake3: rm.blake3,
+                                    },
+                                    compact,
+                                ))
+                            }),
                         })
                         .collect()
                 });
@@ -275,7 +368,7 @@ impl SiglipBatchPrefetcher {
                                     failures: std::mem::take(&mut failures),
                                 };
                                 if tx.send(out).is_err() {
-                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    cancel_worker.store(true, Ordering::Release);
                                     break;
                                 }
                             }
@@ -293,15 +386,19 @@ impl SiglipBatchPrefetcher {
                     failures,
                 });
             }
+            let mut all_ok = true;
             for h in io_handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                completed_worker.store(true, Ordering::Release);
             }
         });
 
         Ok(Self {
-            rx: std::sync::Mutex::new(Some(rx)),
-            cancel,
-            worker: Some(worker),
+            state: PipelineState::new(rx, cancel, completed, worker),
             seq_len,
             batch_size,
         })
@@ -315,21 +412,12 @@ impl SiglipBatchPrefetcher {
         self.batch_size
     }
 
-    pub fn next_batch(&self) -> Option<PrefetchedSiglipBatch> {
-        let guard = self.rx.lock().expect("SiglipBatchPrefetcher rx lock");
-        guard.as_ref()?.recv().ok()
+    pub fn next_batch(&self) -> Option<Result<PrefetchedSiglipBatch>> {
+        self.state.recv_item()
     }
-}
 
-impl Drop for SiglipBatchPrefetcher {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.rx.lock() {
-            guard.take();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+    pub fn shutdown(&self) {
+        self.state.shutdown();
     }
 }
 
@@ -344,9 +432,7 @@ pub struct PrefetchedTaggerBatch {
 }
 
 pub struct TaggerBatchPrefetcher {
-    rx: std::sync::Mutex<Option<Receiver<PrefetchedTaggerBatch>>>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    state: PipelineState<PrefetchedTaggerBatch>,
     image_size: usize,
     batch_size: usize,
 }
@@ -361,7 +447,9 @@ impl TaggerBatchPrefetcher {
         prefetch_batches: usize,
     ) -> Result<Self> {
         if image_size == 0 || batch_size == 0 {
-            return Err(Error::new("image_size and batch_size must be positive"));
+            return Err(Error::invalid_input(
+                "image_size and batch_size must be positive",
+            ));
         }
         let n_decode = if decode_threads == 0 {
             std::thread::available_parallelism()
@@ -378,7 +466,9 @@ impl TaggerBatchPrefetcher {
             .map_err(|err| Error::new(format!("build Tagger prefetch pool: {err}")))?;
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
+        let completed_worker = Arc::clone(&completed);
         let (tx, rx) = sync_channel::<PrefetchedTaggerBatch>(prefetch_batches.max(1));
         let paths_arc = Arc::new(paths);
 
@@ -409,39 +499,28 @@ impl TaggerBatchPrefetcher {
                                 index: raw.index,
                                 message,
                             }),
-                            Ok((read_meta, bytes)) => match decode_image_with_policy(
-                                &bytes,
-                                usize::MAX,
-                                AlphaPolicy::CompositeWhite255,
-                            ) {
-                                Ok(dec) => {
-                                    let width = dec.image.width;
-                                    let height = dec.image.height;
-                                    let format = dec.format;
-                                    match preprocess_tagger_u8_chw(&dec.image, image_size) {
-                                        Ok(chw) => Ok((
-                                            DecodedFileMeta {
-                                                index: read_meta.index,
-                                                mtime: read_meta.mtime,
-                                                size: read_meta.size,
-                                                width,
-                                                height,
-                                                format,
-                                                blake3: read_meta.blake3,
-                                            },
-                                            chw,
-                                        )),
-                                        Err(err) => Err(FileFailure::DecodeFallback {
-                                            meta: read_meta,
-                                            message: err.to_string(),
-                                        }),
-                                    }
-                                }
-                                Err(err) => Err(FileFailure::DecodeFallback {
-                                    meta: read_meta,
-                                    message: err.to_string(),
-                                }),
-                            },
+                            Ok((read_meta, bytes)) => decode_with_catch(read_meta, |rm| {
+                                let dec = decode_image_with_policy(
+                                    &bytes,
+                                    BATCH_MAX_IMAGE_PIXELS,
+                                    AlphaPolicy::CompositeWhite255,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let chw = preprocess_tagger_u8_chw(&dec.image, image_size)
+                                    .map_err(|e| e.to_string())?;
+                                Ok((
+                                    DecodedFileMeta {
+                                        index: rm.index,
+                                        mtime: rm.mtime,
+                                        size: rm.size,
+                                        width: dec.image.width,
+                                        height: dec.image.height,
+                                        format: dec.format,
+                                        blake3: rm.blake3,
+                                    },
+                                    chw,
+                                ))
+                            }),
                         })
                         .collect()
                 });
@@ -464,7 +543,7 @@ impl TaggerBatchPrefetcher {
                                     failures: std::mem::take(&mut failures),
                                 };
                                 if tx.send(out).is_err() {
-                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    cancel_worker.store(true, Ordering::Release);
                                     break;
                                 }
                             }
@@ -483,15 +562,19 @@ impl TaggerBatchPrefetcher {
                     failures,
                 });
             }
+            let mut all_ok = true;
             for h in io_handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                completed_worker.store(true, Ordering::Release);
             }
         });
 
         Ok(Self {
-            rx: std::sync::Mutex::new(Some(rx)),
-            cancel,
-            worker: Some(worker),
+            state: PipelineState::new(rx, cancel, completed, worker),
             image_size,
             batch_size,
         })
@@ -505,21 +588,12 @@ impl TaggerBatchPrefetcher {
         self.batch_size
     }
 
-    pub fn next_batch(&self) -> Option<PrefetchedTaggerBatch> {
-        let guard = self.rx.lock().expect("TaggerBatchPrefetcher rx lock");
-        guard.as_ref()?.recv().ok()
+    pub fn next_batch(&self) -> Option<Result<PrefetchedTaggerBatch>> {
+        self.state.recv_item()
     }
-}
 
-impl Drop for TaggerBatchPrefetcher {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.rx.lock() {
-            guard.take();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+    pub fn shutdown(&self) {
+        self.state.shutdown();
     }
 }
 
@@ -540,9 +614,7 @@ pub struct EncodedSiglipFileBatch {
 /// NUMA-pinned `WorkerGroup` inference replicas, streaming ready `(metas, embeddings, failures)`
 /// batches back to Python for incremental SQLite commits.
 pub struct NativeSiglipFileStreamer {
-    rx: std::sync::Mutex<Option<Receiver<Result<EncodedSiglipFileBatch>>>>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    state: PipelineState<Result<EncodedSiglipFileBatch>>,
 }
 
 impl NativeSiglipFileStreamer {
@@ -560,7 +632,9 @@ impl NativeSiglipFileStreamer {
         }
         let batch_size = batch_size.max(1);
         let cancel = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
+        let completed_worker = Arc::clone(&completed);
         let (out_tx, out_rx) = sync_channel::<Result<EncodedSiglipFileBatch>>(groups.len() * 2);
         let paths_arc = Arc::new(paths);
 
@@ -574,18 +648,14 @@ impl NativeSiglipFileStreamer {
                 Arc::clone(&cancel_worker),
             );
 
-            // Queue of ready-to-encode `(metas, preprocessed, failures)` batches consumed by
-            // `n_groups` pinned worker threads in parallel!
             type PreBatch = (
                 Vec<DecodedFileMeta>,
                 Vec<SiglipPreprocessedImage>,
                 Vec<FileFailure>,
             );
             let (pre_tx, pre_rx) = sync_channel::<PreBatch>(n_groups * 2);
-            let pre_rx = Arc::new(std::sync::Mutex::new(pre_rx));
+            let pre_rx = Arc::new(Mutex::new(pre_rx));
 
-            // Spawn one consumer per NUMA/L3 WorkerGroup so multi-CCD / multi-socket hosts encode
-            // independent batches concurrently on their local weight replicas!
             let mut compute_handles = Vec::with_capacity(n_groups);
             for (gid, wg) in groups.iter().cloned().enumerate() {
                 let model = Arc::clone(&replicas[replica_for_group[gid]]);
@@ -598,12 +668,18 @@ impl NativeSiglipFileStreamer {
                             break;
                         }
                         let next = {
-                            let guard = rx_shared.lock().expect("pre_rx mutex");
+                            let guard = rx_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if cancel_compute.load(Ordering::Relaxed) {
+                                break;
+                            }
                             guard.recv().ok()
                         };
                         let Some((metas, pre_imgs, failures)) = next else {
                             break;
                         };
+                        if cancel_compute.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let dimensions = model.text.config().projection_size;
                         if pre_imgs.is_empty() {
                             if tx_done
@@ -615,7 +691,7 @@ impl NativeSiglipFileStreamer {
                                 }))
                                 .is_err()
                             {
-                                cancel_compute.store(true, Ordering::Relaxed);
+                                cancel_compute.store(true, Ordering::Release);
                                 break;
                             }
                             continue;
@@ -646,16 +722,18 @@ impl NativeSiglipFileStreamer {
                             failures,
                         });
                         if tx_done.send(msg).is_err() {
-                            cancel_compute.store(true, Ordering::Relaxed);
+                            cancel_compute.store(true, Ordering::Release);
                             break;
                         }
                     }
                 }));
             }
+            // Drop coordinator references to `pre_rx` and `out_tx` immediately so that as soon as
+            // all compute threads exit (on completion or cancellation), `pre_tx.send` unblocks with
+            // `SendError` instead of deadlocking (`IO-04`).
+            drop(pre_rx);
             drop(out_tx);
 
-            // Decode + downscale/patchify using a modest decode pool (up to 8 threads) so
-            // decode overlaps with WorkerGroup GEMM without starving inference cores.
             let n_decode = std::thread::available_parallelism()
                 .map(|n| (n.get() / 2).clamp(2, 8))
                 .unwrap_or(2);
@@ -677,37 +755,28 @@ impl NativeSiglipFileStreamer {
                         index: raw.index,
                         message,
                     }),
-                    Ok((read_meta, bytes)) => {
-                        match decode_image_with_policy(&bytes, usize::MAX, AlphaPolicy::Drop) {
-                            Ok(dec) => {
-                                let width = dec.image.width;
-                                let height = dec.image.height;
-                                let format = dec.format;
-                                match preprocess_siglip_image(&dec.image, seq_len) {
-                                    Ok(pre) => Ok((
-                                        DecodedFileMeta {
-                                            index: read_meta.index,
-                                            mtime: read_meta.mtime,
-                                            size: read_meta.size,
-                                            width,
-                                            height,
-                                            format,
-                                            blake3: read_meta.blake3,
-                                        },
-                                        pre,
-                                    )),
-                                    Err(err) => Err(FileFailure::DecodeFallback {
-                                        meta: read_meta,
-                                        message: err.to_string(),
-                                    }),
-                                }
-                            }
-                            Err(err) => Err(FileFailure::DecodeFallback {
-                                meta: read_meta,
-                                message: err.to_string(),
-                            }),
-                        }
-                    }
+                    Ok((read_meta, bytes)) => decode_with_catch(read_meta, |rm| {
+                        let dec = decode_image_with_policy(
+                            &bytes,
+                            BATCH_MAX_IMAGE_PIXELS,
+                            AlphaPolicy::CompositeGrey128,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let pre = preprocess_siglip_image(&dec.image, seq_len)
+                            .map_err(|e| e.to_string())?;
+                        Ok((
+                            DecodedFileMeta {
+                                index: rm.index,
+                                mtime: rm.mtime,
+                                size: rm.size,
+                                width: dec.image.width,
+                                height: dec.image.height,
+                                format: dec.format,
+                                blake3: rm.blake3,
+                            },
+                            pre,
+                        ))
+                    }),
                 };
                 let decoded_chunk: Vec<
                     std::result::Result<(DecodedFileMeta, SiglipPreprocessedImage), FileFailure>,
@@ -733,7 +802,7 @@ impl NativeSiglipFileStreamer {
                                     std::mem::take(&mut failures),
                                 );
                                 if pre_tx.send(batch).is_err() {
-                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    cancel_worker.store(true, Ordering::Release);
                                     break;
                                 }
                             }
@@ -750,36 +819,36 @@ impl NativeSiglipFileStreamer {
             }
             drop(pre_tx);
 
+            let mut all_ok = true;
             for h in compute_handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    all_ok = false;
+                }
             }
             for h in io_handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                completed_worker.store(true, Ordering::Release);
             }
         });
 
         Ok(Self {
-            rx: std::sync::Mutex::new(Some(out_rx)),
-            cancel,
-            worker: Some(worker),
+            state: PipelineState::new(out_rx, cancel, completed, worker),
         })
     }
 
     pub fn next_batch(&self) -> Option<Result<EncodedSiglipFileBatch>> {
-        let guard = self.rx.lock().expect("NativeSiglipFileStreamer rx lock");
-        guard.as_ref()?.recv().ok()
+        match self.state.recv_item()? {
+            Ok(batch_res) => Some(batch_res),
+            Err(worker_err) => Some(Err(worker_err)),
+        }
     }
-}
 
-impl Drop for NativeSiglipFileStreamer {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.rx.lock() {
-            guard.take();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+    pub fn shutdown(&self) {
+        self.state.shutdown();
     }
 }
 
@@ -795,9 +864,7 @@ pub struct EncodedTaggerFileBatch {
 /// End-to-end Rust CPU streaming tagger: sequential I/O (`io_threads=1`) + `BLAKE3` + Rayon
 /// white-composited letterbox resize + NUMA-pinned `WorkerGroup` `PixaiTaggerModel` inference.
 pub struct NativeTaggerFileStreamer {
-    rx: std::sync::Mutex<Option<Receiver<Result<EncodedTaggerFileBatch>>>>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    state: PipelineState<Result<EncodedTaggerFileBatch>>,
 }
 
 impl NativeTaggerFileStreamer {
@@ -818,8 +885,10 @@ impl NativeTaggerFileStreamer {
         let num_classes = replicas[0].config().num_classes;
         let plane_bytes = 3 * img_size * img_size;
         let cancel = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
         let (out_tx, out_rx) = sync_channel::<Result<EncodedTaggerFileBatch>>(prefetch + n_groups);
         let cancel_worker = Arc::clone(&cancel);
+        let completed_worker = Arc::clone(&completed);
 
         let worker = thread::spawn(move || {
             let paths_arc = Arc::new(paths);
@@ -833,7 +902,7 @@ impl NativeTaggerFileStreamer {
 
             type PreBatch = (Vec<DecodedFileMeta>, Vec<u8>, Vec<FileFailure>);
             let (pre_tx, pre_rx) = sync_channel::<PreBatch>((n_groups * 2).max(2));
-            let pre_rx = Arc::new(std::sync::Mutex::new(pre_rx));
+            let pre_rx = Arc::new(Mutex::new(pre_rx));
 
             let mut compute_handles = Vec::with_capacity(n_groups);
             for (gid, wg) in groups.iter().cloned().enumerate() {
@@ -847,12 +916,18 @@ impl NativeTaggerFileStreamer {
                             break;
                         }
                         let next = {
-                            let guard = rx_shared.lock().expect("tagger pre_rx mutex");
+                            let guard = rx_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if cancel_compute.load(Ordering::Relaxed) {
+                                break;
+                            }
                             guard.recv().ok()
                         };
                         let Some((metas, chw_batch, failures)) = next else {
                             break;
                         };
+                        if cancel_compute.load(Ordering::Relaxed) {
+                            break;
+                        }
                         if metas.is_empty() {
                             if tx_done
                                 .send(Ok(EncodedTaggerFileBatch {
@@ -863,7 +938,7 @@ impl NativeTaggerFileStreamer {
                                 }))
                                 .is_err()
                             {
-                                cancel_compute.store(true, Ordering::Relaxed);
+                                cancel_compute.store(true, Ordering::Release);
                                 break;
                             }
                             continue;
@@ -877,12 +952,13 @@ impl NativeTaggerFileStreamer {
                             failures,
                         });
                         if tx_done.send(msg).is_err() {
-                            cancel_compute.store(true, Ordering::Relaxed);
+                            cancel_compute.store(true, Ordering::Release);
                             break;
                         }
                     }
                 }));
             }
+            drop(pre_rx);
             drop(out_tx);
 
             let n_decode = std::thread::available_parallelism()
@@ -906,41 +982,28 @@ impl NativeTaggerFileStreamer {
                         index: raw.index,
                         message,
                     }),
-                    Ok((read_meta, bytes)) => {
-                        match decode_image_with_policy(
+                    Ok((read_meta, bytes)) => decode_with_catch(read_meta, |rm| {
+                        let dec = decode_image_with_policy(
                             &bytes,
-                            usize::MAX,
+                            BATCH_MAX_IMAGE_PIXELS,
                             AlphaPolicy::CompositeWhite255,
-                        ) {
-                            Ok(dec) => {
-                                let width = dec.image.width;
-                                let height = dec.image.height;
-                                let format = dec.format;
-                                match preprocess_tagger_u8_chw(&dec.image, img_size) {
-                                    Ok(chw) => Ok((
-                                        DecodedFileMeta {
-                                            index: read_meta.index,
-                                            mtime: read_meta.mtime,
-                                            size: read_meta.size,
-                                            width,
-                                            height,
-                                            format,
-                                            blake3: read_meta.blake3,
-                                        },
-                                        chw,
-                                    )),
-                                    Err(err) => Err(FileFailure::DecodeFallback {
-                                        meta: read_meta,
-                                        message: err.to_string(),
-                                    }),
-                                }
-                            }
-                            Err(err) => Err(FileFailure::DecodeFallback {
-                                meta: read_meta,
-                                message: err.to_string(),
-                            }),
-                        }
-                    }
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let chw = preprocess_tagger_u8_chw(&dec.image, img_size)
+                            .map_err(|e| e.to_string())?;
+                        Ok((
+                            DecodedFileMeta {
+                                index: rm.index,
+                                mtime: rm.mtime,
+                                size: rm.size,
+                                width: dec.image.width,
+                                height: dec.image.height,
+                                format: dec.format,
+                                blake3: rm.blake3,
+                            },
+                            chw,
+                        ))
+                    }),
                 };
                 let decoded_chunk: Vec<
                     std::result::Result<(DecodedFileMeta, Vec<u8>), FileFailure>,
@@ -966,7 +1029,7 @@ impl NativeTaggerFileStreamer {
                                     std::mem::take(&mut failures),
                                 );
                                 if pre_tx.send(batch).is_err() {
-                                    cancel_worker.store(true, Ordering::Relaxed);
+                                    cancel_worker.store(true, Ordering::Release);
                                     break;
                                 }
                             }
@@ -982,35 +1045,35 @@ impl NativeTaggerFileStreamer {
             }
             drop(pre_tx);
 
+            let mut all_ok = true;
             for h in compute_handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    all_ok = false;
+                }
             }
             for h in io_handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                completed_worker.store(true, Ordering::Release);
             }
         });
 
         Ok(Self {
-            rx: std::sync::Mutex::new(Some(out_rx)),
-            cancel,
-            worker: Some(worker),
+            state: PipelineState::new(out_rx, cancel, completed, worker),
         })
     }
 
     pub fn next_batch(&self) -> Option<Result<EncodedTaggerFileBatch>> {
-        let guard = self.rx.lock().expect("NativeTaggerFileStreamer rx lock");
-        guard.as_ref()?.recv().ok()
+        match self.state.recv_item()? {
+            Ok(batch_res) => Some(batch_res),
+            Err(worker_err) => Some(Err(worker_err)),
+        }
     }
-}
 
-impl Drop for NativeTaggerFileStreamer {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.rx.lock() {
-            guard.take();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+    pub fn shutdown(&self) {
+        self.state.shutdown();
     }
 }

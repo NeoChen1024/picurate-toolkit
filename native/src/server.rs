@@ -1,13 +1,15 @@
 use crate::ENGINE_NAME;
-use crate::audio::{AudioDecodeError, AudioFrontendConfig, preprocess_gemma_audio_owned};
+use crate::audio::{
+    AudioDecodeError, AudioFrontendConfig, GemmaPreprocessedAudio, preprocess_gemma_audio_owned,
+};
 use crate::embeddinggemma2::EmbeddingGemma2TextModel;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
-use crate::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
-use crate::error::{Error, Result};
+use crate::engine::{InputPart, InputSample, encode_siglip_samples};
+use crate::error::{Error, ErrorKind, Result};
 use crate::image::{
-    AlphaPolicy, GEMMA_PATCH, GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, SIGLIP_PATCH, decode_image,
-    decode_image_with_policy, downscale_gemma_image, downscale_siglip_image, peek_image_dimensions,
-    preprocess_tagger_u8_chw,
+    AlphaPolicy, GEMMA_PATCH, GEMMA_POOLING, GEMMA_SOFT_TOKEN_BUDGETS, RgbImage, SIGLIP_PATCH,
+    decode_image_with_policy, downscale_gemma_image, downscale_siglip_image,
+    patchify_gemma_downscaled, peek_image_decode_info, preprocess_tagger_u8_chw,
 };
 use crate::model_dir::ModelDir;
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
@@ -21,18 +23,19 @@ use crate::tagger_caption::{
     split_tag_list,
 };
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::HttpBody as _;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::IsTerminal as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -56,6 +59,10 @@ pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 10_000;
 
 /// 4 KiB unit for byte-budget semaphores so `u32` permit counts scale up to 16 TiB without overflow.
 const BYTE_PERMIT_UNIT: usize = 4096;
+/// Maximum idle gap between HTTP request body frames before aborting a stalled upload (`SRV-04`).
+const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum packed tokens executed in a single text forward sub-batch (`SRV-02`).
+const MAX_TEXT_SUBBATCH_TOKENS: usize = 8192;
 
 const HEADER_X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const HEADER_SERVER_TIMING: HeaderName = HeaderName::from_static("server-timing");
@@ -257,6 +264,37 @@ fn sanitize_client_request_id(headers: &HeaderMap) -> Option<String> {
         Some(raw.to_owned())
     } else {
         None
+    }
+}
+
+/// Escape control characters and cap client-controlled identifiers before embedding in error messages (`SRV-15`).
+fn sanitize_for_message(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+        count += 1;
+    }
+    out
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected worker panic".to_owned()
     }
 }
 
@@ -686,10 +724,10 @@ struct ServerMetrics {
     decode_bytes: AtomicUsize,
     decode_bytes_peak: AtomicUsize,
     in_flight_requests: AtomicUsize,
+    active_compute_jobs: AtomicUsize,
     requests_ok: AtomicU64,
     requests_bad_request: AtomicU64,
     requests_overloaded: AtomicU64,
-    requests_draining: AtomicU64,
     requests_timed_out: AtomicU64,
     requests_cancelled: AtomicU64,
     requests_internal_error: AtomicU64,
@@ -714,10 +752,10 @@ impl Default for ServerMetrics {
             decode_bytes: AtomicUsize::new(0),
             decode_bytes_peak: AtomicUsize::new(0),
             in_flight_requests: AtomicUsize::new(0),
+            active_compute_jobs: AtomicUsize::new(0),
             requests_ok: AtomicU64::new(0),
             requests_bad_request: AtomicU64::new(0),
             requests_overloaded: AtomicU64::new(0),
-            requests_draining: AtomicU64::new(0),
             requests_timed_out: AtomicU64::new(0),
             requests_cancelled: AtomicU64::new(0),
             requests_internal_error: AtomicU64::new(0),
@@ -735,12 +773,21 @@ impl Default for ServerMetrics {
 }
 
 impl ServerMetrics {
-    fn record_cancel_once(&self, flag: &AtomicBool) -> bool {
-        if !flag.swap(true, Ordering::AcqRel) {
-            self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            false
+    /// Single unified status-to-counter mapping across all endpoints and stages (`SRV-14`).
+    fn record_error_status(&self, status: StatusCode) {
+        match status {
+            StatusCode::TOO_MANY_REQUESTS => {
+                self.requests_overloaded.fetch_add(1, Ordering::Relaxed);
+            }
+            StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => {
+                self.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+            }
+            s if s.is_client_error() => {
+                self.requests_bad_request.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.requests_internal_error.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -765,6 +812,33 @@ impl Drop for InFlightGuard {
             .state
             .metrics
             .in_flight_requests
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.state.drain_notify.notify_waiters();
+        }
+    }
+}
+
+struct ActiveComputeGuard {
+    state: Arc<AppState>,
+}
+
+impl ActiveComputeGuard {
+    fn enter(state: Arc<AppState>) -> Self {
+        state
+            .metrics
+            .active_compute_jobs
+            .fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+}
+
+impl Drop for ActiveComputeGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .state
+            .metrics
+            .active_compute_jobs
             .fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.state.drain_notify.notify_waiters();
@@ -883,41 +957,186 @@ struct ComputedTags {
     compute_micros: u64,
 }
 
-struct PendingTagRequest {
-    request: ParsedTagRequest,
-    enqueued_at: Instant,
-    deadline: Option<Instant>,
-    cancelled_flag: Arc<AtomicBool>,
-    _ticket: QueueTicket,
-    response: oneshot::Sender<std::result::Result<ComputedTags, ApiError>>,
+/// Pre-tokenized, validated text-only request ready for bounded sub-batching and micro-batch coalescing.
+enum TokenizedTextPayload {
+    Gemma {
+        /// Token IDs per sample (`samples.len()` entries, each `1..=max_length` tokens, no media placeholders).
+        sample_ids: Vec<Vec<u32>>,
+    },
+    Siglip {
+        /// Fixed-context (`context` tokens per sample) flat token IDs and non-pad counts per sample.
+        token_ids: Vec<u32>,
+        context: usize,
+        non_pad_counts: Vec<usize>,
+    },
 }
 
-struct PendingRequest {
-    request: ParsedRequest,
+impl TokenizedTextPayload {
+    fn sample_count(&self) -> usize {
+        match self {
+            Self::Gemma { sample_ids } => sample_ids.len(),
+            Self::Siglip { non_pad_counts, .. } => non_pad_counts.len(),
+        }
+    }
+
+    fn sample_tokens(&self, idx: usize) -> usize {
+        match self {
+            Self::Gemma { sample_ids } => sample_ids[idx].len(),
+            Self::Siglip { context, .. } => *context,
+        }
+    }
+
+    fn total_tokens(&self) -> usize {
+        match self {
+            Self::Gemma { sample_ids } => sample_ids.iter().map(Vec::len).sum(),
+            Self::Siglip { non_pad_counts, .. } => non_pad_counts.iter().sum(),
+        }
+    }
+
+    fn byte_footprint(&self) -> usize {
+        match self {
+            Self::Gemma { sample_ids } => sample_ids
+                .iter()
+                .map(|v| v.len().saturating_mul(size_of::<u32>()) + 64)
+                .sum(),
+            Self::Siglip { token_ids, .. } => {
+                token_ids.len().saturating_mul(size_of::<u32>()) + 128
+            }
+        }
+    }
+}
+
+struct PendingTextRequest {
+    model: ModelKind,
+    payload: TokenizedTextPayload,
+    dimensions: usize,
+    encoding_format: EncodingFormat,
+    normalize: bool,
+    next_idx: usize,
+    vectors: Vec<f32>,
+    prompt_tokens: usize,
+    compute_micros: u64,
+    first_queue_micros: Option<u64>,
+    last_batch_samples: usize,
     enqueued_at: Instant,
     deadline: Option<Instant>,
-    cancelled_flag: Arc<AtomicBool>,
+    abandoned_flag: Arc<AtomicBool>,
     _ticket: QueueTicket,
     response: oneshot::Sender<std::result::Result<ComputedEmbeddings, ApiError>>,
 }
 
+impl PendingTextRequest {
+    fn remaining_samples(&self) -> usize {
+        self.payload.sample_count().saturating_sub(self.next_idx)
+    }
+
+    fn is_single_coalesceable_batch(&self, max_batch_size: usize) -> bool {
+        self.next_idx == 0
+            && self.payload.sample_count() < max_batch_size
+            && self.payload.total_tokens() <= MAX_TEXT_SUBBATCH_TOKENS
+    }
+}
+
+/// Incremental state for a single EmbeddingGemma 2 multimodal sample with many media parts (`SRV-17`),
+/// allowing vision and audio towers to execute in bounded preemptible sub-batches before text fusion.
+struct LargeGemmaSampleState {
+    input_ids: Vec<u32>,
+    downscaled_images: Vec<RgbImage>,
+    next_image: usize,
+    vision_soft_tokens: Vec<f32>,
+    preprocessed_audios: Vec<GemmaPreprocessedAudio>,
+    next_audio: usize,
+    audio_soft_tokens: Vec<f32>,
+}
+
+struct PendingHeavyRequest {
+    request: ParsedRequest,
+    next_idx: usize,
+    large_sample: Option<Box<LargeGemmaSampleState>>,
+    all_vectors: Vec<f32>,
+    total_tokens: usize,
+    compute_micros: u64,
+    first_queue_micros: Option<u64>,
+    enqueued_at: Instant,
+    deadline: Option<Instant>,
+    abandoned_flag: Arc<AtomicBool>,
+    _ticket: QueueTicket,
+    response: oneshot::Sender<std::result::Result<ComputedEmbeddings, ApiError>>,
+}
+
+struct PendingTagRequest {
+    request: ParsedTagRequest,
+    item_meta: Vec<(usize, usize, &'static str)>,
+    next_idx: usize,
+    all_probs: Vec<f32>,
+    compute_micros: u64,
+    first_queue_micros: Option<u64>,
+    enqueued_at: Instant,
+    deadline: Option<Instant>,
+    abandoned_flag: Arc<AtomicBool>,
+    _ticket: QueueTicket,
+    response: oneshot::Sender<std::result::Result<ComputedTags, ApiError>>,
+}
+
 enum WorkItem {
-    Text(ModelKind, PendingRequest),
-    Heavy(PendingRequest),
+    Text(ModelKind, PendingTextRequest),
+    Heavy(PendingHeavyRequest),
     Tag(PendingTagRequest),
 }
 
 #[derive(Default)]
 struct QueueInner {
-    gemma_text: VecDeque<PendingRequest>,
-    siglip_text: VecDeque<PendingRequest>,
-    gemma_heavy: VecDeque<PendingRequest>,
-    siglip_heavy: VecDeque<PendingRequest>,
+    gemma_text: VecDeque<PendingTextRequest>,
+    siglip_text: VecDeque<PendingTextRequest>,
+    gemma_heavy: VecDeque<PendingHeavyRequest>,
+    siglip_heavy: VecDeque<PendingHeavyRequest>,
     tagger_heavy: VecDeque<PendingTagRequest>,
     consecutive_text_turns: usize,
     prefer_siglip_text: bool,
     heavy_rr: usize,
     closed: bool,
+}
+
+fn check_live_text(pending: PendingTextRequest) -> Option<PendingTextRequest> {
+    let closed = pending.response.is_closed();
+    if pending.abandoned_flag.load(Ordering::Acquire) || closed {
+        return None;
+    }
+    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let _ = pending
+            .response
+            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
+        return None;
+    }
+    Some(pending)
+}
+
+fn check_live_heavy(pending: PendingHeavyRequest) -> Option<PendingHeavyRequest> {
+    let closed = pending.response.is_closed();
+    if pending.abandoned_flag.load(Ordering::Acquire) || closed {
+        return None;
+    }
+    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let _ = pending
+            .response
+            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
+        return None;
+    }
+    Some(pending)
+}
+
+fn check_live_tag(pending: PendingTagRequest) -> Option<PendingTagRequest> {
+    let closed = pending.response.is_closed();
+    if pending.abandoned_flag.load(Ordering::Acquire) || closed {
+        return None;
+    }
+    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let _ = pending
+            .response
+            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
+        return None;
+    }
+    Some(pending)
 }
 
 impl QueueInner {
@@ -929,31 +1148,34 @@ impl QueueInner {
             || !self.tagger_heavy.is_empty()
     }
 
-    fn pop_live(
-        q: &mut VecDeque<PendingRequest>,
-        metrics: &ServerMetrics,
-    ) -> Option<PendingRequest> {
+    fn pop_live_text(q: &mut VecDeque<PendingTextRequest>) -> Option<PendingTextRequest> {
         while let Some(req) = q.pop_front() {
-            if let Some(live) = check_live_request(req, metrics) {
+            if let Some(live) = check_live_text(req) {
                 return Some(live);
             }
         }
         None
     }
 
-    fn pop_live_tag(
-        q: &mut VecDeque<PendingTagRequest>,
-        metrics: &ServerMetrics,
-    ) -> Option<PendingTagRequest> {
+    fn pop_live_heavy(q: &mut VecDeque<PendingHeavyRequest>) -> Option<PendingHeavyRequest> {
         while let Some(req) = q.pop_front() {
-            if let Some(live) = check_live_tag_request(req, metrics) {
+            if let Some(live) = check_live_heavy(req) {
                 return Some(live);
             }
         }
         None
     }
 
-    fn pop_text(&mut self, metrics: &ServerMetrics) -> Option<WorkItem> {
+    fn pop_live_tag(q: &mut VecDeque<PendingTagRequest>) -> Option<PendingTagRequest> {
+        while let Some(req) = q.pop_front() {
+            if let Some(live) = check_live_tag(req) {
+                return Some(live);
+            }
+        }
+        None
+    }
+
+    fn pop_text(&mut self) -> Option<WorkItem> {
         let order = if self.prefer_siglip_text {
             [ModelKind::Siglip2, ModelKind::EmbeddingGemma2]
         } else {
@@ -965,7 +1187,7 @@ impl QueueInner {
                 ModelKind::Siglip2 => &mut self.siglip_text,
                 ModelKind::PixaiTagger => unreachable!(),
             };
-            if let Some(live) = Self::pop_live(q, metrics) {
+            if let Some(live) = Self::pop_live_text(q) {
                 self.prefer_siglip_text = kind == ModelKind::EmbeddingGemma2;
                 self.consecutive_text_turns += 1;
                 return Some(WorkItem::Text(kind, live));
@@ -974,27 +1196,27 @@ impl QueueInner {
         None
     }
 
-    fn pop_heavy(&mut self, metrics: &ServerMetrics) -> Option<WorkItem> {
+    fn pop_heavy(&mut self) -> Option<WorkItem> {
         let start = self.heavy_rr % 3;
         for step in 0..3 {
             let slot = (start + step) % 3;
             match slot {
                 0 => {
-                    if let Some(live) = Self::pop_live(&mut self.gemma_heavy, metrics) {
+                    if let Some(live) = Self::pop_live_heavy(&mut self.gemma_heavy) {
                         self.heavy_rr = 1;
                         self.consecutive_text_turns = 0;
                         return Some(WorkItem::Heavy(live));
                     }
                 }
                 1 => {
-                    if let Some(live) = Self::pop_live(&mut self.siglip_heavy, metrics) {
+                    if let Some(live) = Self::pop_live_heavy(&mut self.siglip_heavy) {
                         self.heavy_rr = 2;
                         self.consecutive_text_turns = 0;
                         return Some(WorkItem::Heavy(live));
                     }
                 }
                 _ => {
-                    if let Some(live) = Self::pop_live_tag(&mut self.tagger_heavy, metrics) {
+                    if let Some(live) = Self::pop_live_tag(&mut self.tagger_heavy) {
                         self.heavy_rr = 0;
                         self.consecutive_text_turns = 0;
                         return Some(WorkItem::Tag(live));
@@ -1021,25 +1243,81 @@ impl SharedWorkQueue {
         }
     }
 
-    fn enqueue(&self, model: ModelKind, text_only: bool, pending: PendingRequest) -> bool {
+    fn enqueue_text(&self, pending: PendingTextRequest) -> bool {
         {
             let mut inner = self.inner.lock().expect("work queue lock");
             if inner.closed {
                 return false;
             }
-            match (model, text_only) {
-                (ModelKind::EmbeddingGemma2, true) => inner.gemma_text.push_back(pending),
-                (ModelKind::EmbeddingGemma2, false) => inner.gemma_heavy.push_back(pending),
-                (ModelKind::Siglip2, true) => inner.siglip_text.push_back(pending),
-                (ModelKind::Siglip2, false) => inner.siglip_heavy.push_back(pending),
-                (ModelKind::PixaiTagger, _) => unreachable!("tagger requests use enqueue_tag"),
+            match pending.model {
+                ModelKind::EmbeddingGemma2 => inner.gemma_text.push_back(pending),
+                ModelKind::Siglip2 => inner.siglip_text.push_back(pending),
+                ModelKind::PixaiTagger => unreachable!(),
             }
         }
-        if text_only {
-            self.text_coal_notify.notify_waiters();
+        self.text_coal_notify.notify_waiters();
+        self.work_notify.notify_one();
+        true
+    }
+
+    fn requeue_text_front(&self, pending: PendingTextRequest) {
+        let pushed = {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                let _ = pending.response.send(Err(ApiError::gateway_timeout(
+                    "server drain timeout expired",
+                )));
+                false
+            } else {
+                match pending.model {
+                    ModelKind::EmbeddingGemma2 => inner.gemma_text.push_front(pending),
+                    ModelKind::Siglip2 => inner.siglip_text.push_front(pending),
+                    ModelKind::PixaiTagger => unreachable!(),
+                }
+                true
+            }
+        };
+        if pushed {
+            self.work_notify.notify_one();
+        }
+    }
+
+    fn enqueue_heavy(&self, pending: PendingHeavyRequest) -> bool {
+        {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                return false;
+            }
+            match pending.request.model {
+                ModelKind::EmbeddingGemma2 => inner.gemma_heavy.push_back(pending),
+                ModelKind::Siglip2 => inner.siglip_heavy.push_back(pending),
+                ModelKind::PixaiTagger => unreachable!(),
+            }
         }
         self.work_notify.notify_one();
         true
+    }
+
+    fn requeue_heavy_front(&self, pending: PendingHeavyRequest) {
+        let pushed = {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                let _ = pending.response.send(Err(ApiError::gateway_timeout(
+                    "server drain timeout expired",
+                )));
+                false
+            } else {
+                match pending.request.model {
+                    ModelKind::EmbeddingGemma2 => inner.gemma_heavy.push_front(pending),
+                    ModelKind::Siglip2 => inner.siglip_heavy.push_front(pending),
+                    ModelKind::PixaiTagger => unreachable!(),
+                }
+                true
+            }
+        };
+        if pushed {
+            self.work_notify.notify_one();
+        }
     }
 
     fn enqueue_tag(&self, pending: PendingTagRequest) -> bool {
@@ -1054,6 +1332,24 @@ impl SharedWorkQueue {
         true
     }
 
+    fn requeue_tag_front(&self, pending: PendingTagRequest) {
+        let pushed = {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            if inner.closed {
+                let _ = pending.response.send(Err(ApiError::gateway_timeout(
+                    "server drain timeout expired",
+                )));
+                false
+            } else {
+                inner.tagger_heavy.push_front(pending);
+                true
+            }
+        };
+        if pushed {
+            self.work_notify.notify_one();
+        }
+    }
+
     fn close(&self) {
         {
             let mut inner = self.inner.lock().expect("work queue lock");
@@ -1063,15 +1359,14 @@ impl SharedWorkQueue {
         self.work_notify.notify_waiters();
     }
 
-    /// Pop the next fair work item synchronously (never holds a lock across `.await`).
-    /// Returns `(Some(item), closed)` or `(None, closed)`.
-    fn try_pop(&self, metrics: &ServerMetrics) -> (Option<WorkItem>, bool) {
+    /// Pop the next fair sub-batch work item synchronously (never holds a lock across `.await`).
+    fn try_pop(&self) -> (Option<WorkItem>, bool) {
         let (picked, has_more, closed) = {
             let mut inner = self.inner.lock().expect("work queue lock");
             let item = if inner.consecutive_text_turns >= 2 {
-                inner.pop_heavy(metrics).or_else(|| inner.pop_text(metrics))
+                inner.pop_heavy().or_else(|| inner.pop_text())
             } else {
-                inner.pop_text(metrics).or_else(|| inner.pop_heavy(metrics))
+                inner.pop_text().or_else(|| inner.pop_heavy())
             };
             (item, inner.has_any(), inner.closed)
         };
@@ -1081,16 +1376,15 @@ impl SharedWorkQueue {
         (picked, closed)
     }
 
-    /// Drain as many matching text requests as fit into `max_batch_size - *samples`.
-    /// Returns `true` when coalescing should stop (batch is full, queue closed, or front item
-    /// is too big to fit and should be handled immediately by another worker).
+    /// Coalesce additional single-chunk text requests that fit within BOTH `max_batch_size` samples
+    /// and `MAX_TEXT_SUBBATCH_TOKENS` tokens (`SRV-02`).
     fn drain_coalesce_text(
         &self,
         model_kind: ModelKind,
         max_batch_size: usize,
         samples: &mut usize,
-        batch: &mut Vec<PendingRequest>,
-        metrics: &ServerMetrics,
+        tokens: &mut usize,
+        batch: &mut Vec<PendingTextRequest>,
     ) -> bool {
         let (stop, wake_peer) = {
             let mut inner = self.inner.lock().expect("work queue lock");
@@ -1103,23 +1397,30 @@ impl SharedWorkQueue {
                 ModelKind::PixaiTagger => return false,
             };
             let mut oversized_waiting = false;
-            while *samples < max_batch_size {
+            while *samples < max_batch_size && *tokens < MAX_TEXT_SUBBATCH_TOKENS {
                 let Some(front) = q.pop_front() else {
                     break;
                 };
-                let Some(live) = check_live_request(front, metrics) else {
+                let Some(live) = check_live_text(front) else {
                     continue;
                 };
-                let count = live.request.samples.len();
-                if count >= max_batch_size || *samples + count > max_batch_size {
+                let count = live.remaining_samples();
+                let req_toks = live.payload.total_tokens();
+                if !live.is_single_coalesceable_batch(max_batch_size)
+                    || *samples + count > max_batch_size
+                    || *tokens + req_toks > MAX_TEXT_SUBBATCH_TOKENS
+                {
                     q.push_front(live);
                     oversized_waiting = true;
                     break;
                 }
                 *samples += count;
+                *tokens += req_toks;
                 batch.push(live);
             }
-            let stop_now = *samples >= max_batch_size || oversized_waiting;
+            let stop_now = *samples >= max_batch_size
+                || *tokens >= MAX_TEXT_SUBBATCH_TOKENS
+                || oversized_waiting;
             (stop_now, oversized_waiting || inner.has_any())
         };
         if wake_peer {
@@ -1135,9 +1436,10 @@ struct AppState {
     work_queue: Arc<SharedWorkQueue>,
     queue_depth_sem: Arc<Semaphore>,
     queue_bytes_sem: Arc<Semaphore>,
+    ingress_bytes_sem: Arc<Semaphore>,
     decode_buffer_sem: Arc<Semaphore>,
     metrics: Arc<ServerMetrics>,
-    draining: AtomicBool,
+    drain_cut: AtomicBool,
     drain_notify: Notify,
     total_threads: usize,
     worker_group_count: usize,
@@ -1158,6 +1460,7 @@ struct AppState {
     slow_request_ms: u64,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -1201,17 +1504,6 @@ impl ApiError {
         }
     }
 
-    fn draining() -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "server is draining for shutdown".to_owned(),
-            param: None,
-            code: Some("server_draining".to_owned()),
-            error_type: "server_error",
-            retry_after_secs: Some(5),
-        }
-    }
-
     fn gateway_timeout(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::GATEWAY_TIMEOUT,
@@ -1224,11 +1516,12 @@ impl ApiError {
     }
 
     fn model_not_found(model: &str, loaded_models: &[&str]) -> Self {
+        let safe_model = sanitize_for_message(model, 96);
         let available = loaded_models.join(", ");
         Self {
             status: StatusCode::NOT_FOUND,
             message: format!(
-                "The model `{model}` is not available on this server; loaded OpenAI API models: [{available}]"
+                "The model `{safe_model}` is not available on this server; loaded OpenAI API models: [{available}]"
             ),
             param: Some("model".to_owned()),
             code: Some("model_not_found".to_owned()),
@@ -1289,15 +1582,8 @@ fn bytes_to_permits(bytes: usize) -> u32 {
 
 fn parse_base64_or_data_url(
     url: &str,
-    max_bytes: usize,
     kind_label: &str,
 ) -> std::result::Result<(Vec<u8>, Option<String>), ApiError> {
-    if url.len() > max_bytes {
-        return Err(ApiError::payload_too_large(
-            format!("{kind_label} data URL exceeds server body limit"),
-            Some("input"),
-        ));
-    }
     let (payload, mime_hint) = if let Some(rest) = url.strip_prefix("data:") {
         let comma = rest.find(',').ok_or_else(|| {
             ApiError::bad_request(
@@ -1338,11 +1624,11 @@ fn parse_base64_or_data_url(
     Ok((bytes, mime_hint))
 }
 
-fn parse_data_url(url: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, ApiError> {
-    parse_base64_or_data_url(url, max_bytes, "image").map(|(b, _)| b)
+fn parse_data_url(url: &str) -> std::result::Result<Vec<u8>, ApiError> {
+    parse_base64_or_data_url(url, "image").map(|(b, _)| b)
 }
 
-fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<InputPart, ApiError> {
+fn parse_content_part(value: &Value) -> std::result::Result<InputPart, ApiError> {
     let object = value.as_object().ok_or_else(|| {
         ApiError::bad_request("content parts must be JSON objects", Some("input"))
     })?;
@@ -1375,7 +1661,7 @@ fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<In
                     ));
                 }
             };
-            Ok(InputPart::Image(parse_data_url(url, max_bytes)?))
+            Ok(InputPart::Image(parse_data_url(url)?))
         }
         "input_audio" => {
             let ia = object
@@ -1403,7 +1689,7 @@ fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<In
                     ));
                 }
             };
-            let (bytes, mime_hint) = parse_base64_or_data_url(data, max_bytes, "audio")?;
+            let (bytes, mime_hint) = parse_base64_or_data_url(data, "audio")?;
             Ok(InputPart::Audio {
                 bytes,
                 format_hint: explicit_fmt.or(mime_hint),
@@ -1444,7 +1730,7 @@ fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<In
                     ));
                 }
             };
-            let (bytes, mime_hint) = parse_base64_or_data_url(url, max_bytes, "audio")?;
+            let (bytes, mime_hint) = parse_base64_or_data_url(url, "audio")?;
             Ok(InputPart::Audio {
                 bytes,
                 format_hint: explicit_fmt.or(mime_hint),
@@ -1452,17 +1738,15 @@ fn parse_content_part(value: &Value, max_bytes: usize) -> std::result::Result<In
         }
         other => Err(ApiError::bad_request(
             format!(
-                "unsupported content part type {other:?}; use \"text\", \"image_url\", \"input_audio\", or \"audio_url\""
+                "unsupported content part type {:?}; use \"text\", \"image_url\", \"input_audio\", or \"audio_url\"",
+                sanitize_for_message(other, 64)
             ),
             Some("input"),
         )),
     }
 }
 
-fn parse_parts_sample(
-    items: &[Value],
-    max_bytes: usize,
-) -> std::result::Result<InputSample, ApiError> {
+fn parse_parts_sample(items: &[Value]) -> std::result::Result<InputSample, ApiError> {
     if items.is_empty() {
         return Err(ApiError::bad_request(
             "content-part array must not be empty",
@@ -1471,7 +1755,7 @@ fn parse_parts_sample(
     }
     let mut parts = Vec::with_capacity(items.len());
     for item in items {
-        parts.push(parse_content_part(item, max_bytes)?);
+        parts.push(parse_content_part(item)?);
     }
     Ok(InputSample { parts })
 }
@@ -1480,14 +1764,13 @@ fn parse_input(
     value: Option<&Value>,
     model: ModelKind,
     max_samples: usize,
-    max_bytes: usize,
 ) -> std::result::Result<Vec<InputSample>, ApiError> {
     let Some(value) = value else {
         return Err(ApiError::bad_request("`input` is required", Some("input")));
     };
     let samples = match value {
         Value::String(text) => vec![InputSample::text(text.clone())],
-        Value::Object(_) => vec![parse_parts_sample(std::slice::from_ref(value), max_bytes)?],
+        Value::Object(_) => vec![parse_parts_sample(std::slice::from_ref(value))?],
         Value::Array(items) => {
             if items.is_empty() {
                 return Err(ApiError::bad_request(
@@ -1496,19 +1779,37 @@ fn parse_input(
                 ));
             }
             if items.iter().all(Value::is_string) {
+                if items.len() > max_samples {
+                    return Err(ApiError::bad_request(
+                        format!(
+                            "`input` contains {} samples, exceeding server limit {max_samples}",
+                            items.len()
+                        ),
+                        Some("input"),
+                    ));
+                }
                 items
                     .iter()
                     .map(|item| InputSample::text(item.as_str().unwrap_or_default()))
                     .collect()
             } else if items.iter().all(Value::is_object) {
-                vec![parse_parts_sample(items, max_bytes)?]
+                vec![parse_parts_sample(items)?]
             } else if items.iter().all(|item| item.is_string() || item.is_array()) {
+                if items.len() > max_samples {
+                    return Err(ApiError::bad_request(
+                        format!(
+                            "`input` contains {} samples, exceeding server limit {max_samples}",
+                            items.len()
+                        ),
+                        Some("input"),
+                    ));
+                }
                 let mut samples = Vec::with_capacity(items.len());
                 for item in items {
                     match item {
                         Value::String(text) => samples.push(InputSample::text(text.clone())),
                         Value::Array(parts) => {
-                            samples.push(parse_parts_sample(parts, max_bytes)?);
+                            samples.push(parse_parts_sample(parts)?);
                         }
                         _ => unreachable!(),
                     }
@@ -1541,6 +1842,21 @@ fn parse_input(
             format!(
                 "`input` contains {} samples, exceeding server limit {max_samples}",
                 samples.len()
+            ),
+            Some("input"),
+        ));
+    }
+    // Count media parts toward `max_samples` as well so a single sample cannot smuggle an unbounded
+    // number of images or audio clips (`SRV-17`).
+    let media_parts: usize = samples
+        .iter()
+        .flat_map(|s| &s.parts)
+        .filter(|p| !matches!(p, InputPart::Text(_)))
+        .count();
+    if media_parts > max_samples {
+        return Err(ApiError::bad_request(
+            format!(
+                "`input` contains {media_parts} media parts, exceeding server limit {max_samples}"
             ),
             Some("input"),
         ));
@@ -1594,10 +1910,10 @@ fn validate_siglip_samples(samples: &[InputSample]) -> std::result::Result<(), A
 
 fn parse_embeddings_request(
     value: Value,
-    loaded_models: &[&str],
+    models: &ModelSet,
     max_samples: usize,
-    max_bytes: usize,
 ) -> std::result::Result<ParsedRequest, ApiError> {
+    let loaded_models = models.loaded_embedding_model_ids();
     let object = value
         .as_object()
         .ok_or_else(|| ApiError::bad_request("request body must be a JSON object", None))?;
@@ -1621,9 +1937,9 @@ fn parse_embeddings_request(
             ));
         }
         Some(kind) if loaded_models.contains(&kind.id()) => kind,
-        _ => return Err(ApiError::model_not_found(model_name, loaded_models)),
+        _ => return Err(ApiError::model_not_found(model_name, &loaded_models)),
     };
-    let samples = parse_input(object.get("input"), model, max_samples, max_bytes)?;
+    let samples = parse_input(object.get("input"), model, max_samples)?;
     if model == ModelKind::Siglip2 {
         validate_siglip_samples(&samples)?;
     }
@@ -1689,7 +2005,10 @@ fn parse_embeddings_request(
             "base64" => EncodingFormat::Base64,
             other => {
                 return Err(ApiError::bad_request(
-                    format!("unsupported `encoding_format` {other:?}; use \"float\" or \"base64\""),
+                    format!(
+                        "unsupported `encoding_format` {:?}; use \"float\" or \"base64\"",
+                        sanitize_for_message(other, 64)
+                    ),
                     Some("encoding_format"),
                 ));
             }
@@ -1716,7 +2035,10 @@ fn parse_embeddings_request(
     let task = match object.get("task") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => Some(Task::parse(raw).ok_or_else(|| {
-            ApiError::bad_request(format!("unsupported `task` {raw:?}"), Some("task"))
+            ApiError::bad_request(
+                format!("unsupported `task` {:?}", sanitize_for_message(raw, 64)),
+                Some("task"),
+            )
         })?),
         Some(_) => {
             return Err(ApiError::bad_request(
@@ -1757,6 +2079,48 @@ fn parse_embeddings_request(
     }
 
     let prompt = task.map(|task| task.prompt(title.as_deref()));
+
+    // Fast byte-bound pre-check on EmbeddingGemma 2 text before tokenization (`SRV-02`).
+    if model == ModelKind::EmbeddingGemma2
+        && let Some(gemma) = &models.gemma
+    {
+        let max_length = gemma.text.config().max_length;
+        let max_text_bytes = gemma.tokenizer.max_input_bytes_for_tokens(max_length);
+        let prompt_bytes = prompt.as_ref().map_or(0, String::len);
+        for (idx, sample) in samples.iter().enumerate() {
+            let mut text_bytes = prompt_bytes;
+            let mut min_media_tokens = 0usize;
+            for part in &sample.parts {
+                match part {
+                    InputPart::Text(s) => text_bytes = text_bytes.saturating_add(s.len()),
+                    // Each media placeholder expands to at least BOI/BOA + 1 soft token + EOI/EOA (3 tokens).
+                    InputPart::Image(_)
+                    | InputPart::DownscaledImage(_)
+                    | InputPart::Audio { .. }
+                    | InputPart::PreprocessedAudio(_) => {
+                        min_media_tokens = min_media_tokens.saturating_add(3);
+                    }
+                }
+            }
+            if text_bytes > max_text_bytes {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "sample {idx} text ({text_bytes} bytes) exceeds the EmbeddingGemma 2 context limit of {max_length} tokens"
+                    ),
+                    Some("input"),
+                ));
+            }
+            if min_media_tokens > max_length {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "sample {idx} media token minimum ({min_media_tokens}) exceeds EmbeddingGemma 2 context limit {max_length}"
+                    ),
+                    Some("input"),
+                ));
+            }
+        }
+    }
+
     Ok(ParsedRequest {
         model,
         samples,
@@ -1771,44 +2135,39 @@ fn parse_embeddings_request(
 fn text_only_strings(samples: &[InputSample]) -> Option<Vec<String>> {
     let mut texts = Vec::with_capacity(samples.len());
     for sample in samples {
-        if sample.parts.len() != 1 {
+        if sample.parts.is_empty()
+            || sample
+                .parts
+                .iter()
+                .any(|p| !matches!(p, InputPart::Text(_)))
+        {
             return None;
         }
-        match &sample.parts[0] {
-            InputPart::Text(text) => texts.push(text.clone()),
-            InputPart::Image(_)
-            | InputPart::DownscaledImage(_)
-            | InputPart::Audio { .. }
-            | InputPart::PreprocessedAudio(_) => return None,
+        if sample.parts.len() == 1 {
+            let InputPart::Text(t) = &sample.parts[0] else {
+                unreachable!()
+            };
+            texts.push(t.clone());
+        } else {
+            let mut joined = String::new();
+            for p in &sample.parts {
+                if let InputPart::Text(seg) = p {
+                    joined.push_str(seg);
+                }
+            }
+            texts.push(joined);
         }
     }
     Some(texts)
 }
 
 fn map_engine_error(error: Error) -> ApiError {
+    let kind = error.kind();
     let message = error.to_string();
-    let is_input_error = [
-        "decode",
-        "preprocessing",
-        "context limit",
-        "placeholder",
-        "image",
-        "audio",
-        "SigLIP2",
-        "sample ",
-        "input ",
-        "must ",
-        "exactly",
-        "mixes",
-        "batch",
-        "dimension",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle));
-    if is_input_error {
-        ApiError::bad_request(message, Some("input"))
-    } else {
-        ApiError::internal(message)
+    match kind {
+        ErrorKind::InvalidInput => ApiError::bad_request(message, Some("input")),
+        ErrorKind::TooLarge => ApiError::payload_too_large(message, Some("input")),
+        ErrorKind::Internal => ApiError::internal(message),
     }
 }
 
@@ -1829,6 +2188,222 @@ fn slice_or_normalize_gemma_rows(
         out.extend_from_slice(&row[..out_dim]);
     }
     out
+}
+
+/// Tokenize and validate a text-only request before enqueueing (`SRV-02`, `SRV-08`, `SRV-10`):
+/// checks context limits and rejects literal `<|image|>` / `<|audio|>` placeholders with HTTP 400.
+fn tokenize_and_validate_text_request(
+    models: &ModelSet,
+    model_kind: ModelKind,
+    texts: Vec<String>,
+    prompt: Option<&str>,
+) -> std::result::Result<TokenizedTextPayload, ApiError> {
+    match model_kind {
+        ModelKind::EmbeddingGemma2 => {
+            let Some(gemma) = &models.gemma else {
+                return Err(ApiError::model_not_found(
+                    model_kind.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
+            let max_length = gemma.text.config().max_length;
+            let mut sample_ids = Vec::with_capacity(texts.len());
+            for (idx, text) in texts.into_iter().enumerate() {
+                let formatted = match prompt {
+                    Some(prefix) => format!("{prefix}{text}"),
+                    None => text,
+                };
+                let ids = gemma
+                    .tokenizer
+                    .encode_text_ids(&formatted)
+                    .map_err(map_engine_error)?;
+                if ids.is_empty() {
+                    return Err(ApiError::bad_request(
+                        format!("sample {idx} tokenized to an empty sequence"),
+                        Some("input"),
+                    ));
+                }
+                if ids.len() > max_length {
+                    return Err(ApiError::bad_request(
+                        format!(
+                            "input has {} tokens; the EmbeddingGemma 2 context limit is {max_length}",
+                            ids.len()
+                        ),
+                        Some("input"),
+                    ));
+                }
+                if gemma.tokenizer.contains_media_placeholders(&ids) {
+                    return Err(ApiError::bad_request(
+                        format!(
+                            "sample {idx} contains `<|image|>` or `<|audio|>` placeholder tokens without media content parts"
+                        ),
+                        Some("input"),
+                    ));
+                }
+                sample_ids.push(ids);
+            }
+            Ok(TokenizedTextPayload::Gemma { sample_ids })
+        }
+        ModelKind::Siglip2 => {
+            let Some(siglip) = &models.siglip else {
+                return Err(ApiError::model_not_found(
+                    model_kind.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
+            let token_ids = siglip
+                .tokenizer
+                .encode_batch(&texts)
+                .map_err(map_engine_error)?;
+            let context = siglip.tokenizer.context();
+            let non_pad_counts = (0..texts.len())
+                .map(|i| {
+                    token_ids[i * context..(i + 1) * context]
+                        .iter()
+                        .filter(|&&id| id != 0)
+                        .count()
+                })
+                .collect();
+            Ok(TokenizedTextPayload::Siglip {
+                token_ids,
+                context,
+                non_pad_counts,
+            })
+        }
+        ModelKind::PixaiTagger => Err(ApiError::internal(
+            "tagger requests do not support text tokenization",
+        )),
+    }
+}
+
+/// Prepare a multimodal EmbeddingGemma 2 sample (or small sub-batch of samples) into pre-expanded
+/// `input_ids`, verifying the 8,192-token context limit before any vision/audio tower compute (`SRV-17`).
+fn plan_gemma_multimodal_sample(
+    gemma: &LoadedGemma,
+    sample_index: usize,
+    sample: &InputSample,
+    prompt: Option<&str>,
+) -> std::result::Result<LargeGemmaSampleState, ApiError> {
+    if sample.parts.is_empty() {
+        return Err(ApiError::bad_request(
+            format!("sample {sample_index} has no content parts"),
+            Some("input"),
+        ));
+    }
+    let only_media = sample
+        .parts
+        .iter()
+        .all(|part| !matches!(part, InputPart::Text(_)));
+    let mut text = String::new();
+    let mut downscaled_images = Vec::new();
+    let mut preprocessed_audios = Vec::new();
+    for (part_index, part) in sample.parts.iter().enumerate() {
+        match part {
+            InputPart::Text(segment) => text.push_str(segment),
+            InputPart::DownscaledImage(resized) => {
+                if only_media && part_index > 0 {
+                    text.push(' ');
+                }
+                downscaled_images.push(resized.clone());
+                text.push_str("<|image|>");
+            }
+            InputPart::PreprocessedAudio(prep) => {
+                if only_media && part_index > 0 {
+                    text.push(' ');
+                }
+                preprocessed_audios.push(prep.clone());
+                text.push_str("<|audio|>");
+            }
+            InputPart::Image(_) | InputPart::Audio { .. } => {
+                return Err(ApiError::internal(
+                    "unpreprocessed media reached Stage-3 worker",
+                ));
+            }
+        }
+    }
+    if let Some(prefix) = prompt {
+        text = format!("{prefix}{text}");
+    }
+    let raw_tokens = gemma
+        .tokenizer
+        .encode_text_ids(&text)
+        .map_err(map_engine_error)?;
+    let img_placeholder_count = raw_tokens
+        .iter()
+        .filter(|&&t| t == gemma.tokenizer.image_token_id())
+        .count();
+    if img_placeholder_count != downscaled_images.len() {
+        return Err(ApiError::bad_request(
+            format!(
+                "sample {sample_index}: found {img_placeholder_count} `<|image|>` token(s) but {} image part(s) were supplied",
+                downscaled_images.len()
+            ),
+            Some("input"),
+        ));
+    }
+    let aud_placeholder_count = raw_tokens
+        .iter()
+        .filter(|&&t| t == gemma.tokenizer.audio_token_id())
+        .count();
+    if aud_placeholder_count != preprocessed_audios.len() {
+        return Err(ApiError::bad_request(
+            format!(
+                "sample {sample_index}: found {aud_placeholder_count} `<|audio|>` token(s) but {} audio part(s) were supplied",
+                preprocessed_audios.len()
+            ),
+            Some("input"),
+        ));
+    }
+
+    let mut input_ids = Vec::new();
+    let mut img_cursor = 0usize;
+    let mut aud_cursor = 0usize;
+    for &tok in &raw_tokens {
+        if tok == gemma.tokenizer.image_token_id() {
+            let img = &downscaled_images[img_cursor];
+            img_cursor += 1;
+            let valid_patches = (img.height / GEMMA_PATCH) * (img.width / GEMMA_PATCH);
+            let num_soft = valid_patches / (GEMMA_POOLING * GEMMA_POOLING);
+            input_ids.push(gemma.tokenizer.boi_id());
+            input_ids.extend(std::iter::repeat_n(
+                gemma.tokenizer.image_token_id(),
+                num_soft,
+            ));
+            input_ids.push(gemma.tokenizer.eoi_id());
+        } else if tok == gemma.tokenizer.audio_token_id() {
+            let aud = &preprocessed_audios[aud_cursor];
+            aud_cursor += 1;
+            input_ids.push(gemma.tokenizer.boa_id());
+            input_ids.extend(std::iter::repeat_n(
+                gemma.tokenizer.audio_token_id(),
+                aud.num_soft_tokens,
+            ));
+            input_ids.push(gemma.tokenizer.eoa_id());
+        } else {
+            input_ids.push(tok);
+        }
+    }
+
+    let max_length = gemma.text.config().max_length;
+    if input_ids.len() > max_length {
+        return Err(ApiError::bad_request(
+            format!(
+                "input has {} tokens; EmbeddingGemma 2 context limit is {max_length}",
+                input_ids.len()
+            ),
+            Some("input"),
+        ));
+    }
+
+    Ok(LargeGemmaSampleState {
+        input_ids,
+        downscaled_images,
+        next_image: 0,
+        vision_soft_tokens: Vec::new(),
+        preprocessed_audios,
+        next_audio: 0,
+        audio_soft_tokens: Vec::new(),
+    })
 }
 
 fn compute_heavy_subbatch(
@@ -1854,7 +2429,7 @@ fn compute_heavy_subbatch(
                     Some("input"),
                 ));
             };
-            let encoded = encode_gemma_samples(
+            let encoded = crate::engine::encode_gemma_samples(
                 full,
                 &gemma.tokenizer,
                 samples,
@@ -1900,158 +2475,6 @@ fn compute_heavy_subbatch(
         ModelKind::PixaiTagger => Err(ApiError::internal(
             "tagger requests must execute on the tagger worker path",
         )),
-    }
-}
-
-fn compute_text_batch(
-    models: &ModelSet,
-    model_kind: ModelKind,
-    requests: &[ParsedRequest],
-) -> std::result::Result<Vec<ComputedEmbeddings>, ApiError> {
-    if requests.is_empty() {
-        return Ok(Vec::new());
-    }
-    match model_kind {
-        ModelKind::EmbeddingGemma2 => {
-            let Some(gemma) = &models.gemma else {
-                return Err(ApiError::model_not_found(
-                    model_kind.id(),
-                    &models.loaded_model_ids(),
-                ));
-            };
-            let mut formatted = Vec::new();
-            let mut spans = Vec::with_capacity(requests.len());
-            for request in requests {
-                let texts = text_only_strings(&request.samples)
-                    .ok_or_else(|| ApiError::internal("text worker received a non-text request"))?;
-                let start = formatted.len();
-                for text in texts {
-                    formatted.push(match &request.prompt {
-                        Some(prefix) => format!("{prefix}{text}"),
-                        None => text,
-                    });
-                }
-                spans.push((start, formatted.len() - start));
-            }
-            let batch = gemma
-                .tokenizer
-                .encode_batch_packed(&formatted)
-                .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-            let max_length = gemma.text.config().max_length;
-            if batch.max_seq_len > max_length {
-                return Err(ApiError::bad_request(
-                    format!(
-                        "input has {} tokens; the EmbeddingGemma 2 context limit is {max_length}",
-                        batch.max_seq_len
-                    ),
-                    Some("input"),
-                ));
-            }
-            let raw = gemma
-                .text
-                .encode_packed(&batch.input_ids, &batch.cu_seqlens)
-                .map_err(|error| {
-                    ApiError::internal(format!("EmbeddingGemma 2 inference: {error}"))
-                })?;
-            let full_dim = gemma.text.config().embedding_dim;
-            let mut results = Vec::with_capacity(requests.len());
-            for (request, &(start, count)) in requests.iter().zip(&spans) {
-                let rows = &raw[start * full_dim..(start + count) * full_dim];
-                let vectors = slice_or_normalize_gemma_rows(
-                    rows,
-                    full_dim,
-                    request.dimensions,
-                    request.normalize,
-                );
-                let prompt_tokens = (start..start + count)
-                    .map(|idx| batch.cu_seqlens[idx + 1] - batch.cu_seqlens[idx])
-                    .sum();
-                results.push(ComputedEmbeddings {
-                    model_id: request.model.id(),
-                    vectors,
-                    count: request.samples.len(),
-                    dimensions: request.dimensions,
-                    prompt_tokens,
-                    encoding_format: request.encoding_format,
-                    worker_group: 0,
-                    batch_samples: 0,
-                    queue_micros: 0,
-                    compute_micros: 0,
-                });
-            }
-            Ok(results)
-        }
-        ModelKind::Siglip2 => {
-            let Some(siglip) = &models.siglip else {
-                return Err(ApiError::model_not_found(
-                    model_kind.id(),
-                    &models.loaded_model_ids(),
-                ));
-            };
-            let mut texts = Vec::new();
-            let mut spans = Vec::with_capacity(requests.len());
-            for request in requests {
-                let req_texts = text_only_strings(&request.samples)
-                    .ok_or_else(|| ApiError::internal("text worker received a non-text request"))?;
-                let start = texts.len();
-                texts.extend(req_texts);
-                spans.push((start, texts.len() - start));
-            }
-            let token_ids = siglip
-                .tokenizer
-                .encode_batch(&texts)
-                .map_err(|error| ApiError::internal(format!("tokenization failed: {error}")))?;
-            let dimensions = siglip.text.config().projection_size;
-            let raw = siglip
-                .text
-                .encode_ids(&token_ids, texts.len())
-                .map_err(|error| ApiError::internal(format!("SigLIP2 inference: {error}")))?;
-            let context = siglip.tokenizer.context();
-            let mut results = Vec::with_capacity(requests.len());
-            for (request, &(start, count)) in requests.iter().zip(&spans) {
-                let mut vectors = raw[start * dimensions..(start + count) * dimensions].to_vec();
-                if request.normalize {
-                    l2_normalize_rows(&mut vectors, dimensions);
-                }
-                let prompt_tokens = token_ids[start * context..(start + count) * context]
-                    .iter()
-                    .filter(|&&id| id != 0)
-                    .count();
-                results.push(ComputedEmbeddings {
-                    model_id: request.model.id(),
-                    vectors,
-                    count: request.samples.len(),
-                    dimensions: request.dimensions,
-                    prompt_tokens,
-                    encoding_format: request.encoding_format,
-                    worker_group: 0,
-                    batch_samples: 0,
-                    queue_micros: 0,
-                    compute_micros: 0,
-                });
-            }
-            Ok(results)
-        }
-        ModelKind::PixaiTagger => Err(ApiError::internal(
-            "tagger requests do not support text batching",
-        )),
-    }
-}
-
-fn compute_text_batch_with_fallback(
-    models: &ModelSet,
-    model_kind: ModelKind,
-    requests: &[ParsedRequest],
-) -> Vec<std::result::Result<ComputedEmbeddings, ApiError>> {
-    match compute_text_batch(models, model_kind, requests) {
-        Ok(results) => results.into_iter().map(Ok).collect(),
-        Err(_) => requests
-            .iter()
-            .map(|req| {
-                compute_text_batch(models, model_kind, std::slice::from_ref(req))
-                    .map(|mut r| r.pop().expect("single request"))
-            })
-            .collect(),
     }
 }
 
@@ -2110,14 +2533,44 @@ fn estimate_post_downscale_bytes(
     let max_mel_frames =
         ((max_audio_seconds.max(0.1) as f64 * 16_000.0) / 160.0).ceil() as usize + 2;
     let per_audio_max = max_mel_frames * 128 * std::mem::size_of::<f32>() + max_mel_frames + 64;
-    (req.text_bytes()
-        + req.image_count().saturating_mul(per_image_max)
-        + req.audio_count().saturating_mul(per_audio_max))
-    .max(BYTE_PERMIT_UNIT)
+    req.text_bytes()
+        .saturating_add(req.image_count().saturating_mul(per_image_max))
+        .saturating_add(req.audio_count().saturating_mul(per_audio_max))
+        .max(BYTE_PERMIT_UNIT)
 }
 
-async fn acquire_queue_ticket(
+async fn acquire_depth_permit(
     state: &AppState,
+    deadline: Option<Instant>,
+) -> std::result::Result<OwnedSemaphorePermit, ApiError> {
+    if state.queue_wait_ms == 0 {
+        return state
+            .queue_depth_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::overloaded("inference queue depth limit reached; retry shortly")
+            });
+    }
+    let mut wait_dur = Duration::from_millis(state.queue_wait_ms);
+    if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ApiError::gateway_timeout(
+                "request timed out waiting for queue slot",
+            ));
+        }
+        wait_dur = wait_dur.min(rem);
+    }
+    tokio::time::timeout(wait_dur, state.queue_depth_sem.clone().acquire_owned())
+        .await
+        .map_err(|_| ApiError::overloaded("inference queue depth limit reached; retry shortly"))?
+        .map_err(|_| ApiError::gateway_timeout("server drain timeout expired"))
+}
+
+async fn acquire_queue_ticket_with_depth(
+    state: &AppState,
+    depth_permit: OwnedSemaphorePermit,
     est_bytes: usize,
     deadline: Option<Instant>,
 ) -> std::result::Result<QueueTicket, ApiError> {
@@ -2132,13 +2585,6 @@ async fn acquire_queue_ticket(
     }
     let byte_units = bytes_to_permits(est_bytes);
     if state.queue_wait_ms == 0 {
-        let depth_permit = state
-            .queue_depth_sem
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                ApiError::overloaded("inference queue depth limit reached; retry shortly")
-            })?;
         let byte_permit = state
             .queue_bytes_sem
             .clone()
@@ -2159,27 +2605,18 @@ async fn acquire_queue_ticket(
         let rem = dl.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(ApiError::gateway_timeout(
-                "request timed out waiting for queue slot",
+                "request timed out waiting for queue memory budget",
             ));
         }
         wait_dur = wait_dur.min(rem);
     }
-    let start = Instant::now();
-    let depth_permit =
-        tokio::time::timeout(wait_dur, state.queue_depth_sem.clone().acquire_owned())
-            .await
-            .map_err(|_| {
-                ApiError::overloaded("inference queue depth limit reached; retry shortly")
-            })?
-            .map_err(|_| ApiError::draining())?;
-    let rem_wait = wait_dur.saturating_sub(start.elapsed());
     let byte_permit = tokio::time::timeout(
-        rem_wait,
+        wait_dur,
         state.queue_bytes_sem.clone().acquire_many_owned(byte_units),
     )
     .await
     .map_err(|_| ApiError::overloaded("inference queue memory budget reached; retry shortly"))?
-    .map_err(|_| ApiError::draining())?;
+    .map_err(|_| ApiError::gateway_timeout("server drain timeout expired"))?;
 
     Ok(QueueTicket::new(
         depth_permit,
@@ -2189,11 +2626,314 @@ async fn acquire_queue_ticket(
     ))
 }
 
-/// Stage 1: Decode each image or audio clip under `decode_buffer_sem` on the isolated `decode_pool`,
-/// immediately convert images to model target `u8` resolution and audio to `[T_mel, 128]` Log-Mel + mask,
-/// and drop all compressed and transient full-resolution/PCM buffers before enqueueing.
-async fn decode_and_preprocess_request_media(
+/// Stage 0 (`SRV-04`, `SRV-07`, `SRV-14`):
+/// - Starts request timer, `X-Request-Id`, `InFlightGuard`, and `deadline` BEFORE reading the body.
+/// - Rejects `Content-Length > max_body_bytes` immediately with JSON HTTP 413.
+/// - Acquires the Stage-0 queue-depth slot before buffering the body (preventing 200 MiB buffering on 429).
+/// - Streams body frames under `max_body_bytes`, `ingress_bytes_sem`, `deadline`, and idle read timeout.
+struct AdmittedJsonBody {
+    audit: RequestAuditGuard,
+    _in_flight: InFlightGuard,
+    deadline: Option<Instant>,
+    depth_permit: OwnedSemaphorePermit,
+    ingress_permit: OwnedSemaphorePermit,
+    value: Value,
+}
+
+const MAX_REJECT_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+const REJECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Discard up to 16 MiB (within 500 ms) of unread HTTP/1.1 request body frames without heap accumulation
+/// before returning an early 429/503/413 response, preventing client-side `EPIPE` during `sendall()` while
+/// still cutting huge (>16 MiB) or stalled uploads immediately.
+async fn drain_body_for_clean_reject(
+    body: &mut axum::body::Body,
+    content_length_hint: Option<usize>,
+) {
+    if content_length_hint.is_some_and(|cl| cl > MAX_REJECT_DRAIN_BYTES) {
+        return;
+    }
+    let mut discarded = 0usize;
+    let _ = tokio::time::timeout(REJECT_DRAIN_TIMEOUT, async {
+        while let Some(Ok(frame)) =
+            std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+        {
+            if let Ok(chunk) = frame.into_data() {
+                discarded = discarded.saturating_add(chunk.len());
+                if discarded > MAX_REJECT_DRAIN_BYTES {
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+}
+
+async fn admit_and_read_json_body(
+    state: &Arc<AppState>,
+    request: Request,
+) -> std::result::Result<AdmittedJsonBody, Response> {
+    let started_at = Instant::now();
+    let (parts, mut body) = request.into_parts();
+    let req_id = sanitize_client_request_id(&parts.headers).unwrap_or_else(|| {
+        let seq = state.metrics.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("r{seq:06}")
+    });
+    let audit = RequestAuditGuard::new(state.clone(), req_id, started_at);
+    let in_flight = InFlightGuard::enter(state.clone());
+    let deadline = (state.request_timeout_ms > 0)
+        .then(|| started_at + Duration::from_millis(state.request_timeout_ms));
+
+    let content_length_hint = if let Some(raw_cl) = parts.headers.get(header::CONTENT_LENGTH) {
+        let Ok(s) = raw_cl.to_str() else {
+            return Err(audit.finish_counted_error(ApiError::bad_request(
+                "invalid Content-Length header",
+                None,
+            )));
+        };
+        let Ok(cl) = s.trim().parse::<usize>() else {
+            return Err(audit.finish_counted_error(ApiError::bad_request(
+                "invalid Content-Length header",
+                None,
+            )));
+        };
+        if cl > state.max_body_bytes {
+            drain_body_for_clean_reject(&mut body, Some(cl)).await;
+            return Err(audit.finish_counted_error(ApiError::payload_too_large(
+                format!(
+                    "request body ({cl} bytes) exceeds server limit ({})",
+                    state.max_body_bytes
+                ),
+                None,
+            )));
+        }
+        Some(cl)
+    } else {
+        None
+    };
+
+    let depth_permit = match acquire_depth_permit(state, deadline).await {
+        Ok(p) => p,
+        Err(err) => {
+            drain_body_for_clean_reject(&mut body, content_length_hint).await;
+            return Err(audit.finish_counted_error(err));
+        }
+    };
+
+    let initial_ingress_bytes = content_length_hint
+        .unwrap_or(BYTE_PERMIT_UNIT)
+        .clamp(BYTE_PERMIT_UNIT, state.max_body_bytes);
+    let mut tracked_ingress_units = bytes_to_permits(initial_ingress_bytes);
+    let mut ingress_permit =
+        match acquire_ingress_permits(state, tracked_ingress_units, deadline).await {
+            Ok(p) => p,
+            Err(err) => {
+                drain_body_for_clean_reject(&mut body, content_length_hint).await;
+                return Err(audit.finish_counted_error(err));
+            }
+        };
+
+    let init_cap = content_length_hint.unwrap_or(4096).min(1024 * 1024);
+    let mut buf = Vec::with_capacity(init_cap);
+
+    loop {
+        let step_wait = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(audit.finish_counted_error(ApiError::gateway_timeout(
+                        "request timed out while reading request body",
+                    )));
+                }
+                rem.min(BODY_READ_IDLE_TIMEOUT)
+            }
+            None => BODY_READ_IDLE_TIMEOUT,
+        };
+
+        let next_frame = tokio::time::timeout(
+            step_wait,
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)),
+        )
+        .await;
+
+        let frame_opt = match next_frame {
+            Ok(opt) => opt,
+            Err(_) => {
+                return Err(audit.finish_counted_error(ApiError::gateway_timeout(
+                    "request timed out while reading request body",
+                )));
+            }
+        };
+        let Some(frame_res) = frame_opt else {
+            break;
+        };
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(err) => {
+                return Err(audit.finish_counted_error(ApiError::bad_request(
+                    format!("failed to read request body: {err}"),
+                    None,
+                )));
+            }
+        };
+        if let Ok(chunk) = frame.into_data() {
+            let new_len = buf.len().saturating_add(chunk.len());
+            if new_len > state.max_body_bytes {
+                drop(buf);
+                drain_body_for_clean_reject(&mut body, Some(new_len)).await;
+                return Err(audit.finish_counted_error(ApiError::payload_too_large(
+                    format!(
+                        "request body exceeds server limit ({} bytes)",
+                        state.max_body_bytes
+                    ),
+                    None,
+                )));
+            }
+            let needed_units = bytes_to_permits(new_len.max(BYTE_PERMIT_UNIT));
+            if needed_units > tracked_ingress_units {
+                let delta = needed_units - tracked_ingress_units;
+                let extra = match acquire_ingress_permits(state, delta, deadline).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        drop(buf);
+                        drain_body_for_clean_reject(&mut body, Some(new_len)).await;
+                        return Err(audit.finish_counted_error(err));
+                    }
+                };
+                ingress_permit.merge(extra);
+                tracked_ingress_units = needed_units;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+
+    let value: Value = match serde_json::from_slice(&buf) {
+        Ok(v) => v,
+        Err(error) => {
+            return Err(audit.finish_counted_error(ApiError::bad_request(
+                format!("invalid JSON body: {error}"),
+                None,
+            )));
+        }
+    };
+    drop(buf);
+
+    Ok(AdmittedJsonBody {
+        audit,
+        _in_flight: in_flight,
+        deadline,
+        depth_permit,
+        ingress_permit,
+        value,
+    })
+}
+
+async fn acquire_ingress_permits(
     state: &AppState,
+    units: u32,
+    deadline: Option<Instant>,
+) -> std::result::Result<OwnedSemaphorePermit, ApiError> {
+    let fut = state.ingress_bytes_sem.clone().acquire_many_owned(units);
+    let wait_dur = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(ApiError::gateway_timeout(
+                    "request timed out waiting for ingress buffer",
+                ));
+            }
+            rem
+        }
+        None => BODY_READ_IDLE_TIMEOUT,
+    };
+    tokio::time::timeout(wait_dur, fut)
+        .await
+        .map_err(|_| {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                ApiError::gateway_timeout("request timed out waiting for ingress buffer")
+            } else {
+                ApiError::overloaded("server ingress memory budget reached; retry shortly")
+            }
+        })?
+        .map_err(|_| ApiError::gateway_timeout("server drain timeout expired"))
+}
+
+async fn acquire_decode_buffer_guard(
+    state: &AppState,
+    est_decode_bytes: usize,
+    item_label: &str,
+    deadline: Option<Instant>,
+) -> std::result::Result<DecodeBufferGuard, ApiError> {
+    let est_decode_bytes = est_decode_bytes.max(BYTE_PERMIT_UNIT);
+    if est_decode_bytes > state.max_decode_buffer_bytes {
+        return Err(ApiError::payload_too_large(
+            format!(
+                "{item_label} transient decode footprint ({est_decode_bytes} bytes) exceeds decode buffer limit ({})",
+                state.max_decode_buffer_bytes
+            ),
+            Some("input"),
+        ));
+    }
+    let permit_units = bytes_to_permits(est_decode_bytes);
+    let permit_fut = state
+        .decode_buffer_sem
+        .clone()
+        .acquire_many_owned(permit_units);
+    let decode_permit = if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ApiError::gateway_timeout(
+                "request timed out waiting for decode buffer",
+            ));
+        }
+        tokio::time::timeout(rem, permit_fut)
+            .await
+            .map_err(|_| ApiError::gateway_timeout("request timed out waiting for decode buffer"))?
+            .map_err(|_| ApiError::gateway_timeout("server drain timeout expired"))?
+    } else {
+        permit_fut
+            .await
+            .map_err(|_| ApiError::gateway_timeout("server drain timeout expired"))?
+    };
+    Ok(DecodeBufferGuard::new(
+        decode_permit,
+        state.metrics.clone(),
+        est_decode_bytes,
+    ))
+}
+
+/// Unified Stage-1 image decode footprint estimation across `/v1/embeddings` and `/v1/tag` (`SRV-05`).
+fn inspect_and_estimate_image_decode(
+    encoded: &[u8],
+    policy: AlphaPolicy,
+    target_out_bytes: usize,
+    max_pixels: usize,
+    item_label: &str,
+) -> std::result::Result<usize, ApiError> {
+    let (width, height, bpp) = peek_image_decode_info(encoded, policy).map_err(|err| {
+        ApiError::bad_request(format!("{item_label} header failed: {err}"), Some("input"))
+    })?;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| ApiError::payload_too_large("image dimensions overflow", Some("input")))?;
+    if pixels > max_pixels {
+        return Err(ApiError::payload_too_large(
+            format!("{item_label} has {pixels} pixels, exceeding server limit {max_pixels}"),
+            Some("input"),
+        ));
+    }
+    Ok(pixels
+        .saturating_mul(bpp)
+        .saturating_add(target_out_bytes)
+        .max(encoded.len().saturating_mul(2))
+        .max(BYTE_PERMIT_UNIT))
+}
+
+/// Stage 1 (`/v1/embeddings`): Decode all images and audio clips of a request in parallel across
+/// `decode_pool` under `decode_buffer_sem` (`SRV-01`, `SRV-05`, `SRV-11`), immediately downscaling
+/// images and extracting Log-Mel spectrograms before dropping encoded payloads.
+async fn decode_and_preprocess_request_media(
+    state: &Arc<AppState>,
     request: &mut ParsedRequest,
     deadline: Option<Instant>,
 ) -> std::result::Result<(), ApiError> {
@@ -2237,6 +2977,13 @@ async fn decode_and_preprocess_request_media(
     let siglip_seq_len = state.siglip_seq_len;
     let max_pixels = state.max_image_pixels;
     let max_audio_seconds = state.max_audio_seconds;
+    let target_img_bytes = match model_kind {
+        ModelKind::Siglip2 => siglip_seq_len * SIGLIP_PATCH * SIGLIP_PATCH * 3,
+        ModelKind::EmbeddingGemma2 => {
+            max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING * GEMMA_PATCH * GEMMA_PATCH * 3
+        }
+        ModelKind::PixaiTagger => 0,
+    };
     let audio_frontend = state
         .models
         .gemma
@@ -2245,124 +2992,59 @@ async fn decode_and_preprocess_request_media(
         .map(|m| m.audio.config().frontend_config())
         .unwrap_or_else(AudioFrontendConfig::default);
 
+    enum MediaJob {
+        Image {
+            sample_idx: usize,
+            part_idx: usize,
+            raw_bytes: Vec<u8>,
+            est_decode_bytes: usize,
+        },
+        Audio {
+            sample_idx: usize,
+            part_idx: usize,
+            raw_bytes: Vec<u8>,
+            hint: Option<String>,
+            est_decode_bytes: usize,
+        },
+    }
+
+    enum DecodedMedia {
+        Image {
+            sample_idx: usize,
+            part_idx: usize,
+            downscaled: RgbImage,
+        },
+        Audio {
+            sample_idx: usize,
+            part_idx: usize,
+            prep: GemmaPreprocessedAudio,
+        },
+    }
+
+    let mut jobs = Vec::new();
     for (sample_idx, sample) in request.samples.iter_mut().enumerate() {
-        for part in &mut sample.parts {
+        for (part_idx, part) in sample.parts.iter_mut().enumerate() {
             match part {
                 InputPart::Image(encoded_ref) => {
-                    if let Some(dl) = deadline
-                        && Instant::now() >= dl
-                    {
-                        return Err(ApiError::gateway_timeout(
-                            "request timed out during image decoding",
-                        ));
-                    }
-                    let (width, height) = peek_image_dimensions(encoded_ref).map_err(|err| {
-                        ApiError::bad_request(
-                            format!("sample {sample_idx} image header failed: {err}"),
-                            Some("input"),
-                        )
-                    })?;
-                    let pixels = width.checked_mul(height).ok_or_else(|| {
-                        ApiError::payload_too_large("image dimensions overflow", Some("input"))
-                    })?;
-                    if pixels > max_pixels {
-                        return Err(ApiError::payload_too_large(
-                            format!(
-                                "sample {sample_idx} image has {pixels} pixels, exceeding server limit {max_pixels}"
-                            ),
-                            Some("input"),
-                        ));
-                    }
-                    let est_decode_bytes = pixels
-                        .saturating_mul(6)
-                        .max(encoded_ref.len().saturating_mul(2))
-                        .max(BYTE_PERMIT_UNIT);
-                    if est_decode_bytes > state.max_decode_buffer_bytes {
-                        return Err(ApiError::payload_too_large(
-                            format!(
-                                "sample {sample_idx} transient decode footprint ({est_decode_bytes} bytes) exceeds decode buffer limit ({})",
-                                state.max_decode_buffer_bytes
-                            ),
-                            Some("input"),
-                        ));
-                    }
-
-                    let permit_units = bytes_to_permits(est_decode_bytes);
-                    let permit_fut = state
-                        .decode_buffer_sem
-                        .clone()
-                        .acquire_many_owned(permit_units);
-                    let decode_permit = if let Some(dl) = deadline {
-                        let rem = dl.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            return Err(ApiError::gateway_timeout(
-                                "request timed out waiting for decode buffer",
-                            ));
-                        }
-                        tokio::time::timeout(rem, permit_fut)
-                            .await
-                            .map_err(|_| {
-                                ApiError::gateway_timeout(
-                                    "request timed out waiting for decode buffer",
-                                )
-                            })?
-                            .map_err(|_| ApiError::draining())?
-                    } else {
-                        permit_fut.await.map_err(|_| ApiError::draining())?
-                    };
-
-                    let guard = DecodeBufferGuard::new(
-                        decode_permit,
-                        state.metrics.clone(),
+                    let label = format!("sample {sample_idx} image");
+                    let est_decode_bytes = inspect_and_estimate_image_decode(
+                        encoded_ref,
+                        AlphaPolicy::CompositeGrey128,
+                        target_img_bytes,
+                        max_pixels,
+                        &label,
+                    )?;
+                    jobs.push(MediaJob::Image {
+                        sample_idx,
+                        part_idx,
+                        raw_bytes: std::mem::take(encoded_ref),
                         est_decode_bytes,
-                    );
-                    let raw_bytes = std::mem::take(encoded_ref);
-                    let (tx, rx) = oneshot::channel();
-                    state.decode_pool.spawn(move || {
-                        // Keep `guard` inside the decode thread closure so physical decode RAM stays
-                        // accounted for even if the HTTP client disconnects mid-decode!
-                        let _guard = guard;
-                        let res = decode_image(&raw_bytes, max_pixels).and_then(|full_rgb| {
-                            drop(raw_bytes);
-                            match model_kind {
-                                ModelKind::EmbeddingGemma2 => {
-                                    downscale_gemma_image(&full_rgb, max_soft_tokens)
-                                }
-                                ModelKind::Siglip2 => {
-                                    downscale_siglip_image(&full_rgb, siglip_seq_len)
-                                }
-                                ModelKind::PixaiTagger => unreachable!(),
-                            }
-                        });
-                        let _ = tx.send(res);
                     });
-
-                    let downscaled = rx
-                        .await
-                        .map_err(|_| ApiError::internal("image decode worker dropped result"))?
-                        .map_err(|err| {
-                            ApiError::bad_request(
-                                format!("sample {sample_idx} image decode/downscale failed: {err}"),
-                                Some("input"),
-                            )
-                        })?;
-                    state
-                        .metrics
-                        .images_downscaled
-                        .fetch_add(1, Ordering::Relaxed);
-                    *part = InputPart::DownscaledImage(downscaled);
                 }
                 InputPart::Audio {
                     bytes: encoded_ref,
                     format_hint,
                 } => {
-                    if let Some(dl) = deadline
-                        && Instant::now() >= dl
-                    {
-                        return Err(ApiError::gateway_timeout(
-                            "request timed out during audio decoding",
-                        ));
-                    }
                     let pcm_cap_bytes =
                         ((max_audio_seconds.max(1.0) as f64) * 48_000.0 * 8.0) as usize;
                     let est_decode_bytes = encoded_ref
@@ -2379,70 +3061,13 @@ async fn decode_and_preprocess_request_media(
                             Some("input"),
                         ));
                     }
-
-                    let permit_units = bytes_to_permits(est_decode_bytes);
-                    let permit_fut = state
-                        .decode_buffer_sem
-                        .clone()
-                        .acquire_many_owned(permit_units);
-                    let decode_permit = if let Some(dl) = deadline {
-                        let rem = dl.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            return Err(ApiError::gateway_timeout(
-                                "request timed out waiting for decode buffer",
-                            ));
-                        }
-                        tokio::time::timeout(rem, permit_fut)
-                            .await
-                            .map_err(|_| {
-                                ApiError::gateway_timeout(
-                                    "request timed out waiting for decode buffer",
-                                )
-                            })?
-                            .map_err(|_| ApiError::draining())?
-                    } else {
-                        permit_fut.await.map_err(|_| ApiError::draining())?
-                    };
-
-                    let guard = DecodeBufferGuard::new(
-                        decode_permit,
-                        state.metrics.clone(),
+                    jobs.push(MediaJob::Audio {
+                        sample_idx,
+                        part_idx,
+                        raw_bytes: std::mem::take(encoded_ref),
+                        hint: format_hint.take(),
                         est_decode_bytes,
-                    );
-                    let raw_bytes = std::mem::take(encoded_ref);
-                    let hint = format_hint.take();
-                    let fe_cfg = audio_frontend;
-                    let (tx, rx) = oneshot::channel();
-                    state.decode_pool.spawn(move || {
-                        let _guard = guard;
-                        let res = preprocess_gemma_audio_owned(
-                            raw_bytes,
-                            hint.as_deref(),
-                            max_audio_seconds,
-                            true,
-                            &fe_cfg,
-                        );
-                        let _ = tx.send(res);
                     });
-
-                    let prep = rx
-                        .await
-                        .map_err(|_| ApiError::internal("audio decode worker dropped result"))?
-                        .map_err(|err| match err {
-                            AudioDecodeError::TooLong { .. } => ApiError::payload_too_large(
-                                format!("sample {sample_idx} {err}"),
-                                Some("input"),
-                            ),
-                            AudioDecodeError::Invalid(_) => ApiError::bad_request(
-                                format!("sample {sample_idx} audio decode failed: {err}"),
-                                Some("input"),
-                            ),
-                        })?;
-                    state
-                        .metrics
-                        .audios_preprocessed
-                        .fetch_add(1, Ordering::Relaxed);
-                    *part = InputPart::PreprocessedAudio(prep);
                 }
                 InputPart::Text(_)
                 | InputPart::DownscaledImage(_)
@@ -2450,6 +3075,218 @@ async fn decode_and_preprocess_request_media(
             }
         }
     }
+
+    let mut tasks = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let st = state.clone();
+        tasks.push(tokio::spawn(async move {
+            match job {
+                MediaJob::Image {
+                    sample_idx,
+                    part_idx,
+                    raw_bytes,
+                    est_decode_bytes,
+                } => {
+                    let label = format!("sample {sample_idx} image");
+                    let guard =
+                        acquire_decode_buffer_guard(&st, est_decode_bytes, &label, deadline)
+                            .await?;
+                    let (tx, rx) = oneshot::channel();
+                    st.decode_pool.spawn(move || {
+                        let _guard = guard;
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            decode_image_with_policy(
+                                &raw_bytes,
+                                max_pixels,
+                                AlphaPolicy::CompositeGrey128,
+                            )
+                            .and_then(|dec| {
+                                    drop(raw_bytes);
+                                    match model_kind {
+                                        ModelKind::EmbeddingGemma2 => {
+                                            downscale_gemma_image(&dec.image, max_soft_tokens)
+                                        }
+                                        ModelKind::Siglip2 => {
+                                            downscale_siglip_image(&dec.image, siglip_seq_len)
+                                        }
+                                        ModelKind::PixaiTagger => unreachable!(),
+                                    }
+                                })
+                        }));
+                        let res = match outcome {
+                            Ok(Ok(img)) => Ok(img),
+                            Ok(Err(err)) => Err(match err.kind() {
+                                ErrorKind::TooLarge => ApiError::payload_too_large(
+                                    format!(
+                                        "sample {sample_idx} image decode/downscale failed: {err}"
+                                    ),
+                                    Some("input"),
+                                ),
+                                _ => ApiError::bad_request(
+                                    format!(
+                                        "sample {sample_idx} image decode/downscale failed: {err}"
+                                    ),
+                                    Some("input"),
+                                ),
+                            }),
+                            Err(payload) => Err(ApiError::bad_request(
+                                format!(
+                                    "sample {sample_idx} image decoder panicked: {}",
+                                    panic_payload_message(payload)
+                                ),
+                                Some("input"),
+                            )),
+                        };
+                        let _ = tx.send(res);
+                    });
+                    let downscaled = rx
+                        .await
+                        .map_err(|_| ApiError::internal("image decode worker dropped result"))??;
+                    st.metrics.images_downscaled.fetch_add(1, Ordering::Relaxed);
+                    Ok::<DecodedMedia, ApiError>(DecodedMedia::Image {
+                        sample_idx,
+                        part_idx,
+                        downscaled,
+                    })
+                }
+                MediaJob::Audio {
+                    sample_idx,
+                    part_idx,
+                    raw_bytes,
+                    hint,
+                    est_decode_bytes,
+                } => {
+                    let label = format!("sample {sample_idx} audio");
+                    let guard =
+                        acquire_decode_buffer_guard(&st, est_decode_bytes, &label, deadline)
+                            .await?;
+                    let fe_cfg = audio_frontend;
+                    let (tx, rx) = oneshot::channel();
+                    st.decode_pool.spawn(move || {
+                        let _guard = guard;
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            preprocess_gemma_audio_owned(
+                                raw_bytes,
+                                hint.as_deref(),
+                                max_audio_seconds,
+                                true,
+                                &fe_cfg,
+                            )
+                        }));
+                        let res = match outcome {
+                            Ok(Ok(prep)) => Ok(prep),
+                            Ok(Err(AudioDecodeError::TooLong {
+                                seconds,
+                                max_seconds,
+                            })) => Err(ApiError::payload_too_large(
+                                format!(
+                                    "sample {sample_idx} audio duration ({seconds:.2}s) exceeds server limit ({max_seconds:.2}s)"
+                                ),
+                                Some("input"),
+                            )),
+                            Ok(Err(AudioDecodeError::Invalid(msg))) => Err(ApiError::bad_request(
+                                format!("sample {sample_idx} audio decode failed: {msg}"),
+                                Some("input"),
+                            )),
+                            Err(payload) => Err(ApiError::bad_request(
+                                format!(
+                                    "sample {sample_idx} audio decoder panicked: {}",
+                                    panic_payload_message(payload)
+                                ),
+                                Some("input"),
+                            )),
+                        };
+                        let _ = tx.send(res);
+                    });
+                    let prep = rx
+                        .await
+                        .map_err(|_| ApiError::internal("audio decode worker dropped result"))??;
+                    st.metrics
+                        .audios_preprocessed
+                        .fetch_add(1, Ordering::Relaxed);
+                    Ok(DecodedMedia::Audio {
+                        sample_idx,
+                        part_idx,
+                        prep,
+                    })
+                }
+            }
+        }));
+    }
+
+    let mut first_err: Option<ApiError> = None;
+    let mut decoded_items = Vec::with_capacity(tasks.len());
+    for handle in tasks {
+        if first_err.is_some() {
+            handle.abort();
+            continue;
+        }
+        match handle.await {
+            Ok(Ok(item)) => decoded_items.push(item),
+            Ok(Err(err)) => first_err = Some(err),
+            Err(join_err) => {
+                first_err = Some(ApiError::internal(format!(
+                    "media decode task failed: {join_err}"
+                )));
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    for item in decoded_items {
+        match item {
+            DecodedMedia::Image {
+                sample_idx,
+                part_idx,
+                downscaled,
+            } => {
+                request.samples[sample_idx].parts[part_idx] =
+                    InputPart::DownscaledImage(downscaled);
+            }
+            DecodedMedia::Audio {
+                sample_idx,
+                part_idx,
+                prep,
+            } => {
+                request.samples[sample_idx].parts[part_idx] = InputPart::PreprocessedAudio(prep);
+            }
+        }
+    }
+
+    // Verify exact post-downscale EmbeddingGemma 2 media token counts against context length
+    // BEFORE enqueueing to Stage 2 (`SRV-17`).
+    if model_kind == ModelKind::EmbeddingGemma2
+        && let Some(gemma) = &state.models.gemma
+    {
+        let max_length = gemma.text.config().max_length;
+        for (sample_idx, sample) in request.samples.iter().enumerate() {
+            let mut media_tokens = 0usize;
+            for part in &sample.parts {
+                match part {
+                    InputPart::DownscaledImage(img) => {
+                        let valid_patches = (img.height / GEMMA_PATCH) * (img.width / GEMMA_PATCH);
+                        let num_soft = valid_patches / (GEMMA_POOLING * GEMMA_POOLING);
+                        media_tokens = media_tokens.saturating_add(num_soft + 2);
+                    }
+                    InputPart::PreprocessedAudio(aud) => {
+                        media_tokens = media_tokens.saturating_add(aud.num_soft_tokens + 2);
+                    }
+                    _ => {}
+                }
+            }
+            if media_tokens > max_length {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "sample {sample_idx} media expands to at least {media_tokens} tokens, exceeding EmbeddingGemma 2 context limit {max_length}"
+                    ),
+                    Some("input"),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2463,7 +3300,7 @@ struct RequestAuditGuard {
     images: usize,
     audios: usize,
     decode_ms: f64,
-    cancelled_flag: Arc<AtomicBool>,
+    abandoned_flag: Arc<AtomicBool>,
     finished: bool,
 }
 
@@ -2479,7 +3316,7 @@ impl RequestAuditGuard {
             images: 0,
             audios: 0,
             decode_ms: 0.0,
-            cancelled_flag: Arc::new(AtomicBool::new(false)),
+            abandoned_flag: Arc::new(AtomicBool::new(false)),
             finished: false,
         }
     }
@@ -2500,8 +3337,14 @@ impl RequestAuditGuard {
         self.audios = 0;
     }
 
+    fn finish_counted_error(self, err: ApiError) -> Response {
+        self.state.metrics.record_error_status(err.status);
+        self.finish_error(err)
+    }
+
     fn finish_error(mut self, err: ApiError) -> Response {
         self.finished = true;
+        self.abandoned_flag.store(true, Ordering::Release);
         let status = err.status.as_u16();
         let code = err.code.as_deref().unwrap_or(err.error_type);
         let msg = err.message.clone();
@@ -2522,7 +3365,7 @@ impl RequestAuditGuard {
                 total_ms,
                 decode_ms,
                 code,
-                msg = %msg,
+                msg = ?msg,
             );
         } else {
             warn!(
@@ -2537,7 +3380,7 @@ impl RequestAuditGuard {
                 total_ms,
                 decode_ms,
                 code,
-                msg = %msg,
+                msg = ?msg,
             );
         }
         let mut resp = err.into_response();
@@ -2711,182 +3554,64 @@ impl RequestAuditGuard {
 impl Drop for RequestAuditGuard {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.state.metrics.record_cancel_once(&self.cancelled_flag);
+            self.abandoned_flag.store(true, Ordering::Release);
             let total_ms = round2(self.started_at.elapsed().as_secs_f64() * 1000.0);
             let decode_ms = round2(self.decode_ms);
-            warn!(
-                event = "request",
-                req = %self.req_id,
-                status = 499u16,
-                model = self.model.map_or("unknown", ModelKind::short_name),
-                kind = self.kind.map_or("unknown", RequestKind::as_str),
-                samples = self.samples,
-                images = self.images,
-                audios = self.audios,
-                total_ms,
-                decode_ms,
-                code = "client_cancelled",
-            );
+            if self.state.drain_cut.load(Ordering::Acquire) {
+                self.state
+                    .metrics
+                    .requests_timed_out
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    event = "request",
+                    req = %self.req_id,
+                    status = 504u16,
+                    model = self.model.map_or("unknown", ModelKind::short_name),
+                    kind = self.kind.map_or("unknown", RequestKind::as_str),
+                    samples = self.samples,
+                    images = self.images,
+                    audios = self.audios,
+                    total_ms,
+                    decode_ms,
+                    code = "server_drain_timeout",
+                );
+            } else {
+                self.state
+                    .metrics
+                    .requests_cancelled
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    event = "request",
+                    req = %self.req_id,
+                    status = 499u16,
+                    model = self.model.map_or("unknown", ModelKind::short_name),
+                    kind = self.kind.map_or("unknown", RequestKind::as_str),
+                    samples = self.samples,
+                    images = self.images,
+                    audios = self.audios,
+                    total_ms,
+                    decode_ms,
+                    code = "client_cancelled",
+                );
+            }
         }
     }
 }
 
-async fn embeddings(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let started_at = Instant::now();
-    let req_id = sanitize_client_request_id(&headers).unwrap_or_else(|| {
-        let seq = state.metrics.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("r{seq:06}")
-    });
-    let mut audit = RequestAuditGuard::new(state.clone(), req_id, started_at);
-
-    if state.draining.load(Ordering::Acquire) {
-        state
-            .metrics
-            .requests_draining
-            .fetch_add(1, Ordering::Relaxed);
-        return audit.finish_error(ApiError::draining());
-    }
-    let _in_flight = InFlightGuard::enter(state.clone());
-    let deadline = (state.request_timeout_ms > 0)
-        .then(|| started_at + Duration::from_millis(state.request_timeout_ms));
-
-    let value: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(error) => {
-            state
-                .metrics
-                .requests_bad_request
-                .fetch_add(1, Ordering::Relaxed);
-            return audit.finish_error(ApiError::bad_request(
-                format!("invalid JSON body: {error}"),
-                None,
-            ));
-        }
-    };
-    drop(body);
-
-    let loaded_models = state.models.loaded_embedding_model_ids();
-    let mut request = match parse_embeddings_request(
-        value,
-        &loaded_models,
-        state.max_samples_per_request,
-        state.max_body_bytes,
-    ) {
-        Ok(r) => r,
-        Err(error) => {
-            state
-                .metrics
-                .requests_bad_request
-                .fetch_add(1, Ordering::Relaxed);
-            return audit.finish_error(error);
-        }
-    };
-    audit.set_parsed(&request);
-
-    // Stage 0: Reserve queue depth + post-downscale byte permits before spending decode CPU.
-    let est_queued_bytes =
-        estimate_post_downscale_bytes(&request, state.siglip_seq_len, state.max_audio_seconds);
-    let ticket = match acquire_queue_ticket(&state, est_queued_bytes, deadline).await {
-        Ok(t) => t,
-        Err(error) => {
-            match error.status {
-                StatusCode::TOO_MANY_REQUESTS => {
-                    state
-                        .metrics
-                        .requests_overloaded
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                StatusCode::GATEWAY_TIMEOUT => {
-                    state
-                        .metrics
-                        .requests_timed_out
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                StatusCode::SERVICE_UNAVAILABLE => {
-                    state
-                        .metrics
-                        .requests_draining
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {
-                    state
-                        .metrics
-                        .requests_bad_request
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            return audit.finish_error(error);
-        }
-    };
-
-    // Stage 1: Bounded decode + immediate downscale/Log-Mel extraction.
-    let decode_started = Instant::now();
-    if let Err(error) = decode_and_preprocess_request_media(&state, &mut request, deadline).await {
-        audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-        match error.status {
-            StatusCode::GATEWAY_TIMEOUT => {
-                state
-                    .metrics
-                    .requests_timed_out
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            StatusCode::SERVICE_UNAVAILABLE => {
-                state
-                    .metrics
-                    .requests_draining
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                state
-                    .metrics
-                    .requests_bad_request
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        return audit.finish_error(error);
-    }
-    audit.decode_ms = if request.has_images() || request.has_audios() {
-        decode_started.elapsed().as_secs_f64() * 1000.0
-    } else {
-        0.0
-    };
-
-    // Stage 2: Enqueue compact request into fair lock-free-across-await WorkerGroup scheduler.
-    let text_only = text_only_strings(&request.samples).is_some();
-    let (response_tx, response_rx) = oneshot::channel();
-    if !state.work_queue.enqueue(
-        request.model,
-        text_only,
-        PendingRequest {
-            request,
-            enqueued_at: Instant::now(),
-            deadline,
-            cancelled_flag: audit.cancelled_flag.clone(),
-            _ticket: ticket,
-            response: response_tx,
-        },
-    ) {
-        state
-            .metrics
-            .requests_draining
-            .fetch_add(1, Ordering::Relaxed);
-        return audit.finish_error(ApiError::draining());
-    }
-
+async fn await_worker_response<T>(
+    audit: RequestAuditGuard,
+    deadline: Option<Instant>,
+    response_rx: oneshot::Receiver<std::result::Result<T, ApiError>>,
+    worker_label: &str,
+) -> std::result::Result<(RequestAuditGuard, T), Response> {
     let wait_res = if let Some(dl) = deadline {
         let rem = dl.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, response_rx).await {
             Ok(inner) => inner,
             Err(_) => {
-                state
-                    .metrics
-                    .requests_timed_out
-                    .fetch_add(1, Ordering::Relaxed);
-                return audit.finish_error(ApiError::gateway_timeout("request timed out"));
+                return Err(
+                    audit.finish_counted_error(ApiError::gateway_timeout("request timed out"))
+                );
             }
         }
     } else {
@@ -2894,45 +3619,161 @@ async fn embeddings(
     };
 
     match wait_res {
-        Ok(Ok(computed)) => audit.finish_ok(computed),
-        Ok(Err(error)) => {
-            match error.status {
-                StatusCode::GATEWAY_TIMEOUT => {
-                    state
-                        .metrics
-                        .requests_timed_out
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
-                    state
-                        .metrics
-                        .requests_bad_request
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {
-                    state
-                        .metrics
-                        .requests_internal_error
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+        Ok(Ok(computed)) => Ok((audit, computed)),
+        Ok(Err(error)) => Err(audit.finish_counted_error(error)),
+        Err(_) => Err(audit.finish_counted_error(ApiError::internal(format!(
+            "{worker_label} dropped the response"
+        )))),
+    }
+}
+
+async fn embeddings(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let AdmittedJsonBody {
+        mut audit,
+        _in_flight,
+        deadline,
+        depth_permit,
+        ingress_permit,
+        value,
+    } = match admit_and_read_json_body(&state, request).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let mut parsed =
+        match parse_embeddings_request(value, &state.models, state.max_samples_per_request) {
+            Ok(r) => r,
+            Err(error) => return audit.finish_counted_error(error),
+        };
+    audit.set_parsed(&parsed);
+
+    if let Some(texts) = text_only_strings(&parsed.samples) {
+        drop(ingress_permit);
+        let decode_started = Instant::now();
+        let models_cl = state.models.clone();
+        let model_kind = parsed.model;
+        let prompt_cl = parsed.prompt.clone();
+        let (tx, rx) = oneshot::channel();
+        state.decode_pool.spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokenize_and_validate_text_request(
+                    &models_cl,
+                    model_kind,
+                    texts,
+                    prompt_cl.as_deref(),
+                )
+            }));
+            let res = match outcome {
+                Ok(r) => r,
+                Err(payload) => Err(ApiError::internal(format!(
+                    "tokenizer worker panicked: {}",
+                    panic_payload_message(payload)
+                ))),
+            };
+            let _ = tx.send(res);
+        });
+        let payload = match rx.await {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => {
+                audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+                return audit.finish_counted_error(err);
             }
-            audit.finish_error(error)
+            Err(_) => {
+                return audit
+                    .finish_counted_error(ApiError::internal("tokenizer worker dropped result"));
+            }
+        };
+
+        let est_queued_bytes = payload.byte_footprint().max(BYTE_PERMIT_UNIT);
+        let ticket =
+            match acquire_queue_ticket_with_depth(&state, depth_permit, est_queued_bytes, deadline)
+                .await
+            {
+                Ok(t) => t,
+                Err(error) => return audit.finish_counted_error(error),
+            };
+
+        let sample_count = payload.sample_count();
+        let (response_tx, response_rx) = oneshot::channel();
+        if !state.work_queue.enqueue_text(PendingTextRequest {
+            model: parsed.model,
+            payload,
+            dimensions: parsed.dimensions,
+            encoding_format: parsed.encoding_format,
+            normalize: parsed.normalize,
+            next_idx: 0,
+            vectors: Vec::with_capacity(sample_count * parsed.dimensions),
+            prompt_tokens: 0,
+            compute_micros: 0,
+            first_queue_micros: None,
+            last_batch_samples: 0,
+            enqueued_at: Instant::now(),
+            deadline,
+            abandoned_flag: audit.abandoned_flag.clone(),
+            _ticket: ticket,
+            response: response_tx,
+        }) {
+            return audit
+                .finish_counted_error(ApiError::gateway_timeout("server drain timeout expired"));
         }
-        Err(_) => {
-            state
-                .metrics
-                .requests_internal_error
-                .fetch_add(1, Ordering::Relaxed);
-            audit.finish_error(ApiError::internal("inference worker dropped the response"))
-        }
+
+        return match await_worker_response(audit, deadline, response_rx, "inference worker").await {
+            Ok((audit, computed)) => audit.finish_ok(computed),
+            Err(resp) => resp,
+        };
+    }
+
+    // Reserve post-downscale queue memory budget before spending Stage-1 decode CPU.
+    let est_queued_bytes =
+        estimate_post_downscale_bytes(&parsed, state.siglip_seq_len, state.max_audio_seconds);
+    let ticket =
+        match acquire_queue_ticket_with_depth(&state, depth_permit, est_queued_bytes, deadline)
+            .await
+        {
+            Ok(t) => t,
+            Err(error) => return audit.finish_counted_error(error),
+        };
+
+    let decode_started = Instant::now();
+    if let Err(error) = decode_and_preprocess_request_media(&state, &mut parsed, deadline).await {
+        audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+        return audit.finish_counted_error(error);
+    }
+    audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+    // All encoded base64 payloads have now been replaced by compact downscaled u8 / Log-Mel buffers.
+    drop(ingress_permit);
+
+    let total_samples = parsed.samples.len();
+    let dims = parsed.dimensions;
+    let (response_tx, response_rx) = oneshot::channel();
+    if !state.work_queue.enqueue_heavy(PendingHeavyRequest {
+        request: parsed,
+        next_idx: 0,
+        large_sample: None,
+        all_vectors: Vec::with_capacity(total_samples * dims),
+        total_tokens: 0,
+        compute_micros: 0,
+        first_queue_micros: None,
+        enqueued_at: Instant::now(),
+        deadline,
+        abandoned_flag: audit.abandoned_flag.clone(),
+        _ticket: ticket,
+        response: response_tx,
+    }) {
+        return audit
+            .finish_counted_error(ApiError::gateway_timeout("server drain timeout expired"));
+    }
+
+    match await_worker_response(audit, deadline, response_rx, "inference worker").await {
+        Ok((audit, computed)) => audit.finish_ok(computed),
+        Err(resp) => resp,
     }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let draining = state.draining.load(Ordering::Acquire);
-    debug!(event = "probe", path = "/health", status = 200u16, draining);
+    debug!(event = "probe", path = "/health", status = 200u16);
     Json(json!({
-        "status": if draining { "draining" } else { "ok" },
+        "status": "ok",
         "models": state.models.loaded_model_ids(),
         "threads": state.total_threads,
         "worker_groups": state.worker_group_count,
@@ -2941,6 +3782,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "isa": active_isa().as_str(),
         "max_batch_size": state.max_batch_size,
         "batch_window_ms": state.batch_window_ms,
+        "max_body_bytes": state.max_body_bytes,
+        "max_samples_per_request": state.max_samples_per_request,
+        "max_image_pixels": state.max_image_pixels,
         "queue_depth": state.metrics.queued_requests.load(Ordering::Relaxed),
         "max_queue_depth": state.max_queue_depth,
         "queued_bytes": state.metrics.queued_bytes.load(Ordering::Relaxed),
@@ -2948,23 +3792,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "decode_bytes": state.metrics.decode_bytes.load(Ordering::Relaxed),
         "max_decode_buffer_bytes": state.max_decode_buffer_bytes,
         "in_flight_requests": state.metrics.in_flight_requests.load(Ordering::Relaxed),
+        "active_compute_jobs": state.metrics.active_compute_jobs.load(Ordering::Relaxed),
     }))
 }
 
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    if state.draining.load(Ordering::Acquire) {
-        debug!(
-            event = "probe",
-            path = "/readyz",
-            status = 503u16,
-            reason = "draining"
-        );
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "draining" })),
-        )
-            .into_response();
-    }
     if state.queue_depth_sem.available_permits() == 0 {
         debug!(
             event = "probe",
@@ -2986,8 +3818,7 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
     use std::fmt::Write as _;
     debug!(event = "probe", path = "/metrics", status = 200u16);
     let m = &state.metrics;
-    let draining = state.draining.load(Ordering::Acquire);
-    let ready = !draining && state.queue_depth_sem.available_permits() > 0;
+    let ready = state.queue_depth_sem.available_permits() > 0;
     let mut body = format!(
         "# TYPE picurate_cpu_up gauge\n\
          picurate_cpu_up 1\n\
@@ -3011,6 +3842,8 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
          picurate_cpu_decode_buffer_bytes {}\n\
          # TYPE picurate_cpu_in_flight_requests gauge\n\
          picurate_cpu_in_flight_requests {}\n\
+         # TYPE picurate_cpu_active_compute_jobs gauge\n\
+         picurate_cpu_active_compute_jobs {}\n\
          # TYPE picurate_cpu_images_downscaled_total counter\n\
          picurate_cpu_images_downscaled_total {}\n\
          # TYPE picurate_cpu_audios_preprocessed_total counter\n\
@@ -3019,7 +3852,6 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
          picurate_cpu_requests_total{{status=\"ok\"}} {}\n\
          picurate_cpu_requests_total{{status=\"bad_request\"}} {}\n\
          picurate_cpu_requests_total{{status=\"overloaded\"}} {}\n\
-         picurate_cpu_requests_total{{status=\"draining\"}} {}\n\
          picurate_cpu_requests_total{{status=\"timeout\"}} {}\n\
          picurate_cpu_requests_total{{status=\"cancelled\"}} {}\n\
          picurate_cpu_requests_total{{status=\"error\"}} {}\n",
@@ -3033,12 +3865,12 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
         m.queued_bytes.load(Ordering::Relaxed),
         m.decode_bytes.load(Ordering::Relaxed),
         m.in_flight_requests.load(Ordering::Relaxed),
+        m.active_compute_jobs.load(Ordering::Relaxed),
         m.images_downscaled.load(Ordering::Relaxed),
         m.audios_preprocessed.load(Ordering::Relaxed),
         m.requests_ok.load(Ordering::Relaxed),
         m.requests_bad_request.load(Ordering::Relaxed),
         m.requests_overloaded.load(Ordering::Relaxed),
-        m.requests_draining.load(Ordering::Relaxed),
         m.requests_timed_out.load(Ordering::Relaxed),
         m.requests_cancelled.load(Ordering::Relaxed),
         m.requests_internal_error.load(Ordering::Relaxed),
@@ -3098,7 +3930,16 @@ async fn prometheus_metrics(State(state): State<Arc<AppState>>) -> Response {
 async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     debug!(event = "probe", path = "/v1/models", status = 200u16);
     let models = &state.models;
-    let mut data = Vec::with_capacity(2);
+    let limits = json!({
+        "max_body_bytes": state.max_body_bytes,
+        "max_samples_per_request": state.max_samples_per_request,
+        "max_queue_depth": state.max_queue_depth,
+        "max_queued_bytes": state.max_queued_bytes,
+        "max_decode_buffer_bytes": state.max_decode_buffer_bytes,
+        "max_image_pixels": state.max_image_pixels,
+        "max_batch_size": state.max_batch_size,
+    });
+    let mut data = Vec::with_capacity(3);
     if let Some(gemma) = &models.gemma {
         let gemma_meta = gemma.dir.metadata();
         let gemma_bound_id = format!("embeddinggemma-2:native-{}", gemma_meta.precision);
@@ -3119,6 +3960,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "audio_supported": gemma.full.is_some(),
             "max_audio_seconds": state.max_audio_seconds as f64,
             "tasks": TASK_NAMES,
+            "limits": limits,
         }));
     }
     if let Some(siglip) = &models.siglip {
@@ -3144,6 +3986,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "audio_supported": false,
             "logit_scale": siglip.text.logit_scale() as f64,
             "logit_bias": siglip.text.logit_bias() as f64,
+            "limits": limits,
         }));
     }
     if let Some(tagger) = &models.tagger {
@@ -3175,9 +4018,10 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "num_classes": tagger.model.config().num_classes,
             "image_supported": true,
             "audio_supported": false,
+            "limits": limits,
         }));
     }
-    Json(json!({ "object": "list", "data": data }))
+    Json(json!({ "object": "list", "data": data, "limits": limits }))
 }
 
 async fn tagger_vocabulary(State(state): State<Arc<AppState>>) -> Response {
@@ -3193,16 +4037,13 @@ async fn tagger_vocabulary(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn parse_tag_image_entry(
-    value: &Value,
-    max_bytes: usize,
-) -> std::result::Result<Vec<u8>, ApiError> {
+fn parse_tag_image_entry(value: &Value) -> std::result::Result<Vec<u8>, ApiError> {
     match value {
-        Value::String(url) => parse_data_url(url, max_bytes),
+        Value::String(url) => parse_data_url(url),
         Value::Object(obj) => {
             if let Some(url) = obj.get("image_url") {
                 match url {
-                    Value::String(s) => parse_data_url(s, max_bytes),
+                    Value::String(s) => parse_data_url(s),
                     Value::Object(map) => {
                         let u = map.get("url").and_then(Value::as_str).ok_or_else(|| {
                             ApiError::bad_request(
@@ -3210,7 +4051,7 @@ fn parse_tag_image_entry(
                                 Some("input"),
                             )
                         })?;
-                        parse_data_url(u, max_bytes)
+                        parse_data_url(u)
                     }
                     _ => Err(ApiError::bad_request(
                         "`image_url` must be a string or an object with `url`",
@@ -3218,7 +4059,7 @@ fn parse_tag_image_entry(
                     )),
                 }
             } else if let Some(Value::String(url)) = obj.get("url") {
-                parse_data_url(url, max_bytes)
+                parse_data_url(url)
             } else {
                 Err(ApiError::bad_request(
                     "tagger input object must contain `image_url` or `url`",
@@ -3226,7 +4067,7 @@ fn parse_tag_image_entry(
                 ))
             }
         }
-        Value::Array(parts) if parts.len() == 1 => parse_tag_image_entry(&parts[0], max_bytes),
+        Value::Array(parts) if parts.len() == 1 => parse_tag_image_entry(&parts[0]),
         _ => Err(ApiError::bad_request(
             "tagger `input` items must be base64/data-URL strings or image_url objects",
             Some("input"),
@@ -3298,14 +4139,128 @@ fn parse_opt_bool(
     }
 }
 
+const KNOWN_NESTED_CAPTION_KEYS: [&str; 24] = [
+    "include_scored",
+    "style",
+    "caption_separator",
+    "separator",
+    "threshold",
+    "thresholds",
+    "general_threshold",
+    "character_threshold",
+    "copyright_threshold",
+    "meta_threshold",
+    "artist_threshold",
+    "no_artist",
+    "override_artist_tag",
+    "override_artists",
+    "rating",
+    "meta",
+    "resolution",
+    "prefix",
+    "always_first_tags",
+    "always_first",
+    "undesired_tags",
+    "undesired",
+    "tag_replacement",
+    "replacements",
+];
+
+const KNOWN_TOP_TAG_KEYS: [&str; 30] = [
+    "model",
+    "input",
+    "images",
+    "score_floor",
+    "encoding_format",
+    "caption",
+    "include_caption",
+    "include_scored",
+    "style",
+    "caption_separator",
+    "separator",
+    "threshold",
+    "thresholds",
+    "general_threshold",
+    "character_threshold",
+    "copyright_threshold",
+    "meta_threshold",
+    "artist_threshold",
+    "no_artist",
+    "override_artist_tag",
+    "override_artists",
+    "rating",
+    "meta",
+    "resolution",
+    "prefix",
+    "always_first_tags",
+    "always_first",
+    "undesired_tags",
+    "undesired",
+    "tag_replacement",
+];
+
+fn parse_thresholds_object(
+    val: &Value,
+    out: &mut HashMap<String, f64>,
+) -> std::result::Result<(), ApiError> {
+    let Some(map) = val.as_object() else {
+        return Err(ApiError::bad_request(
+            "`thresholds` must be a JSON object mapping category names to finite numbers",
+            Some("thresholds"),
+        ));
+    };
+    for (cat, raw_v) in map {
+        if !matches!(
+            cat.as_str(),
+            "general" | "character" | "copyright" | "artist" | "meta"
+        ) {
+            let safe_cat = sanitize_for_message(cat, 64);
+            return Err(ApiError::bad_request(
+                format!(
+                    "unknown threshold category `{safe_cat}`; expected general, character, copyright, artist, or meta"
+                ),
+                Some("thresholds"),
+            ));
+        }
+        let Some(f) = raw_v.as_f64().filter(|f| f.is_finite()) else {
+            return Err(ApiError::bad_request(
+                format!("`thresholds.{cat}` must be a finite number"),
+                Some("thresholds"),
+            ));
+        };
+        out.insert(cat.clone(), f);
+    }
+    Ok(())
+}
+
 fn parse_tag_caption_options(
     top: &serde_json::Map<String, Value>,
     encoding_format: TagEncodingFormat,
 ) -> std::result::Result<(Option<CaptionOptions>, bool), ApiError> {
-    // Allow caption options either flat at top-level or nested under `"caption": { ... }`.
+    for key in top.keys() {
+        if key != "replacements" && !KNOWN_TOP_TAG_KEYS.contains(&key.as_str()) {
+            let safe_key = sanitize_for_message(key, 64);
+            return Err(ApiError::bad_request(
+                format!("unknown `/v1/tag` request parameter `{safe_key}`"),
+                Some("caption"),
+            ));
+        }
+    }
+
     let nested = match top.get("caption") {
         None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => Some(map),
+        Some(Value::Object(map)) => {
+            for key in map.keys() {
+                if !KNOWN_NESTED_CAPTION_KEYS.contains(&key.as_str()) {
+                    let safe_key = sanitize_for_message(key, 64);
+                    return Err(ApiError::bad_request(
+                        format!("unknown `caption` option `{safe_key}`"),
+                        Some("caption"),
+                    ));
+                }
+            }
+            Some(map)
+        }
         Some(_) => {
             return Err(ApiError::bad_request(
                 "`caption` must be a JSON object",
@@ -3327,35 +4282,9 @@ fn parse_tag_caption_options(
         }
     };
 
-    const CAPTION_KEYS: [&str; 22] = [
-        "caption",
-        "include_caption",
-        "include_scored",
-        "style",
-        "caption_separator",
-        "separator",
-        "threshold",
-        "general_threshold",
-        "character_threshold",
-        "copyright_threshold",
-        "meta_threshold",
-        "artist_threshold",
-        "no_artist",
-        "override_artist_tag",
-        "override_artists",
-        "rating",
-        "meta",
-        "resolution",
-        "prefix",
-        "always_first_tags",
-        "always_first",
-        "undesired_tags",
-    ];
-    let has_extra_keys =
-        get_either("undesired", "tag_replacement").is_some() || get_field("replacements").is_some();
-    let any_caption_key = has_extra_keys
-        || nested.is_some()
-        || CAPTION_KEYS
+    let any_caption_key = nested.is_some()
+        || top.get("include_caption").is_some_and(|v| !v.is_null())
+        || KNOWN_NESTED_CAPTION_KEYS
             .iter()
             .any(|k| top.get(*k).is_some_and(|v| !v.is_null()));
 
@@ -3414,16 +4343,29 @@ fn parse_tag_caption_options(
         parse_opt_bool(top, key)
     };
 
+    let mut thresholds = HashMap::new();
+    // Accept `CaptionOptions.to_json()` `thresholds: {category: value}` at top-level and nested (`PT-08`).
+    if let Some(top_th) = top.get("thresholds").filter(|v| !v.is_null()) {
+        parse_thresholds_object(top_th, &mut thresholds)?;
+    }
+    if let Some(nested_th) = nested
+        .and_then(|m| m.get("thresholds"))
+        .filter(|v| !v.is_null())
+    {
+        parse_thresholds_object(nested_th, &mut thresholds)?;
+    }
+
     let global_th = get_f64("threshold")?;
-    let mut thresholds = std::collections::HashMap::new();
     for (cat, key) in [
         ("general", "general_threshold"),
         ("character", "character_threshold"),
         ("copyright", "copyright_threshold"),
         ("meta", "meta_threshold"),
     ] {
-        if let Some(v) = get_f64(key)?.or(global_th) {
+        if let Some(v) = get_f64(key)? {
             thresholds.insert(cat.to_owned(), v);
+        } else if let Some(g) = global_th {
+            thresholds.entry(cat.to_owned()).or_insert(g);
         }
     }
     let no_artist = get_bool("no_artist")?.unwrap_or(false);
@@ -3485,19 +4427,19 @@ fn parse_tag_caption_options(
         }
     };
     let undesired = match get_either("undesired_tags", "undesired") {
-        None => std::collections::HashSet::new(),
+        None => HashSet::new(),
         Some((k, v)) => parse_string_list_param(v, k)?
             .into_iter()
             .map(|t| normalize_tag(&t))
             .collect(),
     };
     let replacements = match get_either("tag_replacement", "replacements") {
-        None => std::collections::HashMap::new(),
+        None => HashMap::new(),
         Some((k, Value::String(s))) => {
             parse_replacements(s).map_err(|msg| ApiError::bad_request(msg, Some(k)))?
         }
         Some((k, Value::Object(map))) => {
-            let mut out = std::collections::HashMap::with_capacity(map.len());
+            let mut out = HashMap::with_capacity(map.len());
             for (src, dst_val) in map {
                 let Some(dst) = dst_val.as_str() else {
                     return Err(ApiError::bad_request(
@@ -3540,7 +4482,6 @@ fn parse_tag_request(
     has_tagger: bool,
     loaded_models: &[&str],
     max_samples: usize,
-    max_bytes: usize,
 ) -> std::result::Result<ParsedTagRequest, ApiError> {
     let object = value
         .as_object()
@@ -3623,7 +4564,7 @@ fn parse_tag_request(
 
     let mut items = Vec::with_capacity(raw_items.len());
     for entry in raw_items {
-        let bytes = parse_tag_image_entry(entry, max_bytes)?;
+        let bytes = parse_tag_image_entry(entry)?;
         items.push(TagImageItem {
             encoded: bytes,
             chw_u8: None,
@@ -3642,101 +4583,106 @@ fn parse_tag_request(
     })
 }
 
+/// Stage 1 (`/v1/tag`): Decode and white-composite all images in parallel across `decode_pool`
+/// using the unified decode-buffer estimator and `catch_unwind` isolation (`SRV-01`, `SRV-05`, `SRV-11`).
 async fn decode_and_preprocess_tag_request(
-    state: &AppState,
+    state: &Arc<AppState>,
     request: &mut ParsedTagRequest,
     img_size: usize,
     deadline: Option<Instant>,
 ) -> std::result::Result<(), ApiError> {
     let max_pixels = state.max_image_pixels;
+    let target_out_bytes = 3 * img_size * img_size;
+    let mut jobs = Vec::with_capacity(request.items.len());
     for (idx, item) in request.items.iter_mut().enumerate() {
-        if let Some(dl) = deadline
-            && Instant::now() >= dl
-        {
-            return Err(ApiError::gateway_timeout(
-                "request timed out during tagger image decoding",
-            ));
-        }
-        let encoded = std::mem::take(&mut item.encoded);
-        let (w, h) = peek_image_dimensions(&encoded).map_err(|e| {
-            ApiError::bad_request(format!("image {idx} header failed: {e}"), Some("input"))
-        })?;
-        let pixels = w.saturating_mul(h);
-        if pixels > max_pixels {
-            return Err(ApiError::payload_too_large(
-                format!(
-                    "image {idx} is {w}x{h} ({pixels} pixels), exceeding server limit of {max_pixels} pixels"
-                ),
-                Some("input"),
-            ));
-        }
-        let transient_bytes = pixels
-            .saturating_mul(4)
-            .saturating_add(3 * img_size * img_size);
-        let perm_units = bytes_to_permits(transient_bytes);
-        if perm_units > bytes_to_permits(state.max_decode_buffer_bytes) {
-            return Err(ApiError::payload_too_large(
-                format!(
-                    "image {idx} transient decode footprint ({} MiB) exceeds --max-decode-buffer-bytes ({} MiB)",
-                    transient_bytes / (1024 * 1024),
-                    state.max_decode_buffer_bytes / (1024 * 1024),
-                ),
-                Some("input"),
-            ));
-        }
-        let dec_permit = if let Some(dl) = deadline {
-            let rem = dl.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(ApiError::gateway_timeout(
-                    "request timed out waiting for decode buffer",
-                ));
-            }
-            tokio::time::timeout(
-                rem,
-                state
-                    .decode_buffer_sem
-                    .clone()
-                    .acquire_many_owned(perm_units),
-            )
-            .await
-            .map_err(|_| ApiError::gateway_timeout("request timed out waiting for decode buffer"))?
-            .map_err(|_| ApiError::draining())?
-        } else {
-            state
-                .decode_buffer_sem
-                .clone()
-                .acquire_many_owned(perm_units)
-                .await
-                .map_err(|_| ApiError::draining())?
-        };
-        let dec_guard = DecodeBufferGuard::new(dec_permit, state.metrics.clone(), transient_bytes);
+        let label = format!("image {idx}");
+        let est_decode_bytes = inspect_and_estimate_image_decode(
+            &item.encoded,
+            AlphaPolicy::CompositeWhite255,
+            target_out_bytes,
+            max_pixels,
+            &label,
+        )?;
+        jobs.push((idx, std::mem::take(&mut item.encoded), est_decode_bytes));
+    }
 
-        let pool = state.decode_pool.clone();
-        let (tx, rx) = oneshot::channel();
-        pool.spawn(move || {
-            let _dec_guard = dec_guard;
-            let outcome =
-                decode_image_with_policy(&encoded, max_pixels, AlphaPolicy::CompositeWhite255)
-                    .and_then(|dec| {
-                        let chw = preprocess_tagger_u8_chw(&dec.image, img_size)?;
-                        Ok((dec.image.width, dec.image.height, dec.format, chw))
-                    });
-            let _ = tx.send(outcome);
-        });
-        let (orig_w, orig_h, fmt, chw) = rx
-            .await
-            .map_err(|_| ApiError::internal("decode worker cancelled"))?
-            .map_err(|e| {
-                ApiError::bad_request(format!("image {idx} decode failed: {e}"), Some("input"))
-            })?;
+    let mut tasks = Vec::with_capacity(jobs.len());
+    for (idx, encoded, est_decode_bytes) in jobs {
+        let st = state.clone();
+        tasks.push(tokio::spawn(async move {
+            let label = format!("image {idx}");
+            let dec_guard =
+                acquire_decode_buffer_guard(&st, est_decode_bytes, &label, deadline).await?;
+            let (tx, rx) = oneshot::channel();
+            st.decode_pool.spawn(move || {
+                let _dec_guard = dec_guard;
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_image_with_policy(&encoded, max_pixels, AlphaPolicy::CompositeWhite255)
+                        .and_then(|dec| {
+                            drop(encoded);
+                            let chw = preprocess_tagger_u8_chw(&dec.image, img_size)?;
+                            Ok((dec.image.width, dec.image.height, dec.format, chw))
+                        })
+                }));
+                let res = match outcome {
+                    Ok(Ok(tuple)) => Ok(tuple),
+                    Ok(Err(err)) => Err(match err.kind() {
+                        ErrorKind::TooLarge => ApiError::payload_too_large(
+                            format!("image {idx} decode failed: {err}"),
+                            Some("input"),
+                        ),
+                        _ => ApiError::bad_request(
+                            format!("image {idx} decode failed: {err}"),
+                            Some("input"),
+                        ),
+                    }),
+                    Err(payload) => Err(ApiError::bad_request(
+                        format!(
+                            "image {idx} decoder panicked: {}",
+                            panic_payload_message(payload)
+                        ),
+                        Some("input"),
+                    )),
+                };
+                let _ = tx.send(res);
+            });
+            let (orig_w, orig_h, fmt, chw) = rx
+                .await
+                .map_err(|_| ApiError::internal("decode worker cancelled"))??;
+            st.metrics.images_downscaled.fetch_add(1, Ordering::Relaxed);
+            Ok::<(usize, usize, usize, &'static str, Vec<u8>), ApiError>((
+                idx, orig_w, orig_h, fmt, chw,
+            ))
+        }));
+    }
+
+    let mut first_err: Option<ApiError> = None;
+    let mut results = Vec::with_capacity(tasks.len());
+    for handle in tasks {
+        if first_err.is_some() {
+            handle.abort();
+            continue;
+        }
+        match handle.await {
+            Ok(Ok(res)) => results.push(res),
+            Ok(Err(err)) => first_err = Some(err),
+            Err(join_err) => {
+                first_err = Some(ApiError::internal(format!(
+                    "tagger decode task failed: {join_err}"
+                )));
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    for (idx, orig_w, orig_h, fmt, chw) in results {
+        let item = &mut request.items[idx];
         item.width = orig_w;
         item.height = orig_h;
         item.format = fmt;
         item.chw_u8 = Some(chw);
-        state
-            .metrics
-            .images_downscaled
-            .fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -3812,189 +4758,84 @@ fn tag_response(tagger: &LoadedTagger, computed: ComputedTags) -> Response {
         .into_response()
 }
 
-async fn tag_images(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let started_at = Instant::now();
-    let req_id = sanitize_client_request_id(&headers).unwrap_or_else(|| {
-        let seq = state.metrics.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("r{seq:06}")
-    });
-    let mut audit = RequestAuditGuard::new(state.clone(), req_id, started_at);
-
-    if state.draining.load(Ordering::Acquire) {
-        state
-            .metrics
-            .requests_draining
-            .fetch_add(1, Ordering::Relaxed);
-        return audit.finish_error(ApiError::draining());
-    }
-    let _in_flight = InFlightGuard::enter(state.clone());
-    let deadline = if state.request_timeout_ms > 0 {
-        Some(started_at + Duration::from_millis(state.request_timeout_ms))
-    } else {
-        None
-    };
-
-    let value: Value = match serde_json::from_slice(&body) {
+async fn tag_images(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let AdmittedJsonBody {
+        mut audit,
+        _in_flight,
+        deadline,
+        depth_permit,
+        ingress_permit,
+        value,
+    } = match admit_and_read_json_body(&state, request).await {
         Ok(v) => v,
-        Err(error) => {
-            state
-                .metrics
-                .requests_bad_request
-                .fetch_add(1, Ordering::Relaxed);
-            return audit.finish_error(ApiError::bad_request(
-                format!("invalid JSON body: {error}"),
-                None,
-            ));
-        }
+        Err(resp) => return resp,
     };
-    drop(body);
 
     let loaded_models = state.models.loaded_model_ids();
-    let mut request = match parse_tag_request(
+    let tagger = &state.models.tagger;
+    let mut parsed = match parse_tag_request(
         value,
-        state.models.tagger.is_some(),
+        tagger.is_some(),
         &loaded_models,
         state.max_samples_per_request,
-        state.max_body_bytes,
     ) {
         Ok(r) => r,
-        Err(error) => {
-            state
-                .metrics
-                .requests_bad_request
-                .fetch_add(1, Ordering::Relaxed);
-            return audit.finish_error(error);
-        }
+        Err(error) => return audit.finish_counted_error(error),
     };
-    let Some(tagger) = &state.models.tagger else {
-        return audit.finish_error(ApiError::model_not_found(
-            "pixai-tagger-v1.0",
-            &loaded_models,
-        ));
-    };
+    let tagger = tagger.as_ref().expect("checked in parse_tag_request");
     let img_size = tagger.model.config().img_size;
-    let img_count = request.items.len();
+    let num_classes = tagger.model.config().num_classes;
+    let img_count = parsed.items.len();
     audit.set_tag_parsed(img_count);
 
-    let est_queued_bytes = img_count.saturating_mul(3 * img_size * img_size).max(1024);
-    let ticket = match acquire_queue_ticket(&state, est_queued_bytes, deadline).await {
-        Ok(t) => t,
-        Err(error) => {
-            match error.status {
-                StatusCode::TOO_MANY_REQUESTS => {
-                    state
-                        .metrics
-                        .requests_overloaded
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                StatusCode::GATEWAY_TIMEOUT => {
-                    state
-                        .metrics
-                        .requests_timed_out
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                StatusCode::SERVICE_UNAVAILABLE => {
-                    state
-                        .metrics
-                        .requests_draining
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {
-                    state
-                        .metrics
-                        .requests_internal_error
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            return audit.finish_error(error);
-        }
-    };
+    let est_queued_bytes = img_count
+        .saturating_mul(3 * img_size * img_size)
+        .max(BYTE_PERMIT_UNIT);
+    let ticket =
+        match acquire_queue_ticket_with_depth(&state, depth_permit, est_queued_bytes, deadline)
+            .await
+        {
+            Ok(t) => t,
+            Err(error) => return audit.finish_counted_error(error),
+        };
 
     let decode_started = Instant::now();
     if let Err(error) =
-        decode_and_preprocess_tag_request(&state, &mut request, img_size, deadline).await
+        decode_and_preprocess_tag_request(&state, &mut parsed, img_size, deadline).await
     {
         audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-        if error.status == StatusCode::GATEWAY_TIMEOUT {
-            state
-                .metrics
-                .requests_timed_out
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            state
-                .metrics
-                .requests_bad_request
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        return audit.finish_error(error);
+        return audit.finish_counted_error(error);
     }
     audit.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+    drop(ingress_permit);
 
+    let item_meta: Vec<(usize, usize, &'static str)> = parsed
+        .items
+        .iter()
+        .map(|it| (it.width, it.height, it.format))
+        .collect();
     let (response_tx, response_rx) = oneshot::channel();
     let pending = PendingTagRequest {
-        request,
+        request: parsed,
+        item_meta,
+        next_idx: 0,
+        all_probs: Vec::with_capacity(img_count * num_classes),
+        compute_micros: 0,
+        first_queue_micros: None,
         enqueued_at: Instant::now(),
         deadline,
-        cancelled_flag: audit.cancelled_flag.clone(),
+        abandoned_flag: audit.abandoned_flag.clone(),
         _ticket: ticket,
         response: response_tx,
     };
     if !state.work_queue.enqueue_tag(pending) {
-        state
-            .metrics
-            .requests_draining
-            .fetch_add(1, Ordering::Relaxed);
-        return audit.finish_error(ApiError::draining());
+        return audit
+            .finish_counted_error(ApiError::gateway_timeout("server drain timeout expired"));
     }
 
-    let awaited = if let Some(dl) = deadline {
-        let rem = dl.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(rem, response_rx).await {
-            Ok(inner) => inner,
-            Err(_) => {
-                state
-                    .metrics
-                    .requests_timed_out
-                    .fetch_add(1, Ordering::Relaxed);
-                return audit.finish_error(ApiError::gateway_timeout("request timed out"));
-            }
-        }
-    } else {
-        response_rx.await
-    };
-
-    match awaited {
-        Ok(Ok(computed)) => audit.finish_tag_ok(tagger, computed),
-        Ok(Err(error)) => {
-            if error.status == StatusCode::GATEWAY_TIMEOUT {
-                state
-                    .metrics
-                    .requests_timed_out
-                    .fetch_add(1, Ordering::Relaxed);
-            } else if error.status.is_client_error() {
-                state
-                    .metrics
-                    .requests_bad_request
-                    .fetch_add(1, Ordering::Relaxed);
-            } else {
-                state
-                    .metrics
-                    .requests_internal_error
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            audit.finish_error(error)
-        }
-        Err(_) => {
-            state
-                .metrics
-                .requests_internal_error
-                .fetch_add(1, Ordering::Relaxed);
-            audit.finish_error(ApiError::internal("tagger worker dropped the response"))
-        }
+    match await_worker_response(audit, deadline, response_rx, "tagger worker").await {
+        Ok((audit, computed)) => audit.finish_tag_ok(tagger, computed),
+        Err(resp) => resp,
     }
 }
 
@@ -4186,49 +5027,135 @@ fn load_models(config: &ServerConfig) -> Result<ModelSet> {
     })
 }
 
-fn check_live_tag_request(
-    pending: PendingTagRequest,
-    metrics: &ServerMetrics,
-) -> Option<PendingTagRequest> {
-    if pending.response.is_closed() {
-        metrics.record_cancel_once(&pending.cancelled_flag);
-        return None;
-    }
-    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
-        let _ = pending
-            .response
-            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
-        return None;
-    }
-    Some(pending)
+#[derive(Clone)]
+struct TextSubbatchSlice {
+    req_idx: usize,
+    start: usize,
+    end: usize,
 }
 
-fn check_live_request(pending: PendingRequest, metrics: &ServerMetrics) -> Option<PendingRequest> {
-    if pending.response.is_closed() {
-        metrics.record_cancel_once(&pending.cancelled_flag);
-        return None;
+fn compute_tokenized_text_subbatch(
+    models: &ModelSet,
+    model_kind: ModelKind,
+    batch: &[PendingTextRequest],
+    slices: &[TextSubbatchSlice],
+) -> std::result::Result<Vec<(Vec<f32>, usize)>, ApiError> {
+    if slices.is_empty() {
+        return Ok(Vec::new());
     }
-    if pending.deadline.is_some_and(|dl| Instant::now() >= dl) {
-        let _ = pending
-            .response
-            .send(Err(ApiError::gateway_timeout("request timed out in queue")));
-        return None;
+    match model_kind {
+        ModelKind::EmbeddingGemma2 => {
+            let Some(gemma) = &models.gemma else {
+                return Err(ApiError::model_not_found(
+                    model_kind.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
+            let mut input_ids = Vec::new();
+            let mut cu_seqlens = Vec::new();
+            cu_seqlens.push(0usize);
+            let mut span_rows = Vec::with_capacity(slices.len());
+            let mut total_rows = 0usize;
+            for sl in slices {
+                let req = &batch[sl.req_idx];
+                let TokenizedTextPayload::Gemma { sample_ids } = &req.payload else {
+                    return Err(ApiError::internal("mismatched tokenized payload kind"));
+                };
+                let start_row = total_rows;
+                let mut tok_sum = 0usize;
+                for ids in &sample_ids[sl.start..sl.end] {
+                    tok_sum += ids.len();
+                    input_ids.extend_from_slice(ids);
+                    cu_seqlens.push(input_ids.len());
+                    total_rows += 1;
+                }
+                span_rows.push((start_row, sl.end - sl.start, tok_sum));
+            }
+            let raw = gemma
+                .text
+                .encode_packed(&input_ids, &cu_seqlens)
+                .map_err(map_engine_error)?;
+            let full_dim = gemma.text.config().embedding_dim;
+            let mut out = Vec::with_capacity(slices.len());
+            for (sl, &(row0, count, tok_sum)) in slices.iter().zip(&span_rows) {
+                let req = &batch[sl.req_idx];
+                let rows = &raw[row0 * full_dim..(row0 + count) * full_dim];
+                let vecs =
+                    slice_or_normalize_gemma_rows(rows, full_dim, req.dimensions, req.normalize);
+                out.push((vecs, tok_sum));
+            }
+            Ok(out)
+        }
+        ModelKind::Siglip2 => {
+            let Some(siglip) = &models.siglip else {
+                return Err(ApiError::model_not_found(
+                    model_kind.id(),
+                    &models.loaded_model_ids(),
+                ));
+            };
+            let context = siglip.tokenizer.context();
+            let mut flat_ids = Vec::new();
+            let mut span_rows = Vec::with_capacity(slices.len());
+            let mut total_rows = 0usize;
+            for sl in slices {
+                let req = &batch[sl.req_idx];
+                let TokenizedTextPayload::Siglip {
+                    token_ids,
+                    non_pad_counts,
+                    ..
+                } = &req.payload
+                else {
+                    return Err(ApiError::internal("mismatched tokenized payload kind"));
+                };
+                let count = sl.end - sl.start;
+                flat_ids.extend_from_slice(&token_ids[sl.start * context..sl.end * context]);
+                let tok_sum: usize = non_pad_counts[sl.start..sl.end].iter().sum();
+                span_rows.push((total_rows, count, tok_sum));
+                total_rows += count;
+            }
+            let dimensions = siglip.text.config().projection_size;
+            let raw = siglip
+                .text
+                .encode_ids(&flat_ids, total_rows)
+                .map_err(map_engine_error)?;
+            let mut out = Vec::with_capacity(slices.len());
+            for (sl, &(row0, count, tok_sum)) in slices.iter().zip(&span_rows) {
+                let req = &batch[sl.req_idx];
+                let mut vecs = raw[row0 * dimensions..(row0 + count) * dimensions].to_vec();
+                if req.normalize {
+                    l2_normalize_rows(&mut vecs, dimensions);
+                }
+                out.push((vecs, tok_sum));
+            }
+            Ok(out)
+        }
+        ModelKind::PixaiTagger => Err(ApiError::internal(
+            "tagger requests do not support text batching",
+        )),
     }
-    Some(pending)
 }
 
-/// Stage 3: Execute inference requests exclusively on one `WorkerGroup` so concurrent requests
-/// never contend inside the same Rayon pool; drops disconnected/expired requests before compute
-/// and aborts multi-image heavy batches between sub-batches on client disconnect.
+#[inline]
+fn record_first_queue_micros(slot: &mut Option<u64>, enqueued_at: Instant, now: Instant) -> u64 {
+    *slot.get_or_insert_with(|| {
+        u64::try_from(now.saturating_duration_since(enqueued_at).as_micros()).unwrap_or(u64::MAX)
+    })
+}
+
+/// Stage 3: Execute exactly ONE bounded sub-batch per scheduler turn on one `WorkerGroup`
+/// (`SRV-02`, `SRV-03`, `SRV-17`). Requests with remaining sub-batches yield back to the front of
+/// their queue so waiting interactive text queries interleave fairly and timed-out/cancelled
+/// requests abort promptly at the sub-batch boundary.
 async fn group_worker_loop(
+    state: Arc<AppState>,
     group: Arc<crate::runtime::WorkerGroup>,
     models: Arc<ModelSet>,
-    metrics: Arc<ServerMetrics>,
     work_queue: Arc<SharedWorkQueue>,
     max_batch_size: usize,
     batch_window_ms: u64,
 ) {
     let window = Duration::from_millis(batch_window_ms);
+    let wg_id = group.id();
 
     loop {
         let item = loop {
@@ -4236,7 +5163,7 @@ async fn group_worker_loop(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let (picked, closed) = work_queue.try_pop(&metrics);
+            let (picked, closed) = work_queue.try_pop();
             if let Some(w) = picked {
                 break w;
             }
@@ -4248,259 +5175,459 @@ async fn group_worker_loop(
 
         match item {
             WorkItem::Text(model_kind, first) => {
+                let Some(first) = check_live_text(first) else {
+                    continue;
+                };
+                let can_coalesce =
+                    first.is_single_coalesceable_batch(max_batch_size) && max_batch_size > 1;
                 let mut batch = vec![first];
-                let mut samples = batch[0].request.samples.len();
-                if samples < max_batch_size && max_batch_size > 1 && !window.is_zero() {
-                    let coal_deadline = tokio::time::Instant::now() + window;
-                    while samples < max_batch_size {
-                        let coal_notified = work_queue.text_coal_notify.notified();
-                        tokio::pin!(coal_notified);
-                        coal_notified.as_mut().enable();
+                if can_coalesce {
+                    let mut samples = batch[0].remaining_samples();
+                    let mut tokens = batch[0].payload.total_tokens();
+                    if !window.is_zero() {
+                        let coal_deadline = tokio::time::Instant::now() + window;
+                        while samples < max_batch_size && tokens < MAX_TEXT_SUBBATCH_TOKENS {
+                            let coal_notified = work_queue.text_coal_notify.notified();
+                            tokio::pin!(coal_notified);
+                            coal_notified.as_mut().enable();
 
-                        if work_queue.drain_coalesce_text(
-                            model_kind,
-                            max_batch_size,
-                            &mut samples,
-                            &mut batch,
-                            &metrics,
-                        ) {
-                            break;
-                        }
-                        let remaining =
-                            coal_deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        if tokio::time::timeout(remaining, coal_notified)
-                            .await
-                            .is_err()
-                        {
-                            let _ = work_queue.drain_coalesce_text(
+                            if work_queue.drain_coalesce_text(
                                 model_kind,
                                 max_batch_size,
                                 &mut samples,
+                                &mut tokens,
                                 &mut batch,
-                                &metrics,
-                            );
+                            ) {
+                                break;
+                            }
+                            let remaining = coal_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            if tokio::time::timeout(remaining, coal_notified)
+                                .await
+                                .is_err()
+                            {
+                                let _ = work_queue.drain_coalesce_text(
+                                    model_kind,
+                                    max_batch_size,
+                                    &mut samples,
+                                    &mut tokens,
+                                    &mut batch,
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        let _ = work_queue.drain_coalesce_text(
+                            model_kind,
+                            max_batch_size,
+                            &mut samples,
+                            &mut tokens,
+                            &mut batch,
+                        );
+                    }
+                }
+
+                // Build bounded sub-batch slices (`<= max_batch_size` samples and `<= MAX_TEXT_SUBBATCH_TOKENS` tokens).
+                let mut slices = Vec::with_capacity(batch.len());
+                let mut sub_samples = 0usize;
+                let mut sub_tokens = 0usize;
+                if batch.len() == 1 {
+                    let req = &batch[0];
+                    let total_n = req.payload.sample_count();
+                    let start = req.next_idx;
+                    let mut end = start;
+                    while end < total_n && sub_samples < max_batch_size {
+                        let t = req.payload.sample_tokens(end);
+                        if sub_samples > 0 && sub_tokens + t > MAX_TEXT_SUBBATCH_TOKENS {
                             break;
                         }
+                        sub_samples += 1;
+                        sub_tokens += t;
+                        end += 1;
                     }
-                } else if samples < max_batch_size && max_batch_size > 1 {
-                    let _ = work_queue.drain_coalesce_text(
-                        model_kind,
-                        max_batch_size,
-                        &mut samples,
-                        &mut batch,
-                        &metrics,
+                    slices.push(TextSubbatchSlice {
+                        req_idx: 0,
+                        start,
+                        end,
+                    });
+                } else {
+                    for (idx, req) in batch.iter().enumerate() {
+                        let n = req.payload.sample_count();
+                        sub_samples += n;
+                        slices.push(TextSubbatchSlice {
+                            req_idx: idx,
+                            start: 0,
+                            end: n,
+                        });
+                    }
+                }
+
+                let compute_started = Instant::now();
+                for req in &mut batch {
+                    let _ = record_first_queue_micros(
+                        &mut req.first_queue_micros,
+                        req.enqueued_at,
+                        compute_started,
                     );
                 }
 
-                let compute_started = Instant::now();
-                let mut requests = Vec::with_capacity(batch.len());
-                let mut queue_micros_list = Vec::with_capacity(batch.len());
-                let mut tickets = Vec::with_capacity(batch.len());
-                let mut senders = Vec::with_capacity(batch.len());
-                for p in batch {
-                    let q_us = u64::try_from(
-                        compute_started
-                            .saturating_duration_since(p.enqueued_at)
-                            .as_micros(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    queue_micros_list.push(q_us);
-                    requests.push(p.request);
-                    tickets.push(p._ticket);
-                    senders.push(p.response);
-                }
-                let wg_id = group.id();
-                let batch_samples = samples;
+                let _compute_guard = ActiveComputeGuard::enter(state.clone());
                 let wg = group.clone();
                 let worker_models = models.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    wg.install(|| {
-                        compute_text_batch_with_fallback(&worker_models, model_kind, &requests)
-                    })
+                let slices_cl = slices.clone();
+                let (returned_batch, step_res) = tokio::task::spawn_blocking(move || {
+                    let res = wg.install(|| {
+                        compute_tokenized_text_subbatch(
+                            &worker_models,
+                            model_kind,
+                            &batch,
+                            &slices_cl,
+                        )
+                    });
+                    (batch, res)
                 })
-                .await;
-                let compute_micros =
+                .await
+                .unwrap_or_else(|join_err| {
+                    (
+                        Vec::new(),
+                        Err(ApiError::internal(format!(
+                            "inference worker failed: {join_err}"
+                        ))),
+                    )
+                });
+                let elapsed_us =
                     u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                drop(tickets);
-                match result {
-                    Ok(results) => {
-                        for ((sender, q_us), res) in
-                            senders.into_iter().zip(queue_micros_list).zip(results)
+
+                match step_res {
+                    Ok(chunk_outs) => {
+                        for ((mut req, sl), (vecs, toks)) in
+                            returned_batch.into_iter().zip(slices).zip(chunk_outs)
                         {
-                            let enriched = res.map(|mut c| {
-                                c.worker_group = wg_id;
-                                c.batch_samples = batch_samples;
-                                c.queue_micros = q_us;
-                                c.compute_micros = compute_micros;
-                                c
-                            });
-                            let _ = sender.send(enriched);
+                            req.vectors.extend_from_slice(&vecs);
+                            req.prompt_tokens += toks;
+                            req.compute_micros = req.compute_micros.saturating_add(elapsed_us);
+                            req.next_idx = sl.end;
+                            req.last_batch_samples = req.last_batch_samples.max(sub_samples);
+
+                            if req.next_idx < req.payload.sample_count() {
+                                if let Some(live) = check_live_text(req) {
+                                    work_queue.requeue_text_front(live);
+                                }
+                            } else {
+                                let total_count = req.payload.sample_count();
+                                let q_us = req.first_queue_micros.unwrap_or(0);
+                                let _ = req.response.send(Ok(ComputedEmbeddings {
+                                    model_id: req.model.id(),
+                                    vectors: req.vectors,
+                                    count: total_count,
+                                    dimensions: req.dimensions,
+                                    prompt_tokens: req.prompt_tokens,
+                                    encoding_format: req.encoding_format,
+                                    worker_group: wg_id,
+                                    batch_samples: req.last_batch_samples.max(total_count),
+                                    queue_micros: q_us,
+                                    compute_micros: req.compute_micros,
+                                }));
+                            }
                         }
                     }
-                    Err(error) => {
-                        let msg = format!("inference worker failed: {error}");
-                        for sender in senders {
-                            let _ = sender.send(Err(ApiError::internal(msg.clone())));
+                    Err(err) => {
+                        for req in returned_batch {
+                            let _ = req.response.send(Err(ApiError {
+                                status: err.status,
+                                message: err.message.clone(),
+                                param: err.param.clone(),
+                                code: err.code.clone(),
+                                error_type: err.error_type,
+                                retry_after_secs: err.retry_after_secs,
+                            }));
                         }
                     }
                 }
             }
+
             WorkItem::Heavy(pending) => {
-                let PendingRequest {
-                    request,
-                    enqueued_at,
-                    deadline,
-                    cancelled_flag,
-                    _ticket,
-                    response,
-                } = pending;
-                let wg_id = group.id();
-                if text_only_strings(&request.samples).is_some() {
-                    let compute_started = Instant::now();
-                    let queue_micros = u64::try_from(
-                        compute_started
-                            .saturating_duration_since(enqueued_at)
-                            .as_micros(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    let batch_samples = request.samples.len();
+                let Some(mut pending) = check_live_heavy(pending) else {
+                    continue;
+                };
+                let chunk_cap = max_batch_size.clamp(1, 4);
+                let compute_started = Instant::now();
+                let _ = record_first_queue_micros(
+                    &mut pending.first_queue_micros,
+                    pending.enqueued_at,
+                    compute_started,
+                );
+
+                // Check whether the current sample is an EmbeddingGemma 2 sample with `> chunk_cap` media parts (`SRV-17`).
+                let cur_idx = pending.next_idx;
+                let sample_media_parts = pending.request.samples[cur_idx]
+                    .parts
+                    .iter()
+                    .filter(|p| !matches!(p, InputPart::Text(_)))
+                    .count();
+                let use_large_sample_stepper = pending.large_sample.is_some()
+                    || (pending.request.model == ModelKind::EmbeddingGemma2
+                        && sample_media_parts > chunk_cap);
+
+                let _compute_guard = ActiveComputeGuard::enter(state.clone());
+                if use_large_sample_stepper {
+                    if pending.large_sample.is_none() {
+                        let Some(gemma) = &models.gemma else {
+                            let _ = pending.response.send(Err(ApiError::model_not_found(
+                                pending.request.model.id(),
+                                &models.loaded_model_ids(),
+                            )));
+                            continue;
+                        };
+                        match plan_gemma_multimodal_sample(
+                            gemma,
+                            cur_idx,
+                            &pending.request.samples[cur_idx],
+                            pending.request.prompt.as_deref(),
+                        ) {
+                            Ok(planned) => pending.large_sample = Some(Box::new(planned)),
+                            Err(err) => {
+                                let _ = pending.response.send(Err(err));
+                                continue;
+                            }
+                        }
+                    }
+
+                    let mut ls = pending.large_sample.take().expect("initialized");
+                    let max_soft_tokens = pending.request.max_soft_tokens;
+                    let dimensions = pending.request.dimensions;
+                    let normalize = pending.request.normalize;
                     let wg = group.clone();
                     let worker_models = models.clone();
-                    let model_kind = request.model;
-                    let result = tokio::task::spawn_blocking(move || {
-                        wg.install(|| {
-                            compute_text_batch(
-                                &worker_models,
-                                model_kind,
-                                std::slice::from_ref(&request),
-                            )
-                            .map(|mut b| b.pop().expect("single request"))
+
+                    enum LargeStepOutcome {
+                        MoreMedia(Box<LargeGemmaSampleState>),
+                        FinishedSample { vec: Vec<f32>, tokens: usize },
+                    }
+
+                    let step = tokio::task::spawn_blocking(move || {
+                        wg.install(|| -> std::result::Result<LargeStepOutcome, ApiError> {
+                            let Some(gemma) = &worker_models.gemma else {
+                                return Err(ApiError::model_not_found(
+                                    ModelKind::EmbeddingGemma2.id(),
+                                    &worker_models.loaded_model_ids(),
+                                ));
+                            };
+                            let Some(full) = &gemma.full else {
+                                return Err(ApiError::bad_request(
+                                    "multimodal image/audio inputs require a server loaded with a full embeddinggemma2 model",
+                                    Some("input"),
+                                ));
+                            };
+                            if ls.next_image < ls.downscaled_images.len() {
+                                let end_img =
+                                    (ls.next_image + chunk_cap).min(ls.downscaled_images.len());
+                                let count = end_img - ls.next_image;
+                                let max_patches = max_soft_tokens * GEMMA_POOLING * GEMMA_POOLING;
+                                let mut pixel_values = Vec::new();
+                                let mut position_ids = Vec::new();
+                                for img in &ls.downscaled_images[ls.next_image..end_img] {
+                                    let prep = patchify_gemma_downscaled(img, max_soft_tokens)
+                                        .map_err(map_engine_error)?;
+                                    pixel_values.extend_from_slice(&prep.pixel_values);
+                                    position_ids.extend_from_slice(&prep.position_ids);
+                                }
+                                let soft = full
+                                    .vision
+                                    .encode_with_trace(
+                                        &pixel_values,
+                                        &position_ids,
+                                        count,
+                                        max_patches,
+                                        |_, _, _| Ok(()),
+                                    )
+                                    .map_err(map_engine_error)?;
+                                ls.vision_soft_tokens.extend_from_slice(&soft);
+                                ls.next_image = end_img;
+                                return Ok(LargeStepOutcome::MoreMedia(ls));
+                            }
+                            if ls.next_audio < ls.preprocessed_audios.len() {
+                                let aud_cap = chunk_cap.clamp(1, 2);
+                                let end_aud =
+                                    (ls.next_audio + aud_cap).min(ls.preprocessed_audios.len());
+                                let soft = full
+                                    .audio
+                                    .encode_clips_with_trace(
+                                        &ls.preprocessed_audios[ls.next_audio..end_aud],
+                                        |_, _, _| Ok(()),
+                                    )
+                                    .map_err(map_engine_error)?;
+                                ls.audio_soft_tokens.extend_from_slice(&soft);
+                                ls.next_audio = end_aud;
+                                return Ok(LargeStepOutcome::MoreMedia(ls));
+                            }
+
+                            let cu_seqlens = [0usize, ls.input_ids.len()];
+                            let img_feats = (!ls.vision_soft_tokens.is_empty())
+                                .then_some(ls.vision_soft_tokens.as_slice());
+                            let aud_feats = (!ls.audio_soft_tokens.is_empty())
+                                .then_some(ls.audio_soft_tokens.as_slice());
+                            let raw = full
+                                .text
+                                .encode_packed_with_multimodal(
+                                    &ls.input_ids,
+                                    &cu_seqlens,
+                                    img_feats,
+                                    aud_feats,
+                                )
+                                .map_err(map_engine_error)?;
+                            let vec = slice_or_normalize_gemma_rows(
+                                &raw,
+                                full.text.config().embedding_dim,
+                                dimensions,
+                                normalize,
+                            );
+                            Ok(LargeStepOutcome::FinishedSample {
+                                vec,
+                                tokens: ls.input_ids.len(),
+                            })
                         })
                     })
                     .await;
-                    let compute_micros =
+
+                    let elapsed_us =
                         u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    let res = match result {
-                        Ok(Ok(mut c)) => {
-                            c.worker_group = wg_id;
-                            c.batch_samples = batch_samples;
-                            c.queue_micros = queue_micros;
-                            c.compute_micros = compute_micros;
-                            Ok(c)
+                    pending.compute_micros = pending.compute_micros.saturating_add(elapsed_us);
+
+                    match step {
+                        Ok(Ok(LargeStepOutcome::MoreMedia(next_ls))) => {
+                            pending.large_sample = Some(next_ls);
+                            if let Some(live) = check_live_heavy(pending) {
+                                work_queue.requeue_heavy_front(live);
+                            }
                         }
-                        Ok(Err(e)) => Err(e),
-                        Err(e) => Err(ApiError::internal(format!("inference worker failed: {e}"))),
-                    };
-                    let _ = response.send(res);
+                        Ok(Ok(LargeStepOutcome::FinishedSample { vec, tokens })) => {
+                            pending.all_vectors.extend_from_slice(&vec);
+                            pending.total_tokens += tokens;
+                            pending.next_idx += 1;
+                            if pending.next_idx < pending.request.samples.len() {
+                                if let Some(live) = check_live_heavy(pending) {
+                                    work_queue.requeue_heavy_front(live);
+                                }
+                            } else {
+                                let total_samples = pending.request.samples.len();
+                                let q_us = pending.first_queue_micros.unwrap_or(0);
+                                let _ = pending.response.send(Ok(ComputedEmbeddings {
+                                    model_id: pending.request.model.id(),
+                                    vectors: pending.all_vectors,
+                                    count: total_samples,
+                                    dimensions: pending.request.dimensions,
+                                    prompt_tokens: pending.total_tokens,
+                                    encoding_format: pending.request.encoding_format,
+                                    worker_group: wg_id,
+                                    batch_samples: total_samples,
+                                    queue_micros: q_us,
+                                    compute_micros: pending.compute_micros,
+                                }));
+                            }
+                        }
+                        Ok(Err(api_err)) => {
+                            let _ = pending.response.send(Err(api_err));
+                        }
+                        Err(join_err) => {
+                            let _ = pending.response.send(Err(ApiError::internal(format!(
+                                "inference worker failed: {join_err}"
+                            ))));
+                        }
+                    }
                     continue;
                 }
 
-                let chunk_cap = max_batch_size.clamp(1, 4);
-                let total_samples = request.samples.len();
-                let dimensions = request.dimensions;
-                let encoding_format = request.encoding_format;
-                let normalize = request.normalize;
-                let model = request.model;
-                let max_soft_tokens = request.max_soft_tokens;
-                let prompt = request.prompt.clone();
-
-                let compute_started = Instant::now();
-                let queue_micros = u64::try_from(
-                    compute_started
-                        .saturating_duration_since(enqueued_at)
-                        .as_micros(),
-                )
-                .unwrap_or(u64::MAX);
-                let mut all_vectors = Vec::with_capacity(total_samples * dimensions);
-                let mut total_tokens = 0usize;
-                let mut abort_outcome: Option<Option<ApiError>> = None;
-
-                for chunk in request.samples.chunks(chunk_cap) {
-                    if response.is_closed() {
-                        metrics.record_cancel_once(&cancelled_flag);
-                        abort_outcome = Some(None);
+                // Standard multi-sample heavy sub-batch: bound by both sample count and media parts (`<= chunk_cap`).
+                let total_samples = pending.request.samples.len();
+                let mut end_idx = cur_idx;
+                let mut chunk_media = 0usize;
+                while end_idx < total_samples && (end_idx - cur_idx) < chunk_cap {
+                    let m = pending.request.samples[end_idx]
+                        .parts
+                        .iter()
+                        .filter(|p| !matches!(p, InputPart::Text(_)))
+                        .count()
+                        .max(1);
+                    if end_idx > cur_idx && chunk_media + m > chunk_cap {
                         break;
                     }
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        abort_outcome = Some(Some(ApiError::gateway_timeout(
-                            "request timed out during image batch execution",
-                        )));
-                        break;
-                    }
-                    let chunk_vec = chunk.to_vec();
-                    let prompt_cl = prompt.clone();
-                    let wg = group.clone();
-                    let worker_models = models.clone();
-                    let step = tokio::task::spawn_blocking(move || {
-                        wg.install(|| {
-                            compute_heavy_subbatch(
-                                &worker_models,
-                                model,
-                                &chunk_vec,
-                                prompt_cl.as_deref(),
-                                max_soft_tokens,
-                                dimensions,
-                                normalize,
-                            )
-                        })
-                    })
-                    .await;
-                    match step {
-                        Ok(Ok((vecs, toks))) => {
-                            all_vectors.extend_from_slice(&vecs);
-                            total_tokens += toks;
-                        }
-                        Ok(Err(api_err)) => {
-                            abort_outcome = Some(Some(api_err));
-                            break;
-                        }
-                        Err(join_err) => {
-                            abort_outcome = Some(Some(ApiError::internal(format!(
-                                "inference worker failed: {join_err}"
-                            ))));
-                            break;
-                        }
-                    }
+                    chunk_media += m;
+                    end_idx += 1;
                 }
-                let compute_micros =
-                    u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                drop(_ticket);
-                match abort_outcome {
-                    None => {
-                        let _ = response.send(Ok(ComputedEmbeddings {
-                            model_id: model.id(),
-                            vectors: all_vectors,
-                            count: total_samples,
+
+                let chunk_vec = pending.request.samples[cur_idx..end_idx].to_vec();
+                let prompt_cl = pending.request.prompt.clone();
+                let model = pending.request.model;
+                let max_soft_tokens = pending.request.max_soft_tokens;
+                let dimensions = pending.request.dimensions;
+                let normalize = pending.request.normalize;
+                let wg = group.clone();
+                let worker_models = models.clone();
+                let step = tokio::task::spawn_blocking(move || {
+                    wg.install(|| {
+                        compute_heavy_subbatch(
+                            &worker_models,
+                            model,
+                            &chunk_vec,
+                            prompt_cl.as_deref(),
+                            max_soft_tokens,
                             dimensions,
-                            prompt_tokens: total_tokens,
-                            encoding_format,
-                            worker_group: wg_id,
-                            batch_samples: total_samples,
-                            queue_micros,
-                            compute_micros,
-                        }));
+                            normalize,
+                        )
+                    })
+                })
+                .await;
+
+                let elapsed_us =
+                    u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                pending.compute_micros = pending.compute_micros.saturating_add(elapsed_us);
+
+                match step {
+                    Ok(Ok((vecs, toks))) => {
+                        pending.all_vectors.extend_from_slice(&vecs);
+                        pending.total_tokens += toks;
+                        pending.next_idx = end_idx;
+                        if pending.next_idx < total_samples {
+                            if let Some(live) = check_live_heavy(pending) {
+                                work_queue.requeue_heavy_front(live);
+                            }
+                        } else {
+                            let q_us = pending.first_queue_micros.unwrap_or(0);
+                            let _ = pending.response.send(Ok(ComputedEmbeddings {
+                                model_id: model.id(),
+                                vectors: pending.all_vectors,
+                                count: total_samples,
+                                dimensions,
+                                prompt_tokens: pending.total_tokens,
+                                encoding_format: pending.request.encoding_format,
+                                worker_group: wg_id,
+                                batch_samples: total_samples,
+                                queue_micros: q_us,
+                                compute_micros: pending.compute_micros,
+                            }));
+                        }
                     }
-                    Some(Some(err)) => {
-                        let _ = response.send(Err(err));
+                    Ok(Err(api_err)) => {
+                        let _ = pending.response.send(Err(api_err));
                     }
-                    Some(None) => {}
+                    Err(join_err) => {
+                        let _ = pending.response.send(Err(ApiError::internal(format!(
+                            "inference worker failed: {join_err}"
+                        ))));
+                    }
                 }
             }
+
             WorkItem::Tag(pending) => {
-                let PendingTagRequest {
-                    request,
-                    enqueued_at,
-                    deadline,
-                    cancelled_flag,
-                    _ticket,
-                    response,
-                } = pending;
-                let wg_id = group.id();
+                let Some(mut pending) = check_live_tag(pending) else {
+                    continue;
+                };
                 let Some(tagger_ref) = &models.tagger else {
-                    let _ = response.send(Err(ApiError::model_not_found(
+                    let _ = pending.response.send(Err(ApiError::model_not_found(
                         "pixai-tagger-v1.0",
                         &models.loaded_model_ids(),
                     )));
@@ -4510,102 +5637,189 @@ async fn group_worker_loop(
                 let num_patches = tagger_ref.model.config().num_patches();
                 let img_size = tagger_ref.model.config().img_size;
                 let plane_bytes = 3 * img_size * img_size;
-                let precision = if tagger_ref.dir.is_w8a8_quantized() {
-                    "w8a8".to_owned()
-                } else {
-                    tagger_ref.dir.metadata().precision.clone()
-                };
-
-                let total_samples = request.items.len();
                 let chunk_cap = max_batch_size.clamp(1, 2);
+
                 let compute_started = Instant::now();
-                let queue_micros = u64::try_from(
-                    compute_started
-                        .saturating_duration_since(enqueued_at)
-                        .as_micros(),
-                )
-                .unwrap_or(u64::MAX);
+                let _ = record_first_queue_micros(
+                    &mut pending.first_queue_micros,
+                    pending.enqueued_at,
+                    compute_started,
+                );
 
-                let mut all_probs = Vec::with_capacity(total_samples * num_classes);
-                let mut item_meta = Vec::with_capacity(total_samples);
-                for it in &request.items {
-                    item_meta.push((it.width, it.height, it.format));
+                let total_samples = pending.request.items.len();
+                let cur_idx = pending.next_idx;
+                let end_idx = (cur_idx + chunk_cap).min(total_samples);
+                let count = end_idx - cur_idx;
+                let mut flat_chw = Vec::with_capacity(count * plane_bytes);
+                for it in &mut pending.request.items[cur_idx..end_idx] {
+                    if let Some(chw) = it.chw_u8.take() {
+                        flat_chw.extend_from_slice(&chw);
+                    }
                 }
-                let mut abort_outcome: Option<Option<ApiError>> = None;
 
-                for chunk in request.items.chunks(chunk_cap) {
-                    if response.is_closed() {
-                        metrics.record_cancel_once(&cancelled_flag);
-                        abort_outcome = Some(None);
-                        break;
-                    }
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        abort_outcome = Some(Some(ApiError::gateway_timeout(
-                            "request timed out during tagger execution",
-                        )));
-                        break;
-                    }
-                    let count = chunk.len();
-                    let mut flat_chw = Vec::with_capacity(count * plane_bytes);
-                    for it in chunk {
-                        if let Some(chw) = &it.chw_u8 {
-                            flat_chw.extend_from_slice(chw);
-                        }
-                    }
-                    let wg = group.clone();
-                    let worker_models = models.clone();
-                    let step = tokio::task::spawn_blocking(move || {
-                        wg.install(|| {
-                            let tagger = worker_models
-                                .tagger
-                                .as_ref()
-                                .ok_or_else(|| Error::new("tagger model not loaded"))?;
-                            tagger.model.encode_u8_chw_probs(&flat_chw, count)
-                        })
+                let _compute_guard = ActiveComputeGuard::enter(state.clone());
+                let wg = group.clone();
+                let worker_models = models.clone();
+                let step = tokio::task::spawn_blocking(move || {
+                    wg.install(|| {
+                        let tagger = worker_models
+                            .tagger
+                            .as_ref()
+                            .ok_or_else(|| Error::new("tagger model not loaded"))?;
+                        tagger.model.encode_u8_chw_probs(&flat_chw, count)
                     })
-                    .await;
-                    match step {
-                        Ok(Ok(probs)) => all_probs.extend_from_slice(&probs),
-                        Ok(Err(err)) => {
-                            abort_outcome = Some(Some(map_engine_error(err)));
-                            break;
-                        }
-                        Err(join_err) => {
-                            abort_outcome = Some(Some(ApiError::internal(format!(
-                                "tagger worker failed: {join_err}"
-                            ))));
-                            break;
-                        }
-                    }
-                }
-                let compute_micros =
+                })
+                .await;
+
+                let elapsed_us =
                     u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                drop(_ticket);
-                match abort_outcome {
-                    None => {
-                        let _ = response.send(Ok(ComputedTags {
-                            precision,
-                            items: item_meta,
-                            probs: all_probs,
-                            num_classes,
-                            prompt_tokens: total_samples * num_patches,
-                            score_floor: request.score_floor,
-                            encoding_format: request.encoding_format,
-                            caption_options: request.caption_options,
-                            include_scored: request.include_scored,
-                            worker_group: wg_id,
-                            batch_samples: total_samples,
-                            queue_micros,
-                            compute_micros,
-                        }));
+                pending.compute_micros = pending.compute_micros.saturating_add(elapsed_us);
+
+                match step {
+                    Ok(Ok(probs)) => {
+                        pending.all_probs.extend_from_slice(&probs);
+                        pending.next_idx = end_idx;
+                        if pending.next_idx < total_samples {
+                            if let Some(live) = check_live_tag(pending) {
+                                work_queue.requeue_tag_front(live);
+                            }
+                        } else {
+                            let precision = if tagger_ref.dir.is_w8a8_quantized() {
+                                "w8a8".to_owned()
+                            } else {
+                                tagger_ref.dir.metadata().precision.clone()
+                            };
+                            let q_us = pending.first_queue_micros.unwrap_or(0);
+                            let _ = pending.response.send(Ok(ComputedTags {
+                                precision,
+                                items: pending.item_meta,
+                                probs: pending.all_probs,
+                                num_classes,
+                                prompt_tokens: total_samples * num_patches,
+                                score_floor: pending.request.score_floor,
+                                encoding_format: pending.request.encoding_format,
+                                caption_options: pending.request.caption_options,
+                                include_scored: pending.request.include_scored,
+                                worker_group: wg_id,
+                                batch_samples: total_samples,
+                                queue_micros: q_us,
+                                compute_micros: pending.compute_micros,
+                            }));
+                        }
                     }
-                    Some(Some(err)) => {
-                        let _ = response.send(Err(err));
+                    Ok(Err(err)) => {
+                        let _ = pending.response.send(Err(map_engine_error(err)));
                     }
-                    Some(None) => {}
+                    Err(join_err) => {
+                        let _ = pending.response.send(Err(ApiError::internal(format!(
+                            "tagger worker failed: {join_err}"
+                        ))));
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(unix)]
+struct BoundUnixSocket {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl BoundUnixSocket {
+    /// Safely bind `--unix-socket` (`SRV-06`, `SRV-16`):
+    /// - Never deletes a non-socket file or directory.
+    /// - Probes an existing socket with `connect()` and refuses to start if another server is
+    ///   listening on it; removes it only on `ECONNREFUSED` (stale socket).
+    /// - Records `(st_dev, st_ino)` so Drop only unlinks the exact socket inode this process created.
+    fn bind(uds_path: &Path) -> Result<(UnixListener, Self)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        match std::fs::symlink_metadata(uds_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(Error::new(format!(
+                        "refusing to bind --unix-socket {}: path already exists and is not a socket",
+                        uds_path.display()
+                    )));
+                }
+                match std::os::unix::net::UnixStream::connect(uds_path) {
+                    Ok(_) => {
+                        return Err(Error::new(format!(
+                            "unix socket {} is already active (another server is listening)",
+                            uds_path.display()
+                        )));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        std::fs::remove_file(uds_path).map_err(|e| {
+                            Error::new(format!(
+                                "remove stale unix socket {}: {e}",
+                                uds_path.display()
+                            ))
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(Error::new(format!(
+                            "cannot verify existing unix socket {}: {err}",
+                            uds_path.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(Error::new(format!(
+                    "inspect unix socket {}: {err}",
+                    uds_path.display()
+                )));
+            }
+        }
+        if let Some(parent) = uds_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::new(format!(
+                    "create parent directory for unix socket {}: {e}",
+                    uds_path.display()
+                ))
+            })?;
+        }
+        let listener = UnixListener::bind(uds_path)
+            .map_err(|e| Error::new(format!("bind unix socket {}: {e}", uds_path.display())))?;
+        let bound_meta = std::fs::symlink_metadata(uds_path).map_err(|e| {
+            Error::new(format!(
+                "stat bound unix socket {}: {e}",
+                uds_path.display()
+            ))
+        })?;
+        Ok((
+            listener,
+            Self {
+                path: uds_path.to_path_buf(),
+                dev: bound_meta.dev(),
+                ino: bound_meta.ino(),
+            },
+        ))
+    }
+
+    fn unlink_if_owned(&self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BoundUnixSocket {
+    fn drop(&mut self) {
+        self.unlink_if_owned();
     }
 }
 
@@ -4686,11 +5900,25 @@ pub fn serve(config: ServerConfig) -> Result<()> {
             "--max-audio-seconds must be positive and finite",
         ));
     }
+    if config.embeddinggemma_dir.is_none()
+        && config.siglip2_dir.is_none()
+        && config.tagger_dir.is_none()
+    {
+        return Err(Error::new(
+            "serve requires at least one of --embeddinggemma-dir, --siglip2-dir, or --tagger-dir",
+        ));
+    }
     let tcp_enabled = !config.host.is_empty() && config.port > 0;
     let uds_enabled = config.unix_socket.is_some();
     if !tcp_enabled && !uds_enabled {
         return Err(Error::new(
             "serve requires at least a TCP endpoint (--host/--port) or --unix-socket",
+        ));
+    }
+    #[cfg(not(unix))]
+    if config.unix_socket.is_some() {
+        return Err(Error::new(
+            "--unix-socket is only supported on Unix platforms",
         ));
     }
 
@@ -4713,7 +5941,7 @@ async fn periodic_stats_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ticker.tick().await; // consume immediate initial tick
+    ticker.tick().await;
 
     let m = &state.metrics;
     let mut prev_ok = 0u64;
@@ -4729,7 +5957,6 @@ async fn periodic_stats_loop(
                 let ok = m.requests_ok.load(Ordering::Relaxed);
                 let err = m.requests_bad_request.load(Ordering::Relaxed)
                     + m.requests_overloaded.load(Ordering::Relaxed)
-                    + m.requests_draining.load(Ordering::Relaxed)
                     + m.requests_timed_out.load(Ordering::Relaxed)
                     + m.requests_cancelled.load(Ordering::Relaxed)
                     + m.requests_internal_error.load(Ordering::Relaxed);
@@ -4808,6 +6035,28 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         return Err(Error::new("no worker groups initialized"));
     }
 
+    // Bind TCP and Unix domain socket listeners BEFORE loading multi-GiB model weights (`SRV-16`, `SRV-06`).
+    let mut endpoints = Vec::new();
+    let bound_tcp = if !config.host.is_empty() && config.port > 0 {
+        let address = format!("{}:{}", config.host, config.port);
+        let listener = TcpListener::bind(&address)
+            .await
+            .map_err(|e| Error::new(format!("bind TCP {address}: {e}")))?;
+        endpoints.push(format!("http://{address}"));
+        Some(listener)
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let (bound_uds, uds_guard) = if let Some(uds_path) = &config.unix_socket {
+        let (listener, guard) = BoundUnixSocket::bind(uds_path)?;
+        endpoints.push(format!("unix://{}", uds_path.display()));
+        (Some(listener), Some(guard))
+    } else {
+        (None, None)
+    };
+
     // Allocate one 2 MiB THP `ModelSet` replica per distinct NUMA node, faulted directly inside
     // a thread pinned to that NUMA node so pages bind to local DRAM channels.
     let mut numa_models: BTreeMap<u32, Arc<ModelSet>> = BTreeMap::new();
@@ -4835,6 +6084,12 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(decode_threads)
             .thread_name(|idx| format!("picurate-decode-{idx}"))
+            .panic_handler(|_| {
+                error!(
+                    event = "decode_worker_panic",
+                    "caught unexpected panic on Stage-1 decode thread"
+                );
+            })
             .build()
             .map_err(|error| Error::new(format!("build decode worker pool: {error}")))?,
     );
@@ -4842,22 +6097,14 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     let work_queue = Arc::new(SharedWorkQueue::new());
     let metrics = Arc::new(ServerMetrics::default());
 
-    for group in groups {
-        let replica = numa_models[&group.numa_node()].clone();
-        tokio::spawn(group_worker_loop(
-            group.clone(),
-            replica,
-            metrics.clone(),
-            work_queue.clone(),
-            config.max_batch_size,
-            config.batch_window_ms,
-        ));
-    }
-
     let queue_depth_sem = Arc::new(Semaphore::new(config.max_queue_depth));
     let queue_bytes_sem = Arc::new(Semaphore::new(
         bytes_to_permits(config.max_queued_bytes) as usize
     ));
+    let ingress_budget = config
+        .max_decode_buffer_bytes
+        .max(config.max_body_bytes.saturating_mul(2));
+    let ingress_bytes_sem = Arc::new(Semaphore::new(bytes_to_permits(ingress_budget) as usize));
     let decode_buffer_sem = Arc::new(Semaphore::new(
         bytes_to_permits(config.max_decode_buffer_bytes) as usize,
     ));
@@ -4868,9 +6115,10 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         work_queue: work_queue.clone(),
         queue_depth_sem,
         queue_bytes_sem,
+        ingress_bytes_sem,
         decode_buffer_sem,
         metrics,
-        draining: AtomicBool::new(false),
+        drain_cut: AtomicBool::new(false),
         drain_notify: Notify::new(),
         total_threads,
         worker_group_count: groups.len(),
@@ -4891,6 +6139,18 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         slow_request_ms: config.slow_request_ms,
     });
 
+    for group in groups {
+        let replica = numa_models[&group.numa_node()].clone();
+        tokio::spawn(group_worker_loop(
+            state.clone(),
+            group.clone(),
+            replica,
+            work_queue.clone(),
+            config.max_batch_size,
+            config.batch_window_ms,
+        ));
+    }
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/readyz", get(readyz))
@@ -4900,25 +6160,13 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         .route("/v1/tag", post(tag_images))
         .route("/v1/tagger/vocabulary", get(tagger_vocabulary))
         .fallback(not_found)
-        .layer(DefaultBodyLimit::max(config.max_body_bytes))
+        .layer(DefaultBodyLimit::disable())
         .with_state(state.clone());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let drain_state = state.clone();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        drain_state.draining.store(true, Ordering::Release);
-        sd_notify("STOPPING=1\n");
-        let _ = shutdown_tx.send(true);
-    });
-
     let mut server_tasks = Vec::new();
-    let mut endpoints = Vec::new();
 
-    if !config.host.is_empty() && config.port > 0 {
-        let address = format!("{}:{}", config.host, config.port);
-        let listener = TcpListener::bind(&address).await?;
-        endpoints.push(format!("http://{address}"));
+    if let Some(listener) = bound_tcp {
         let tcp_app = app.clone();
         let mut rx = shutdown_rx.clone();
         server_tasks.push(tokio::spawn(async move {
@@ -4931,17 +6179,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     }
 
     #[cfg(unix)]
-    let uds_cleanup_path = if let Some(uds_path) = &config.unix_socket {
-        if uds_path.exists() {
-            let _ = std::fs::remove_file(uds_path);
-        }
-        if let Some(parent) = uds_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let listener = UnixListener::bind(uds_path)?;
-        endpoints.push(format!("unix://{}", uds_path.display()));
+    if let Some(listener) = bound_uds {
         let uds_app = app.clone();
         let mut rx = shutdown_rx.clone();
         server_tasks.push(tokio::spawn(async move {
@@ -4951,16 +6189,6 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
                 })
                 .await
         }));
-        Some(uds_path.clone())
-    } else {
-        None
-    };
-
-    #[cfg(not(unix))]
-    if config.unix_socket.is_some() {
-        return Err(Error::new(
-            "--unix-socket is only supported on Unix platforms",
-        ));
     }
 
     let loaded_openai_models = state.models.loaded_model_ids();
@@ -5084,27 +6312,53 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
 
     sd_notify("READY=1\n");
 
+    wait_for_shutdown_signal().await;
+    sd_notify("STOPPING=1\n");
+    let _ = shutdown_tx.send(true);
+
     let drain_deadline_ms = config.drain_timeout_ms;
-    let mut stop_rx = shutdown_rx.clone();
-    let _ = stop_rx.wait_for(|&v| v).await;
     info!(
         event = "draining",
         in_flight = state.metrics.in_flight_requests.load(Ordering::Relaxed),
+        active_compute = state.metrics.active_compute_jobs.load(Ordering::Relaxed),
         drain_timeout_ms = drain_deadline_ms,
     );
 
-    // Wait up to `drain_timeout_ms` for accepted in-flight requests to complete cleanly.
+    // Wait up to `drain_timeout_ms` for accepted in-flight requests to complete cleanly,
+    // while allowing a second SIGINT/SIGTERM to skip the remaining drain (`SRV-18`).
+    // Once `in_flight_requests == 0`, any remaining `active_compute_jobs` belong exclusively to
+    // already-timed-out (504) or disconnected (499) requests whose responses are discarded, so
+    // shutdown does not stall waiting on abandoned work.
+    let mut drain_forced = false;
     if drain_deadline_ms > 0 {
         let drain_fut = async {
             loop {
                 let notified = state.drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if state.metrics.in_flight_requests.load(Ordering::Acquire) == 0 {
                     break;
                 }
                 notified.await;
             }
         };
-        let _ = tokio::time::timeout(Duration::from_millis(drain_deadline_ms), drain_fut).await;
+        tokio::select! {
+            res = tokio::time::timeout(Duration::from_millis(drain_deadline_ms), drain_fut) => {
+                if res.is_err() {
+                    drain_forced = true;
+                }
+            }
+            _ = wait_for_shutdown_signal() => {
+                warn!(event = "drain_aborted", "received second shutdown signal; ending drain immediately");
+                drain_forced = true;
+            }
+        }
+    } else if state.metrics.in_flight_requests.load(Ordering::Acquire) > 0 {
+        drain_forced = true;
+    }
+
+    if drain_forced {
+        state.drain_cut.store(true, Ordering::Release);
     }
     work_queue.close();
     if let Some(handle) = stats_handle {
@@ -5121,8 +6375,8 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     }
 
     #[cfg(unix)]
-    if let Some(uds_path) = uds_cleanup_path {
-        let _ = std::fs::remove_file(uds_path);
+    if let Some(guard) = uds_guard {
+        guard.unlink_if_owned();
     }
 
     let m = &state.metrics;
@@ -5132,7 +6386,6 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         requests_ok = m.requests_ok.load(Ordering::Relaxed),
         requests_bad_request = m.requests_bad_request.load(Ordering::Relaxed),
         requests_overloaded = m.requests_overloaded.load(Ordering::Relaxed),
-        requests_draining = m.requests_draining.load(Ordering::Relaxed),
         requests_timed_out = m.requests_timed_out.load(Ordering::Relaxed),
         requests_cancelled = m.requests_cancelled.load(Ordering::Relaxed),
         requests_error = m.requests_internal_error.load(Ordering::Relaxed),

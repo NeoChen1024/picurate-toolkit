@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from PIL import Image, ImageOps
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView, QStyledItemDelegate
 
+from ..common.images import ALPHA_BG_WHITE255, load_canonical_rgb
 from ..common.qt import Job, qimage
 
 REVIEW_ROLE = Qt.ItemDataRole.UserRole
@@ -37,9 +37,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
 
 def thumbnail(path, size: tuple[int, int]):
-    with Image.open(path) as im:
-        im.draft("RGB", size)  # JPEG: decode at a reduced scale
-        im = ImageOps.exif_transpose(im).convert("RGB")
+    im = load_canonical_rgb(path, background=ALPHA_BG_WHITE255, draft_size=size)
     im.thumbnail(size)
     return qimage(im)
 

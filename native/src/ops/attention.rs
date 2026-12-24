@@ -39,7 +39,20 @@ pub struct AttentionWorkspace {
 }
 
 pub fn with_attention_workspace<R>(f: impl FnOnce(&mut AttentionWorkspace) -> R) -> R {
-    ATTENTION_WORKSPACE.with(|cell| f(&mut cell.borrow_mut()))
+    struct Guard(AttentionWorkspace);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let ws = std::mem::take(&mut self.0);
+            ATTENTION_WORKSPACE.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if ws.scratch.capacity() > slot.scratch.capacity() {
+                    *slot = ws;
+                }
+            });
+        }
+    }
+    let mut guard = Guard(ATTENTION_WORKSPACE.with(|cell| std::mem::take(&mut *cell.borrow_mut())));
+    f(&mut guard.0)
 }
 
 #[derive(Clone, Copy)]

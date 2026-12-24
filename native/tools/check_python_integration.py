@@ -112,6 +112,8 @@ def _start_daemon(binary: Path, gemma_dir: Path, siglip_dir: Path, sock_path: Pa
             "1",
             "--decode-threads",
             "2",
+            "--request-timeout-ms",
+            "120000",
             "--isa",
             isa,
         ],
@@ -355,6 +357,10 @@ def main() -> int:
 
             # Refusal 3: FP32 daemon vs :native-w8a8 DB (and rebind with --force-update)
             if args.siglip_fp32_dir.is_dir():
+                if srv_w8a8 is not None and srv_w8a8.poll() is None:
+                    srv_w8a8.send_signal(signal.SIGTERM)
+                    srv_w8a8.wait(timeout=10)
+                    srv_w8a8 = None
                 srv_fp32 = _start_daemon(args.binary, args.gemma_dir, args.siglip_fp32_dir, fp32_sock, args.isa)
                 res_mismatch = runner.invoke(
                     dedupe_cli,
@@ -400,6 +406,8 @@ def main() -> int:
                     and rebound_len == 8,
                     f"--force-update cleanly rebound embeddings.sqlite to {rebound_id!r} ({rebound_len} rows)",
                 )
+                if res_rebind.exit_code != 0:
+                    print(f"  rebind output:\n{res_rebind.output}", file=sys.stderr)
         finally:
             for proc in (srv_w8a8, srv_fp32):
                 if proc is not None and proc.poll() is None:

@@ -410,12 +410,13 @@ pub fn render_caption(
         if th > 1.0 {
             continue;
         }
+        let th_f32 = th as f32;
         let range = vocab.slices[cat].clone();
         let slice = &probs[range.clone()];
         let mut hits: Vec<(usize, f32)> = slice
             .iter()
             .enumerate()
-            .filter(|(_, p)| (**p as f64) >= th)
+            .filter(|(_, p)| **p >= th_f32)
             .map(|(i, p)| (i, *p))
             .collect();
         // Rust's sort_by is stable, matching numpy's argsort(-p, kind="stable").

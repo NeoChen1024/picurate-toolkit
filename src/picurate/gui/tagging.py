@@ -41,6 +41,7 @@ from ..tagger.captions import (
     Captioner,
     CaptionOptions,
     Vocabulary,
+    format_replacements,
     normalize,
     parse_replacements,
     split_tag_list,
@@ -63,6 +64,8 @@ class TaggingWorkspace(QWidget):
         self.project: Project | None = None
         self.vocab: Vocabulary | None = None
         self.score_floor: float = 0.05
+        self._prev_style: str = STYLES[0]
+        self._loaded_thresholds: dict[str, tuple[bool, float]] = {}
         self.sample_items: list[tuple[bytes, str, int, int, str | None, np.ndarray]] = []
         self.sample_thumbs: dict[bytes, QPixmap] = {}
         self.pool = QThreadPool(self)
@@ -111,7 +114,7 @@ class TaggingWorkspace(QWidget):
 
         self.style_combo = QComboBox()
         self.style_combo.addItems(list(STYLES))
-        self.style_combo.currentTextChanged.connect(self._schedule_preview)
+        self.style_combo.currentTextChanged.connect(self._on_style_changed)
         form.addRow("Caption style", self.style_combo)
 
         self.combine_combo = QComboBox()
@@ -133,8 +136,8 @@ class TaggingWorkspace(QWidget):
         ):
             spin = QDoubleSpinBox()
             spin.setRange(0.0, 2.0)
-            spin.setDecimals(2)
-            spin.setSingleStep(0.02)
+            spin.setDecimals(4)
+            spin.setSingleStep(0.01)
             spin.setValue(default_val)
             spin.valueChanged.connect(self._schedule_preview)
             self.th_spins[cat] = spin
@@ -170,7 +173,7 @@ class TaggingWorkspace(QWidget):
         form.addRow("Prefix tags", self.prefix_edit)
 
         self.always_first_edit = QLineEdit()
-        self.always_first_edit.setPlaceholderText("Leave empty for style default")
+        self.always_first_edit.setPlaceholderText("e.g. 1girl, 1boy (empty = none)")
         self.always_first_edit.textChanged.connect(self._schedule_preview)
         form.addRow("Always first", self.always_first_edit)
 
@@ -279,11 +282,16 @@ class TaggingWorkspace(QWidget):
             w.blockSignals(True)
         try:
             self.style_combo.setCurrentText(opts.style)
+            self._prev_style = opts.style
             self.combine_combo.setCurrentText(combine)
             self.sep_edit.setText(opts.separator)
             defaults = self.vocab.thresholds if self.vocab else {}
+            self._loaded_thresholds = {}
             for cat, spin in self.th_spins.items():
-                spin.setValue(float(opts.thresholds.get(cat, defaults.get(cat, 0.35))))
+                explicit = cat in opts.thresholds
+                val = float(opts.thresholds[cat] if explicit else defaults.get(cat, 0.35))
+                spin.setValue(val)
+                self._loaded_thresholds[cat] = (explicit, val)
             artist_th = opts.thresholds.get("artist", defaults.get("artist", 0.15))
             self.no_artist_check.setChecked(artist_th > 1.0)
             self.th_spins["artist"].setEnabled(not self.no_artist_check.isChecked())
@@ -294,10 +302,20 @@ class TaggingWorkspace(QWidget):
             self.prefix_edit.setText(", ".join(opts.prefix))
             self.always_first_edit.setText(", ".join(opts.always_first))
             self.undesired_edit.setText(", ".join(sorted(opts.undesired)))
-            self.replacements_edit.setText(";".join(f"{k},{v}" for k, v in sorted(opts.replacements.items())))
+            self.replacements_edit.setText(format_replacements(opts.replacements))
         finally:
             for w in widgets:
                 w.blockSignals(False)
+
+    def _on_style_changed(self, style: str) -> None:
+        prev_default = ", ".join(split_tag_list(_DEFAULT_ALWAYS_FIRST.get(self._prev_style, "")))
+        cur_norm = ", ".join(split_tag_list(self.always_first_edit.text()))
+        if cur_norm == prev_default:
+            self.always_first_edit.blockSignals(True)
+            self.always_first_edit.setText(", ".join(split_tag_list(_DEFAULT_ALWAYS_FIRST.get(style, ""))))
+            self.always_first_edit.blockSignals(False)
+        self._prev_style = style
+        self._schedule_preview()
 
     def _no_artist_toggled(self, checked: bool) -> None:
         self.th_spins["artist"].setEnabled(not checked)
@@ -305,13 +323,22 @@ class TaggingWorkspace(QWidget):
 
     def _build_options(self) -> tuple[CaptionOptions, str]:
         style = self.style_combo.currentText()
-        thresholds = {cat: spin.value() for cat, spin in self.th_spins.items()}
+        thresholds: dict[str, float] = {}
+        for cat, spin in self.th_spins.items():
+            ui_val = spin.value()
+            loaded = self._loaded_thresholds.get(cat)
+            if loaded is not None:
+                was_explicit, orig_val = loaded
+                if abs(ui_val - round(orig_val, 4)) < 1e-9:
+                    if was_explicit:
+                        thresholds[cat] = orig_val
+                    continue
+            thresholds[cat] = ui_val
         if self.no_artist_check.isChecked():
             thresholds["artist"] = 2.0
         raw_override = split_tag_list(self.override_artist.text())
         override_artists = [normalize(a.lstrip("@")) for a in raw_override] if raw_override else None
-        raw_first = self.always_first_edit.text().strip()
-        always_first = split_tag_list(raw_first if raw_first else _DEFAULT_ALWAYS_FIRST[style])
+        always_first = split_tag_list(self.always_first_edit.text())
         replacements = parse_replacements(self.replacements_edit.text().strip())
         opts = CaptionOptions(
             style=style,
