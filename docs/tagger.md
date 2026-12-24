@@ -96,17 +96,20 @@ unless `update -f` rebuilds it (keeping the caption options).
 
 The network is reimplemented in `src/picurate/tagger/model.py` without `trust_remote_code`, pinned to a verified
 checkpoint revision; fp32 outputs match the checkpoint's own code to 2e-6. Rotary position embeddings stay in fp32, so
-fp16 (the default on CUDA) stays within ~1e-3 of fp32. Explicit fp32 on CUDA lets matmuls use TF32
+fp16 (the default on CUDA) stays within ~1e-3 of fp32. On CUDA, fp16 and bf16 transformer blocks fuse `mlp.fc1` with
+exact GELU and fuse `mlp.fc2` and global `attn.proj` with residual addition in Triton (with fp32 accumulation), and
+eager runs also fuse QKV splitting with 2D axial RoPE; this brings eager fp16 to ~16.5-17.5 img/s (~1.4x faster at
+batch 16, ~2.4 GiB peak VRAM) on an RTX 4080-class GPU. Explicit fp32 on CUDA lets matmuls use TF32
 (`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--batch-size` defaults to `16` on CUDA
 and `4` on CPU.
 
 `--model` also accepts a packed `picurate-cpu` W8A8 INT8 tagger directory or Hugging Face repo (such as
-`NeoChen1024/pixai-tagger-v1.0-picurate`, ~605 MiB). On CUDA SM >= 7.5, transformer block linears run through fused
-Triton W8A8 kernels (with `torch._int_mm` fallback) while patch embedding, attention pooling, and the classification
-head stay in fp16 (or `--dtype bf16|fp32`). This cuts model VRAM to ~0.6 GiB (~1.9 GiB peak at batch 16), reaches
-~23 img/s with `--compile` on an RTX 4080-class GPU (vs ~16.5 img/s for compiled fp16), and keeps tag F1 at ~0.995
-against fp16. `tags.sqlite` binds these runs to `dtype = w8a8-fp16` (or `w8a8-bf16` / `w8a8-fp32`). On CPU, use
-`--native-model-dir` instead of PyTorch W8A8 for SIMD execution.
+`NeoChen1024/pixai-tagger-v1.0-picurate`, ~605 MiB). On CUDA SM >= 7.5, transformer block linears share the same
+architecture with fused Triton W8A8 kernels (with `torch._int_mm` fallback) while patch embedding, attention pooling,
+and the classification head stay in fp16 (or `--dtype bf16|fp32`). This cuts model VRAM to ~0.6 GiB (~1.9 GiB peak at
+batch 16), reaches ~20.5-23.5 img/s eager and ~23-27 img/s with `--compile` on an RTX 4080-class GPU, and keeps tag F1
+at ~0.995 against fp16. `tags.sqlite` binds these runs to `dtype = w8a8-fp16` (or `w8a8-bf16` / `w8a8-fp32`). On CPU,
+use `--native-model-dir` instead of PyTorch W8A8 for SIMD execution.
 
 When `picurate_native` is installed, directory scanning, batch mtime checks, image decoding, white-background alpha
 compositing, letterboxing, and caption rendering run in Rust without holding the GIL. For PyTorch runs, decoded images

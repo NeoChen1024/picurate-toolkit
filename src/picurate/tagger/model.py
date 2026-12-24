@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,7 +29,7 @@ import torch.nn.functional as F
 import torchvision.transforms.functional as vF
 from safetensors.torch import load_file
 
-from .w8a8_triton import quantize_rowwise_triton, w8a8_int_linear
+from .kernels import fp_fused_linear, qkv_split_rope, quantize_rowwise_triton, w8a8_int_linear
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +52,35 @@ def _axial_rope_angles(head_dim: int, side: int, scale: float, theta: float = 10
     return torch.cat([torch.outer(tx, freqs), torch.outer(ty, freqs)], dim=-1)
 
 
-def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Rotate adjacent channel pairs of ``x`` (..., L, D) by the per-token angles; computed in fp32."""
-    xf = x.float().unflatten(-1, (-1, 2))
-    a, b = xf[..., 0], xf[..., 1]
-    return torch.stack([a * cos - b * sin, a * sin + b * cos], dim=-1).flatten(-2).type_as(x)
+class FusedLinear(nn.Linear):
+    """Drop-in ``nn.Linear`` subclass supporting optional fused exact GELU or residual addition.
+
+    Preserves standard ``weight`` / ``bias`` parameter names for ``state_dict`` compatibility while matching
+    :class:`W8A8Linear`'s ``forward(x, residual=None)`` interface.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        bias: bool = True,
+        act_gelu: bool = False,
+        use_triton: bool = True,
+    ):
+        super().__init__(in_features, out_features, bias=bias)
+        self.act_gelu = act_gelu
+        self.use_triton = use_triton
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None) -> torch.Tensor:
+        return fp_fused_linear(
+            x,
+            self.weight,
+            self.bias,
+            residual=residual,
+            act_gelu=self.act_gelu,
+            use_triton=self.use_triton,
+        )
 
 
 class W8A8Linear(nn.Module):
@@ -116,6 +141,9 @@ class W8A8Linear(nn.Module):
         return out.reshape(*orig_shape[:-1], self.out_features)
 
 
+LinearFactory = Callable[[str, int, int, bool], nn.Module]
+
+
 class Attention(nn.Module):
     def __init__(
         self,
@@ -123,20 +151,15 @@ class Attention(nn.Module):
         num_heads: int,
         side: int,
         rope_scale: float,
+        make_linear: LinearFactory,
         *,
-        quantized: bool = False,
-        qkv_smooth: bool = False,
-        proj_smooth: bool = False,
         use_triton: bool = True,
     ):
         super().__init__()
         self.num_heads = num_heads
-        if quantized:
-            self.qkv: nn.Module = W8A8Linear(dim, dim * 3, has_smooth=qkv_smooth, use_triton=use_triton)
-            self.proj: nn.Module = W8A8Linear(dim, dim, has_smooth=proj_smooth, use_triton=use_triton)
-        else:
-            self.qkv = nn.Linear(dim, dim * 3)
-            self.proj = nn.Linear(dim, dim)
+        self.use_triton = use_triton
+        self.qkv = make_linear("attn.qkv", dim, dim * 3, False)
+        self.proj = make_linear("attn.proj", dim, dim, False)
         angles = _axial_rope_angles(dim // num_heads, side, rope_scale)
         # Not in the checkpoint; kept fp32 whatever the model dtype (see ``load_model``).
         self.register_buffer("rope_cos", angles.cos(), persistent=False)
@@ -144,46 +167,20 @@ class Attention(nn.Module):
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None) -> torch.Tensor:
         B, H, W, C = x.shape
-        L = H * W
-        q, k, v = self.qkv(x).reshape(B, L, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4).unbind(0)
-        q = _apply_rope(q, self.rope_cos, self.rope_sin)
-        k = _apply_rope(k, self.rope_cos, self.rope_sin)
+        q, k, v = qkv_split_rope(self.qkv(x), self.rope_cos, self.rope_sin, self.num_heads, use_triton=self.use_triton)
         x = F.scaled_dot_product_attention(q, k, v)
-        out_in = x.transpose(1, 2).reshape(B, H, W, C)
-        if isinstance(self.proj, W8A8Linear):
-            return self.proj(out_in, residual=residual)
-        out = self.proj(out_in)
-        return out if residual is None else residual + out
+        return self.proj(x.transpose(1, 2).reshape(B, H, W, C), residual=residual)
 
 
 class Mlp(nn.Module):
-    def __init__(
-        self,
-        dim: int,
-        hidden: int,
-        *,
-        quantized: bool = False,
-        fc1_smooth: bool = False,
-        fc2_smooth: bool = False,
-        use_triton: bool = True,
-    ):
+    def __init__(self, dim: int, hidden: int, make_linear: LinearFactory):
         super().__init__()
-        if quantized:
-            # Fuse exact GELU directly into fc1's epilogue to avoid an extra full-hidden-size VRAM pass.
-            self.fc1: nn.Module = W8A8Linear(dim, hidden, has_smooth=fc1_smooth, act_gelu=True, use_triton=use_triton)
-            self.act: nn.Module = nn.Identity()
-            self.fc2: nn.Module = W8A8Linear(hidden, dim, has_smooth=fc2_smooth, use_triton=use_triton)
-        else:
-            self.fc1 = nn.Linear(dim, hidden)
-            self.act = nn.GELU()
-            self.fc2 = nn.Linear(hidden, dim)
+        # Fuse exact GELU directly into fc1's epilogue for both FP16/BF16 and W8A8.
+        self.fc1 = make_linear("mlp.fc1", dim, hidden, True)
+        self.fc2 = make_linear("mlp.fc2", hidden, dim, False)
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None) -> torch.Tensor:
-        h = self.act(self.fc1(x))
-        if isinstance(self.fc2, W8A8Linear):
-            return self.fc2(h, residual=residual)
-        out = self.fc2(h)
-        return out if residual is None else residual + out
+        return self.fc2(self.fc1(x), residual=residual)
 
 
 class Block(nn.Module):
@@ -197,37 +194,17 @@ class Block(nn.Module):
         grid: int,
         window: int,
         rope_pt: int,
+        make_linear: LinearFactory,
         *,
-        quantized: bool = False,
-        qkv_smooth: bool = False,
-        proj_smooth: bool = False,
-        fc1_smooth: bool = False,
-        fc2_smooth: bool = False,
         use_triton: bool = True,
     ):
         super().__init__()
         self.window = window
         side = window or grid
         self.norm1 = nn.LayerNorm(dim, eps=1e-5)
-        self.attn = Attention(
-            dim,
-            num_heads,
-            side,
-            rope_pt / side,
-            quantized=quantized,
-            qkv_smooth=qkv_smooth,
-            proj_smooth=proj_smooth,
-            use_triton=use_triton,
-        )
+        self.attn = Attention(dim, num_heads, side, rope_pt / side, make_linear, use_triton=use_triton)
         self.norm2 = nn.LayerNorm(dim, eps=1e-5)
-        self.mlp = Mlp(
-            dim,
-            mlp_hidden,
-            quantized=quantized,
-            fc1_smooth=fc1_smooth,
-            fc2_smooth=fc2_smooth,
-            use_triton=use_triton,
-        )
+        self.mlp = Mlp(dim, mlp_hidden, make_linear)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shortcut = x
@@ -368,6 +345,21 @@ class ViTDetTagger(nn.Module):
             self._pre_tiled_pos = False
         self.ln_pre = nn.LayerNorm(dim, eps=1e-5)
         flags = smooth_flags or {}
+
+        def make_block_factory(idx: int) -> LinearFactory:
+            def make_linear(name: str, in_f: int, out_f: int, act_gelu: bool) -> nn.Module:
+                if quantized:
+                    return W8A8Linear(
+                        in_f,
+                        out_f,
+                        has_smooth=flags.get(f"blocks.{idx}.{name}", False),
+                        act_gelu=act_gelu,
+                        use_triton=use_triton,
+                    )
+                return FusedLinear(in_f, out_f, act_gelu=act_gelu, use_triton=use_triton)
+
+            return make_linear
+
         self.blocks = nn.ModuleList(
             Block(
                 dim,
@@ -376,11 +368,7 @@ class ViTDetTagger(nn.Module):
                 grid,
                 0 if i in cfg.global_blocks else cfg.window_size,
                 cfg.rope_pt,
-                quantized=quantized,
-                qkv_smooth=flags.get(f"blocks.{i}.attn.qkv", False),
-                proj_smooth=flags.get(f"blocks.{i}.attn.proj", False),
-                fc1_smooth=flags.get(f"blocks.{i}.mlp.fc1", False),
-                fc2_smooth=flags.get(f"blocks.{i}.mlp.fc2", False),
+                make_block_factory(i),
                 use_triton=use_triton,
             )
             for i in range(cfg.depth)
@@ -618,7 +606,7 @@ def load_model(
         config = raw_config
         cfg = TaggerConfig.from_json(config)
         with torch.device("meta"):
-            net = ViTDetTagger(cfg)
+            net = ViTDetTagger(cfg, use_triton=use_triton)
         # The RoPE tables are computed on the CPU explicitly, so they are real tensors even under the meta context.
         net.load_state_dict(load_file(weights_path), strict=True, assign=True)
 
