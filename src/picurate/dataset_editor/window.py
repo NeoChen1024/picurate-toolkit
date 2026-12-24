@@ -12,10 +12,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -31,21 +28,25 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
-    QTextBrowser,
     QTextEdit,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
-from ..common.images import PathFilter
 from ..common.qt import Job
 from ..project.project import Project, check_image_size, validate_source
 from .canvas import Canvas, ThumbnailDelegate, Thumbnails
 from .caption_editor import CaptionEditor
+from .dialogs import (
+    create_help_dialog,
+    prompt_export_options,
+    prompt_import_images,
+    prompt_inference_settings,
+)
 from .mask_editor import MaskEditor
 from .render import export_project, load_image, render, save_repair
-from .repair import MODEL_DEFAULTS, InferenceEngine
+from .repair import InferenceEngine
 from .tags import TagIndex
 
 # Automatic: excluded when a decided duplicate group does not keep the image.
@@ -334,58 +335,7 @@ class Window(QMainWindow):
 
     def show_help(self):
         if not hasattr(self, "help_dialog"):
-            self.help_dialog = QDialog(self)
-            self.help_dialog.setWindowTitle("Help — Keyboard Shortcuts")
-            self.help_dialog.resize(680, 640)
-            layout = QVBoxLayout(self.help_dialog)
-            browser = QTextBrowser()
-            browser.setHtml("""
-                <h2>Keyboard Shortcuts</h2>
-                <h3>General</h3>
-                <table cellspacing="8">
-                <tr><td><b>F1</b></td><td>Open this help</td></tr>
-                <tr><td><b>Ctrl+N</b></td><td>New project</td></tr>
-                <tr><td><b>Ctrl+O</b></td><td>Open project</td></tr>
-                <tr><td><b>Ctrl+S</b></td><td>Save edit records</td></tr>
-                <tr><td><b>Z / X</b></td><td>Previous / next image</td></tr>
-                <tr><td><b>Alt+Left / Alt+Right</b></td><td>Previous / next image (also while editing text)</td></tr>
-                <tr><td><b>C</b></td><td>Cycle Unreviewed → Approved → Skipped</td></tr>
-                <tr><td><b>E</b></td><td>Cycle exclusion: automatic → force keep → force exclude</td></tr>
-                <tr><td><b>A / S</b></td><td>Crop / Watermark Fill mode; exit Preview</td></tr>
-                <tr><td><b>D</b></td><td>Toggle Preview</td></tr>
-                <tr><td><b>F</b></td><td>Focus the caption editor</td></tr>
-                </table>
-                <p>Z, X, C, A, S, D and F are disabled in text and numeric inputs.</p>
-                <h3>Image canvas</h3>
-                <table cellspacing="8">
-                <tr><td><b>Wheel up / down</b></td><td>Previous / next image</td></tr>
-                <tr><td><b>Ctrl+wheel</b></td><td>Zoom in / out</td></tr>
-                <tr><td><b>Space+left drag</b></td><td>Pan (middle-button drag also works)</td></tr>
-                <tr><td><b>Arrow keys</b></td><td>Move the crop by 1 pixel in Crop mode</td></tr>
-                <tr><td><b>Shift+arrow keys</b></td><td>Move the crop by 10 pixels</td></tr>
-                </table>
-                <p>Click Preview to toggle the output view. Click it again to return to the previous tool.
-                Image undo/redo is available through the Undo Image / Redo buttons.</p>
-                <h3>Caption editor</h3>
-                <table cellspacing="8">
-                <tr><td><b>Ctrl+R</b></td><td>Show completion candidates</td></tr>
-                <tr><td><b>Tab</b></td><td>Accept the selected completion; with the list closed, open it (never a tab character)</td></tr>
-                <tr><td><b>Up / Down</b></td><td>Select a candidate when the list is open</td></tr>
-                <tr><td><b>Enter</b></td><td>Insert a newline; never accept a completion</td></tr>
-                <tr><td><b>Comma</b></td><td>Insert a comma and end completion</td></tr>
-                <tr><td><b>Esc</b></td><td>Dismiss completion; if already closed, return focus to the image canvas</td></tr>
-                <tr><td><b>Ctrl+W</b></td><td>Delete the preceding word</td></tr>
-                <tr><td><b>Ctrl+U / Ctrl+K</b></td><td>Delete to the start / end of the line</td></tr>
-                <tr><td><b>Ctrl+Z</b></td><td>Undo a text edit</td></tr>
-                <tr><td><b>Ctrl+A / C / X / V</b></td><td>Select all / copy / cut / paste</td></tr>
-                </table>
-                <p>Ctrl+W/U/K delete the selection if there is one. Selecting a tag or placing the caret
-                inside it highlights its other duplicates in yellow. Manual text is never auto-corrected.</p>
-            """)
-            layout.addWidget(browser)
-            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-            buttons.rejected.connect(self.help_dialog.reject)
-            layout.addWidget(buttons)
+            self.help_dialog = create_help_dialog(self)
         self.help_dialog.show()
         self.help_dialog.raise_()
         self.help_dialog.activateWindow()
@@ -418,55 +368,12 @@ class Window(QMainWindow):
         if not self.project:
             self.error("Create or open a project first")
             return
-        current = {**MODEL_DEFAULTS, **self.project.settings.get("inference", {})}
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Project Settings — Inference")
-        form = QFormLayout(dialog)
-        backend = QComboBox()
-        backend.addItems(["Hi-SAM", "SAM-TS", "SAM 2.1", "Manual"])
-        backend.setCurrentText(current["mask_backend"])
-        form.addRow("Default mask backend", backend)
-        devices = []
-        for key, label in (("mask_device", "Mask device"), ("lama_device", "LaMa device")):
-            combo = QComboBox()
-            combo.setEditable(True)
-            combo.addItems(["Auto", "CPU", "cuda:0", "cuda:1"])
-            combo.setCurrentText(current[key])
-            form.addRow(label, combo)
-            devices.append(combo)
-        expansion = QSpinBox()
-        expansion.setRange(-20, 30)
-        expansion.setValue(current["expansion"])
-        context = QSpinBox()
-        context.setRange(0, 2048)
-        context.setValue(current["context"])
-        offline = QCheckBox("Use cached models only (no downloads)")
-        offline.setChecked(current["offline"])
-        form.addRow("Default mask expansion (px)", expansion)
-        form.addRow("LaMa context padding (px)", context)
-        form.addRow(offline)
-        form.addRow(
-            QLabel(
-                "Weights use Hugging Face's shared cache. Models load on first use.\nExplicit CUDA never silently falls back to CPU. Existing repairs stay unchanged."
-            )
-        )
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if dialog.exec():
-            values = [widget.currentText().strip() for widget in devices]
-            if any(value not in ("Auto", "CPU") and not (value.startswith("cuda:") and value[5:].isdigit()) for value in values):
-                self.error("Device must be Auto, CPU, or cuda:N")
-                return
-            self.project.settings["inference"] = dict(
-                mask_backend=backend.currentText(),
-                mask_device=values[0],
-                lama_device=values[1],
-                expansion=expansion.value(),
-                context=context.value(),
-                offline=offline.isChecked(),
-            )
+        updated, err = prompt_inference_settings(self, self.project.settings.get("inference", {}))
+        if err is not None:
+            self.error(err)
+            return
+        if updated is not None:
+            self.project.settings["inference"] = updated
             self.project.save_settings()
 
     def new_project(self):
@@ -618,49 +525,17 @@ class Window(QMainWindow):
             return
         if not self.save():
             return
-        choice = QMessageBox(self)
-        choice.setWindowTitle("Import Images")
-        choice.setText("Import external images and copy their current captions into this project.")
-        subfolders = QCheckBox("Include subfolders")
-        choice.setCheckBox(subfolders)
-        folder = choice.addButton("Folder…", QMessageBox.ButtonRole.AcceptRole)
-        files = choice.addButton("Image files…", QMessageBox.ButtonRole.AcceptRole)
-        choice.addButton(QMessageBox.StandardButton.Cancel)
-        choice.exec()
-        filters = []
-        if choice.clickedButton() == folder:
-            directory = QFileDialog.getExistingDirectory(self, "Import image folder")
-            paths = [directory] if directory else []
-            while paths:
-                text, ok = QInputDialog.getMultiLineText(
-                    self,
-                    "Import filters",
-                    "Optional rsync-style rules, one per line, first match wins:\n"
-                    "- *_draft.png    exclude by name\n+ */    then + *.png    then - *    only PNG files\n"
-                    "- /raw/    a directory at the top of the folder",
-                )
-                if not ok:
-                    return
-                try:
-                    filters = [PathFilter.parse(line) for line in text.splitlines() if line.strip()]
-                    break
-                except ValueError as error:
-                    self.error(error)
-        elif choice.clickedButton() == files:
-            paths, _ = QFileDialog.getOpenFileNames(
-                self, "Import images", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.PNG *.JPG *.JPEG *.WEBP *.BMP)"
-            )
-        else:
+        selection = prompt_import_images(self, self.error)
+        if selection is None:
             return
-        if paths:
-            project = self.project
-            recursive = subfolders.isChecked()
+        paths, recursive, filters = selection
+        project = self.project
 
-            def run():
-                imported, skipped = project.import_images(paths, recursive=recursive, filters=filters)
-                return f"Imported {imported} images; skipped {skipped} existing references"
+        def run():
+            imported, skipped = project.import_images(paths, recursive=recursive, filters=filters)
+            return f"Imported {imported} images; skipped {skipped} existing references"
 
-            self.project_job("Importing images and captions…", run)
+        self.project_job("Importing images and captions…", run)
 
     def relink_sources(self):
         if not self.project or not self.save():
@@ -993,26 +868,13 @@ class Window(QMainWindow):
     def export(self):
         if not self.project or not self.save():
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Batch Export")
-        form = QFormLayout(dialog)
-        form.addRow("Output directory", QLabel(str(self.project.directory / "output")))
-        fmt = QComboBox()
-        fmt.addItems(["PNG", "WEBP"])
-        fmt.setCurrentText(self.project.settings["format"])
-        form.addRow("Format (lossless)", fmt)
-        scope = QComboBox()
-        scope.addItems(["All (except skip)", "Approved only", "Current image"])
-        form.addRow("Scope", scope)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        if not dialog.exec():
+        selection = prompt_export_options(self, self.project.directory / "output", self.project.settings["format"])
+        if selection is None:
             return
-        self.project.settings["format"] = fmt.currentText()
+        chosen_fmt, chosen = selection
+        self.project.settings["format"] = chosen_fmt
         self.project.save_settings()
-        project, directory, chosen, current = self.project, self.project.directory, scope.currentIndex(), self.state
+        project, directory, current = self.project, self.project.directory, self.state
         progress = QProgressDialog("Reading the project…", "Cancel", 0, 0, self)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
@@ -1030,7 +892,7 @@ class Window(QMainWindow):
                 states = [state for state in states if state["review_status"] != "skip"]
             if not states:
                 raise ValueError("No images match the selected export scope")
-            return project.export_snapshot(states, fmt.currentText()), sum(state["tags_stale"] for state in states)
+            return project.export_snapshot(states, chosen_fmt), sum(state["tags_stale"] for state in states)
 
         def prepared(result):
             snapshot, stale = result
