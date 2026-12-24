@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -210,15 +211,46 @@ class Caption:
         return self.separator.join(self.entries)
 
 
+def _build_native_captioner(vocab: Vocabulary, options: CaptionOptions) -> Any | None:
+    try:
+        import picurate_native
+    except ImportError:
+        return None
+    cls = getattr(picurate_native, "NativeCaptioner", None)
+    if cls is None:
+        return None
+    slices = {cat: (sl.start, sl.stop) for cat, sl in vocab.slices.items()}
+    return cls(
+        list(vocab.tags),
+        slices,
+        dict(vocab.thresholds),
+        style=options.style,
+        thresholds=dict(options.thresholds),
+        rating=options.rating,
+        meta=options.meta,
+        resolution=options.resolution,
+        prefix=list(options.prefix),
+        always_first=list(options.always_first),
+        override_artists=None if options.override_artists is None else list(options.override_artists),
+        undesired=list(options.undesired),
+        replacements=dict(options.replacements),
+        separator=options.separator,
+    )
+
+
 class Captioner:
     def __init__(self, vocab: Vocabulary, options: CaptionOptions):
         self.vocab = vocab
         self.options = options
         self.thresholds = {c: options.thresholds.get(c, vocab.thresholds.get(c, 0.35)) for c in CATEGORIES if c != "rating"}
         self._order = {t: i for i, t in enumerate(vocab.tags)}
+        self._native = _build_native_captioner(vocab, options)
 
     def score(self, probs: np.ndarray, width: int, height: int) -> Scored:
         """Tags above their category threshold, highest confidence first, after filters and replacements."""
+        if self._native is not None and probs.dtype == np.float32:
+            _, scored = self._native.caption(np.ascontiguousarray(probs, dtype=np.float32), int(width), int(height))
+            return scored
         o = self.options
         tags = self.vocab.tags
         out: Scored = {c: [] for c in CATEGORIES}
@@ -255,10 +287,25 @@ class Captioner:
         return out
 
     def caption(self, probs: np.ndarray, width: int, height: int) -> Caption:
+        if self._native is not None and probs.dtype == np.float32:
+            entries, scored = self._native.caption(np.ascontiguousarray(probs, dtype=np.float32), int(width), int(height))
+            return Caption(entries, scored, self.options.separator)
         scored = self.score(probs, width, height)
         build = self._anima if self.options.style == "anima" else self._sdxl
         entries = [e for e in _dedupe(self.options.prefix + build(scored)) if normalize(e) not in self.options.undesired]
         return Caption(entries, scored, self.options.separator)
+
+    def caption_batch(self, probs: np.ndarray, widths: Sequence[int], heights: Sequence[int]) -> list[Caption]:
+        """Render a batch of ``(B, num_tags)`` probabilities into captions, using Rust without the GIL when available."""
+        if self._native is not None and probs.dtype == np.float32 and probs.ndim == 2:
+            rendered = self._native.caption_batch(
+                np.ascontiguousarray(probs, dtype=np.float32),
+                [int(w) for w in widths],
+                [int(h) for h in heights],
+            )
+            sep = self.options.separator
+            return [Caption(entries, scored, sep) for entries, scored in rendered]
+        return [self.caption(p, w, h) for p, w, h in zip(probs, widths, heights)]
 
     def _rating(self, scored: Scored) -> list[str]:
         words = RATING_WORDS[self.options.style]

@@ -29,6 +29,10 @@ use crate::siglip2::Siglip2TextModel;
 use crate::siglip2_image::Siglip2Model;
 use crate::simd::{IsaChoice, active_isa, init_isa};
 use crate::tagger::PixaiTaggerModel;
+use crate::tagger_caption::{
+    CATEGORIES as CAPTION_CATEGORIES, CaptionOptions as RustCaptionOptions, CaptionStyle, MetaMode,
+    ResolutionMode, TaggerVocabulary as RustTaggerVocabulary, render_caption,
+};
 use crate::tokenizer::{EmbeddingGemma2Tokenizer, Siglip2Tokenizer};
 use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -39,7 +43,7 @@ use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -2077,6 +2081,184 @@ fn list_image_files(
     .map_err(|e| PyIOError::new_err(e.to_string()))
 }
 
+#[pyclass(module = "picurate_native")]
+struct NativeCaptioner {
+    vocab: RustTaggerVocabulary,
+    options: RustCaptionOptions,
+}
+
+#[pymethods]
+impl NativeCaptioner {
+    #[new]
+    #[pyo3(signature = (
+        tags,
+        slices,
+        vocab_thresholds,
+        *,
+        style = "anima",
+        thresholds = HashMap::new(),
+        rating = true,
+        meta = "filtered",
+        resolution = "size",
+        prefix = Vec::new(),
+        always_first = Vec::new(),
+        override_artists = None,
+        undesired = Vec::new(),
+        replacements = HashMap::new(),
+        separator = ", ".to_owned(),
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tags: Vec<String>,
+        slices: HashMap<String, (usize, usize)>,
+        vocab_thresholds: HashMap<String, f64>,
+        style: &str,
+        thresholds: HashMap<String, f64>,
+        rating: bool,
+        meta: &str,
+        resolution: &str,
+        prefix: Vec<String>,
+        always_first: Vec<String>,
+        override_artists: Option<Vec<String>>,
+        undesired: Vec<String>,
+        replacements: HashMap<String, String>,
+        separator: String,
+    ) -> PyResult<Self> {
+        let style = CaptionStyle::parse(style).map_err(PyValueError::new_err)?;
+        let meta = MetaMode::parse(meta).map_err(PyValueError::new_err)?;
+        let resolution = ResolutionMode::parse(resolution).map_err(PyValueError::new_err)?;
+        let mut range_slices = HashMap::with_capacity(slices.len());
+        for (cat, (start, stop)) in slices {
+            if start > stop || stop > tags.len() {
+                return Err(PyValueError::new_err(format!(
+                    "invalid slice ({start}, {stop}) for category {cat:?} (vocab len {})",
+                    tags.len()
+                )));
+            }
+            range_slices.insert(cat, start..stop);
+        }
+        for &cat in &CAPTION_CATEGORIES {
+            if !range_slices.contains_key(cat) {
+                return Err(PyValueError::new_err(format!(
+                    "vocabulary lacks required tag category {cat:?}"
+                )));
+            }
+        }
+        let mut order = HashMap::with_capacity(tags.len());
+        for (i, t) in tags.iter().enumerate() {
+            order.insert(t.clone(), i);
+        }
+        let vocab = RustTaggerVocabulary {
+            tags,
+            slices: range_slices,
+            thresholds: vocab_thresholds,
+            order,
+        };
+        let options = RustCaptionOptions {
+            style,
+            thresholds,
+            rating,
+            meta,
+            resolution,
+            prefix,
+            always_first,
+            override_artists,
+            undesired: undesired.into_iter().collect::<HashSet<_>>(),
+            replacements,
+            separator,
+        };
+        Ok(Self { vocab, options })
+    }
+
+    /// Render a single `(num_classes,)` float32 probability vector into `(entries, scored_dict)`.
+    fn caption<'py>(
+        &self,
+        py: Python<'py>,
+        probs: PyReadonlyArray1<'py, f32>,
+        width: usize,
+        height: usize,
+    ) -> PyResult<(Vec<String>, HashMap<String, Vec<(String, f32)>>)> {
+        let slice = probs
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("probs must be a contiguous 1-D float32 array"))?;
+        if slice.len() < self.vocab.tags.len() {
+            return Err(PyValueError::new_err(format!(
+                "probs length {} < vocabulary length {}",
+                slice.len(),
+                self.vocab.tags.len()
+            )));
+        }
+        let rendered = py.detach(|| render_caption(&self.vocab, slice, width, height, &self.options));
+        let scored = CAPTION_CATEGORIES
+            .iter()
+            .map(|&cat| {
+                (
+                    cat.to_owned(),
+                    rendered.scored.get(cat).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        Ok((rendered.entries, scored))
+    }
+
+    /// Render a `(B, num_classes)` float32 probability matrix in parallel without holding the GIL.
+    fn caption_batch<'py>(
+        &self,
+        py: Python<'py>,
+        probs: PyReadonlyArray2<'py, f32>,
+        widths: Vec<usize>,
+        heights: Vec<usize>,
+    ) -> PyResult<Vec<(Vec<String>, HashMap<String, Vec<(String, f32)>>)>> {
+        let shape = probs.shape();
+        let batch = shape[0];
+        let cols = shape[1];
+        if widths.len() != batch || heights.len() != batch {
+            return Err(PyValueError::new_err(format!(
+                "widths ({}) and heights ({}) must match batch size ({batch})",
+                widths.len(),
+                heights.len()
+            )));
+        }
+        if cols < self.vocab.tags.len() {
+            return Err(PyValueError::new_err(format!(
+                "probs columns {cols} < vocabulary length {}",
+                self.vocab.tags.len()
+            )));
+        }
+        let flat = probs
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("probs must be a C-contiguous 2-D float32 array"))?;
+        let rendered = py.detach(|| {
+            if batch >= 4 {
+                (0..batch)
+                    .into_par_iter()
+                    .map(|i| {
+                        let row = &flat[i * cols..(i + 1) * cols];
+                        render_caption(&self.vocab, row, widths[i], heights[i], &self.options)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                (0..batch)
+                    .map(|i| {
+                        let row = &flat[i * cols..(i + 1) * cols];
+                        render_caption(&self.vocab, row, widths[i], heights[i], &self.options)
+                    })
+                    .collect::<Vec<_>>()
+            }
+        });
+        Ok(rendered
+            .into_iter()
+            .map(|r| {
+                let scored = CAPTION_CATEGORIES
+                    .iter()
+                    .map(|&cat| (cat.to_owned(), r.scored.get(cat).cloned().unwrap_or_default()))
+                    .collect();
+                (r.entries, scored)
+            })
+            .collect())
+    }
+}
+
 #[pymodule]
 fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", crate::VERSION)?;
@@ -2087,6 +2269,7 @@ fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeEmbeddingGemma2>()?;
     m.add_class::<NativeTagger>()?;
     m.add_class::<TaggerFileStreamer>()?;
+    m.add_class::<NativeCaptioner>()?;
     m.add_class::<PySiglipBatchPrefetcher>()?;
     m.add_class::<PyTaggerBatchPrefetcher>()?;
     m.add_function(wrap_pyfunction!(preprocess_siglip_rgb_into, m)?)?;

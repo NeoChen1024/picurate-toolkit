@@ -63,6 +63,27 @@ def _mtime(item: Item, roots: Roots) -> float | None:
         return None
 
 
+def _mtimes(items: list[Item], roots: Roots) -> list[float | None]:
+    """Batch-stat items without the GIL via picurate_native when available, matching os.path.getmtime bit-for-bit."""
+    if not items:
+        return []
+    try:
+        import picurate_native
+    except ImportError:
+        picurate_native = None
+    if picurate_native is not None and hasattr(picurate_native, "stat_paths"):
+        stats = picurate_native.stat_paths([item.file(roots) for item in items])
+        out: list[float | None] = []
+        for st in stats:
+            if st is None:
+                out.append(None)
+            else:
+                sec, nsec = divmod(st[1], 1_000_000_000)
+                out.append(sec + nsec * 1e-9)
+        return out
+    return [_mtime(item, roots) for item in items]
+
+
 def _caption_path(image_dir: str, rel: str, extension: str) -> str:
     return os.path.splitext(os.path.join(image_dir, rel))[0] + extension
 
@@ -377,8 +398,10 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
     _log_thresholds(captioner)
 
     def finish(records: list[ImageRecord], pending: PendingProbs) -> None:
-        for rec, probs in zip(records, tagger.collect(pending)):
-            writer.write(rec, captioner.caption(probs, rec.width, rec.height))
+        probs = tagger.collect(pending)
+        captions = captioner.caption_batch(probs, [r.width for r in records], [r.height for r in records])
+        for rec, cap in zip(records, captions):
+            writer.write(rec, cap)
 
     with tqdm.tqdm(total=len(images), desc="Tagging", unit="image") as bar:
         try:
@@ -444,7 +467,10 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
         if gone:
             logger.info("Removing %d database entries of images no longer in the project", len(gone))
             store.delete(gone)
-        candidates = images if force_update else [i for i in images if index.get(i.id) != _mtime(i, roots)]
+        if force_update:
+            candidates = images
+        else:
+            candidates = [i for i, mt in zip(images, _mtimes(images, roots)) if index.get(i.id) != mt]
         logger.info(
             "%d images to take part, %d already tagged, %d to tag", len(images), len(images) - len(candidates), len(candidates)
         )

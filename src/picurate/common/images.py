@@ -149,6 +149,19 @@ def is_image_path(relative_path: str) -> bool:
 
 def standalone_items(directory: str, *, recursive: bool = True, include_hidden: bool = False) -> list[Item]:
     """The images of a standalone directory (see :func:`list_directory_relative`), sorted by path."""
+    if os.path.isdir(directory):
+        try:
+            import picurate_native
+        except ImportError:
+            picurate_native = None
+        if picurate_native is not None and hasattr(picurate_native, "list_image_files"):
+            rows = picurate_native.list_image_files(
+                directory,
+                recursive=recursive,
+                include_hidden=include_hidden,
+                extensions=list(IMAGE_EXTENSIONS),
+            )
+            return [Item.standalone(rel) for rel, _size, _mtime_ns in rows]
     rels = list_directory_relative(directory, recursive=recursive, include_hidden=include_hidden)
     return [Item.standalone(rel) for rel in sorted(r for r in rels if is_image_path(r))]
 

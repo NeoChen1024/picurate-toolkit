@@ -90,8 +90,21 @@ class Tagger:
         if device.startswith("cuda") and self.tdtype == torch.float32:
             # TF32 matmuls: the tagger's probabilities tolerate it (fp16 is the default here), unlike dedupe's distances.
             torch.set_float32_matmul_precision("high")
-        logger.info("Loading tagger %s on %s (%s%s)", model, device, dtype, ", compiled" if compile else "")
         loaded = load_model(model, revision=revision, device=device, dtype=self.tdtype)
+        self.quantized = loaded.quantized
+        self.dtype_name = f"w8a8-{dtype}" if self.quantized else dtype
+        logger.info(
+            "Loaded tagger %s on %s (%s%s)",
+            model,
+            device,
+            self.dtype_name,
+            ", compiled" if compile else "",
+        )
+        if self.quantized and not device.startswith("cuda"):
+            logger.warning(
+                "Running PyTorch W8A8 tagger on %s uses float32 simulation; use --native-model-dir for fast SIMD CPU inference",
+                device,
+            )
         self.model = loaded.model
         self.config = loaded.config
         self.image_size = self.model.cfg.img_size
@@ -302,8 +315,8 @@ class NativeTagger:
             canvas = PIL.Image.new("RGBA", rgba.size, (255, 255, 255, 255))
             canvas.alpha_composite(rgba)
             img = canvas.convert("RGB")
-        rgb = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
-        return self._native.preprocess_tagger_rgb_u8(rgb, self.image_size)
+        w, h = img.size
+        return self._native.preprocess_tagger_rgb_u8(w, h, img.tobytes(), self.image_size)
 
     def get_preprocessor(self) -> Callable[[PIL.Image.Image], np.ndarray]:
         return self._pil_to_u8_chw
