@@ -1102,6 +1102,8 @@ dependencies = [
  "bytemuck",
  "clap",
  "fast_image_resize",
+ "hyper",
+ "hyper-util",
  "image",
  "libc",
  "memmap2",

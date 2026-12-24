@@ -202,7 +202,7 @@ sudo systemctl enable --now picurate-cpu
 journalctl -u picurate-cpu -f
 ```
 
-The unit uses `Type=notify` and integrates with `READY=1` / `STOPPING=1` notifications. In default `--log-timestamps auto` mode, `picurate-cpu` detects `JOURNAL_STREAM` and omits duplicate timestamps in `text` logs.
+The unit uses `Type=notify`, raises `LimitNOFILE=65536`, and integrates with `READY=1` / `STOPPING=1` notifications. In default `--log-timestamps auto` mode, `picurate-cpu` detects `JOURNAL_STREAM` and omits duplicate timestamps in `text` logs.
 
 ### Docker Compose
 

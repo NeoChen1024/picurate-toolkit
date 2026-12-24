@@ -168,7 +168,7 @@ Shared execution mechanisms:
 - Fused multi-projection calls (`linear_fused`) pack or quantize input activations once across Q/K/V or gate/up projections.
 - Norms, `gelu_tanh`, RoPE, row-max, polynomial `exp`, and online-softmax rescaling run vectorized through `FloatIsa`.
 - Attention runs blocked online softmax (32-query x 32-key tiles) with structured window and validity-mask tile skipping.
-- When `(head, query_block)` tasks do not saturate active worker threads on long sequences or high-resolution probe pooling, attention splits key/value blocks across active worker threads (`Split-KV`) and merges partial `(max, sum, out)` states in stripe order.
+- On long sequences or high-resolution probe pooling, attention derives its `Split-KV` key/value stripe count deterministically from `k_blocks` and merges partial `(max, sum, out)` states in stripe order, keeping outputs bitwise identical across thread counts and micro-batch shapes.
 
 ## Quantization
 
@@ -186,13 +186,13 @@ Shared execution mechanisms:
 
 The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images and `WAV`, `FLAC`, `MP3`, `OGG`/Vorbis, `M4A`/`AAC`, and `AIFF` audio in pure Rust without external C libraries. Python and Rust decoders share one canonical RGB8 image decoding policy (`src/picurate/common/images.py` and `native/src/image.rs`):
 
-- `peek_image_dimensions` and `decode_image_with_policy` inspect headers first and enforce pixel and allocation limits through `image::Limits` before allocating pixel buffers.
+- `peek_image_decode_info`, `peek_image_dimensions`, and `decode_image_with_policy` inspect headers (dimensions, channel count, and bit depth) first and enforce pixel and transient allocation limits through `image::Limits` before allocating pixel buffers.
 - Every decoder applies EXIF Orientation `1` through `8` (`JPEG` APP1, `PNG` `eXIf`, `WebP` `EXIF`, and `TIFF` IFD0 tag `0x0112`), and reports oriented `(width, height)`.
 - 16-bit channels convert to 8-bit with rounded scaling `((v * 255 + 32767) / 65535)`.
-- Alpha channels and `tRNS` color-key transparency expand to RGBA and composite onto a stage-specific background:
+- Alpha channels, 1/2/4/8/16-bit `PNG` `tRNS` transparency, `TIFF` `ExtraSamples=1` associated alpha (unpremultiplied in linear integer arithmetic), and partial-canvas first-frame `GIF` transparency expand to RGBA and composite onto a stage-specific background:
   - Mid-grey `(128, 128, 128)` (`AlphaPolicy::CompositeGrey128`) for SigLIP2, EmbeddingGemma 2, `pixel_check`, and Curation duplicate views.
   - White `(255, 255, 255)` (`AlphaPolicy::CompositeWhite255`) for PixAI Tagger and Dataset Editor.
-- If a PNG file carries a corrupt metadata or chunk CRC checksum, the decoder falls back to `png::Decoder` with `ignore_checksums(true)` under the same 16-bit, `tRNS`, and EXIF rules.
+- If a PNG file carries a corrupt metadata or chunk CRC checksum, the decoder falls back to `png::Decoder` with `ignore_checksums(true)` under the same sub-8-bit/16-bit, `tRNS`, and EXIF rules. Truncated JPEGs missing a `SOS` or `EOI` marker are rejected by the Rust decoder so local Python pipelines fall back to Pillow with `LOAD_TRUNCATED_IMAGES`.
 - Uint8 RGB resizing uses `fast_image_resize` with AVX2 convolution kernels in two 1-D passes to match reference rounding order: horizontal-first `CatmullRom` for EmbeddingGemma 2 and Pillow pass-ordered `Bilinear` for SigLIP2 NaFlex.
 - SigLIP2's 16 x 16 x 1152 `f32` position-embedding grid resizes per spatial shape with antialiased FP32 bilinear interpolation and caches results within each batch.
 - `symphonia` decodes audio packets and downmixes multi-channel audio to mono by channel averaging. If the source rate differs from 16,000 Hz, `rubato` resamples the mono stream with AVX-accelerated windowed-sinc interpolation; 16,000 Hz mono streams pass through unchanged.
@@ -219,12 +219,13 @@ The extension exposes:
 
 ### HTTP and Unix-socket daemon (`picurate-cpu serve`)
 
-The `picurate-cpu serve` daemon loads any non-empty subset of EmbeddingGemma 2 (`--embeddinggemma-dir`), SigLIP2 (`--siglip2-dir`), and PixAI Tagger v1.0 (`--tagger-dir`), and runs a four-stage bounded pipeline over TCP, a Unix domain socket (`--unix-socket`), or both (`--port 0` disables TCP):
+The `picurate-cpu serve` daemon loads any non-empty subset of EmbeddingGemma 2 (`--embeddinggemma-dir`), SigLIP2 (`--siglip2-dir`), and PixAI Tagger v1.0 (`--tagger-dir`), and runs a four-stage bounded pipeline over TCP, an `flock`-guarded Unix domain socket (`--unix-socket` with companion `<socket>.lock`), or both (`--port 0` disables TCP):
 
-- Stage 0 enforces `--max-body-bytes` (default 256 MiB), `--max-samples-per-request` (default 64), `--max-queue-depth` (default 64), and post-downscale `--max-queued-bytes` (default 256 MiB). When full, it returns `HTTP 429` with `Retry-After: 1`.
-- Stage 1 runs on a dedicated `--decode-threads` pool gated by `--max-decode-buffer-bytes` (default 1 GiB), `--max-image-pixels` (default 179 Mpx), and `--max-audio-seconds` (default 30.0 s). Image workers decode full-resolution RGB and immediately downscale to exact target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens; `<= 2.91 MiB` white-composited letterbox CHW for PixAI Tagger at 1008 x 1008). Audio workers decode packets, abort early with `HTTP 413` if duration exceeds `--max-audio-seconds`, resample to 16,000 Hz mono, and immediately extract compact `[T_mel, 128]` `f32` Log-Mel spectrograms (`<= 1.47 MiB` at 30.0 s) before dropping PCM buffers and releasing decode permits.
-- Stage 2 enqueues compact text, pre-downscaled image, pre-extracted Log-Mel audio, or preprocessed tagger requests into a lock-free-across-await fair scheduler.
-- Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, enforces `--request-timeout-ms` (`HTTP 504`), and drops disconnected client requests before compute and between image sub-batches.
+- Connection admission enforces `--max-connections` (default `512`, clamped to available `RLIMIT_NOFILE` headroom) and a 15 s HTTP/1.1 header read timeout.
+- Stage 0 streams request bodies frame by frame under `--max-body-bytes` (default 256 MiB), `--max-ingress-bytes` (default 512 MiB across in-flight request bodies; returns `HTTP 429` immediately when full), an independent upload duration/rate ceiling, and `--max-samples-per-request` (default 64).
+- Stage 1 runs on a dedicated `--decode-threads` pool with per-request concurrency fairness, gated by `--max-decode-buffer-bytes` (default 1 GiB), header-estimated transient decode bytes, `--max-image-pixels` (default 179 Mpx), `--max-audio-seconds` (default 30.0 s), and multimodal context token checks. Image workers decode full-resolution RGB and immediately downscale to exact target `u8` resolution (`<= 768 KiB` for SigLIP2 at 1,024 patches; `<= 1.85 MiB` for EmbeddingGemma 2 at 280 soft tokens; `<= 2.91 MiB` white-composited letterbox CHW for PixAI Tagger at 1008 x 1008). Audio workers decode packets, abort early with `HTTP 413` if duration exceeds `--max-audio-seconds`, resample to 16,000 Hz mono, and immediately extract compact `[T_mel, 128]` `f32` Log-Mel spectrograms (`<= 1.47 MiB` at 30.0 s) before dropping PCM buffers and releasing ingress and decode permits.
+- Stage 2 acquires `--max-queue-depth` (default 64) and post-downscale `--max-queued-bytes` (default 256 MiB) non-blockingly (`HTTP 429` with `Retry-After: 1` when full) and enqueues compact text, pre-downscaled image, pre-extracted Log-Mel audio, or preprocessed tagger requests into a fair scheduler.
+- Stage 3 dispatches at most one active job per `WorkerGroup`, coalesces text micro-batches within `--batch-window-ms`, caps heavy sub-batches by sample cost and total tokens, requeues remaining sub-batches at the tail for round-robin fairness, enforces `--request-timeout-ms` (`HTTP 504`), and aborts timed-out or disconnected requests cooperatively between transformer layers.
 
 On `SIGINT` or `SIGTERM`, the server sends `STOPPING=1` over `$NOTIFY_SOCKET` (`READY=1` on startup), closes TCP and Unix listeners immediately (new connections receive connection refused), drains accepted in-flight requests up to `--drain-timeout-ms` (a second signal skips the remaining drain), emits a shutdown summary, and unlinks any owned Unix socket file.
 
@@ -285,7 +286,7 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 | W8A8 INT8 final embedding | FP32 engine | Mean cosine `>= 0.995`, minimum cosine `>= 0.98` |
 | PixAI Tagger FP32 / W8A8 | PyTorch FP32 `ViTDetTagger` / FP32 engine | FP32 rel L2 `<= 1e-4`; W8A8 mean cosine `>= 0.9999`, Danbooru tag F1 `>= 0.99` |
 | PixAI Tagger server captions | `src/picurate/tagger/captions.py` | Exact character-for-character match across `anima` and `sdxl` options |
-| Determinism | Repeat run on same build, ISA, thread count, and batch shape | Bitwise identical output (cosine `>= 0.9995` when thread count or dynamic micro-batching changes `Split-KV` striping) |
+| Determinism | Repeat run on same build and ISA across thread counts and micro-batch shapes | Bitwise identical output |
 
 ## Agreed future work
 

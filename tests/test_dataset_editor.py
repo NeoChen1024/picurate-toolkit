@@ -194,6 +194,14 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "artifact changed"):
             render(self.im, self.state, project_dir=self.project.directory)
 
+        # Legacy repair without decode_policy whose input_hash mismatches reports decode policy & image path (`PG-03`)
+        legacy_op = dict(op)
+        legacy_op.pop("decode_policy", None)
+        legacy_op["input_hash"] = "0" * 64
+        self.state["fills"] = [legacy_op]
+        with self.assertRaisesRegex(ValueError, r"image\.png.*decode policy"):
+            render(self.im, self.state, project_dir=self.project.directory)
+
     def test_trash_protects_shared_caption_missing_keeper_and_symlinks(self):
         from picurate.common.images import ImageRecord
         from picurate.dedupe.keeping import builtin_policies
@@ -274,6 +282,120 @@ class ProjectTests(unittest.TestCase):
         snap = self.project.export_snapshot(states, "PNG")
         self.assertEqual(export_project(self.project.directory, snap), (1, False))
         self.assertTrue((self.project.directory / "output" / "image.png").is_file())
+
+    def test_multi_keep_tampered_keeper_hardlink_reconcile_and_unmounted_rollback(self):
+        import json
+        import os
+
+        from click.testing import CliRunner
+
+        from picurate.common.images import ImageRecord
+        from picurate.dedupe.db_store import EmbeddingDB
+        from picurate.dedupe.keeping import builtin_policies
+        from picurate.dedupe.pixel_check import PixelVerdict
+        from picurate.dedupe.review import ReviewDB
+        from picurate.project.cli import main as project_cli
+
+        # Prepare p1.png, p1.jpg, p2.png, plus a hardlink alias p1_link.png -> p1.png
+        d = self.base / "multi"
+        d.mkdir()
+        Image.new("RGB", (80, 60), (200, 40, 40)).save(d / "p1.png")
+        Image.new("RGB", (80, 60), (200, 40, 40)).save(d / "p1.jpg", format="JPEG", quality=92)
+        Image.new("RGB", (80, 60), (40, 40, 200)).save(d / "p2.png")
+        os.link(d / "p1.png", d / "p1_link.png")
+
+        proj = Project(self.base / "proj_multi", create=True)
+        try:
+            # Hardlink sharing (st_dev, st_ino) is skipped on import (`PD-04`)
+            imported, skipped = proj.import_images([d])
+            self.assertEqual((imported, skipped), (3, 1))
+            sid = next(iter(proj.sources))
+            id_p1 = item_id(sid, "p1.png")
+            id_p1j = item_id(sid, "p1.jpg")
+            id_p2 = item_id(sid, "p2.png")
+
+            # Store embeddings so keeper mtime verification runs (`PD-02`)
+            with EmbeddingDB(str(proj.directory / "embeddings.sqlite")) as edb:
+                edb.ensure_model("m", encoder_dtype="fp16")
+                for name, iid in (("p1.png", id_p1), ("p1.jpg", id_p1j), ("p2.png", id_p2)):
+                    st = os.stat(d / name)
+                    edb.upsert([(ImageRecord(name, st.st_mtime, st.st_size, 80, 60, "PNG", sid, iid, bytes(32)), [1.0, 0.0])])
+
+            with ReviewDB(str(proj.directory / "review.sqlite")) as rev:
+                recs = [
+                    ImageRecord(n, os.stat(d / n).st_mtime, os.stat(d / n).st_size, 80, 60, "PNG", sid, iid)
+                    for n, iid in (("p1.png", id_p1), ("p1.jpg", id_p1j), ("p2.png", id_p2))
+                ]
+                rev.upsert_groups(
+                    [(recs, [(id_p1, id_p1j, 0.05), (id_p1, id_p2, 0.3), (id_p1j, id_p2, 0.35)])],
+                    builtin_policies()["highest-quality"],
+                    0.1,
+                    {
+                        (id_p1, id_p1j): PixelVerdict.measured(0.3, 0.1),
+                        (id_p1, id_p2): PixelVerdict.measured(50.0, 10.0),
+                        (id_p1j, id_p2): PixelVerdict.measured(50.0, 10.0),
+                    },
+                )
+                gid = rev.groups()[0].id
+                rev.decide(gid, keeps={id_p1: True, id_p1j: False, id_p2: True}, status="decided")
+
+            # Truncating/replacing p1.png on disk while p2.png stays intact must block trashing p1.jpg (`PD-01`, `PD-02`)
+            orig_p1_bytes = (d / "p1.png").read_bytes()
+            orig_p1_st = os.stat(d / "p1.png")
+            (d / "p1.png").write_bytes(b"corrupt")
+            self.assertEqual(proj.trash_candidates("all"), [])
+
+            # Restore p1.png with original bytes & mtime: now p1.jpg is eligible
+            (d / "p1.png").write_bytes(orig_p1_bytes)
+            os.utime(d / "p1.png", ns=(orig_p1_st.st_atime_ns, orig_p1_st.st_mtime_ns))
+            self.assertEqual([s["item_id"] for s in proj.trash_candidates("all")], [id_p1j])
+
+            # If p1.jpg is hardlinked to active kept p1.png, trash_candidates must refuse to trash it (`PD-04`)
+            orig_p1j_bytes = (d / "p1.jpg").read_bytes()
+            (d / "p1.jpg").unlink()
+            os.link(d / "p1.png", d / "p1.jpg")
+            self.assertEqual(proj.trash_candidates("all"), [])
+            (d / "p1.jpg").unlink()
+            (d / "p1.jpg").write_bytes(orig_p1j_bytes)
+
+            # Missing-then-modified file is counted in BOTH `back` and `changed` on sync (`PD-02`)
+            saved_p2 = (d / "p2.png").read_bytes()
+            (d / "p2.png").unlink()
+            s1 = proj.sync()
+            self.assertEqual(s1["missing"], 1)
+            Image.new("RGB", (90, 70), (1, 2, 3)).save(d / "p2.png")
+            s2 = proj.sync()
+            self.assertEqual((s2["back"], s2["changed"]), (1, 1))
+            (d / "p2.png").write_bytes(saved_p2)
+            proj.sync()
+
+            # Trash p1.jpg, delete from trash, and place a modified file at original path:
+            # reconcile_trash clears `trashed` so trash_gone() is empty and gc() does NOT delete the item (`PD-11`)
+            op_trash = proj.trash_excluded("dedupe")
+            self.assertGreater(op_trash, 0)
+            proj.trash_path(id_p1j).unlink()
+            Image.new("RGB", (64, 64), (10, 20, 30)).save(d / "p1.jpg")
+            self.assertEqual(proj.reconcile_trash(), 0)
+            self.assertFalse(proj.state(id_p1j)["trashed"])
+            self.assertEqual(proj.trash_gone(), [])
+            gc_res = proj.gc()
+            self.assertEqual(gc_res["removed"], [])
+            self.assertIn(id_p1j, proj.items)
+
+            # Device-mismatch / unmounted source check on rollback (`PD-09`)
+            proj.set_exclusions([id_p2], "exclude", reason="test")
+            op_t2 = proj.trash_excluded("human")
+            self.assertGreater(op_t2, 0)
+            cfg_path = proj.directory / "project.json"
+            proj.close()
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["sources"][sid.hex()]["root_dev"] = -999999
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            r = CliRunner().invoke(project_cli, ["rollback", str(proj.directory), str(op_t2)])
+            self.assertEqual(r.exit_code, 0, r.output)
+            self.assertIn("unavailable or unmounted", r.output)
+        finally:
+            proj.close()
 
 
 if __name__ == "__main__":

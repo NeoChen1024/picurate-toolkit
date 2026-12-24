@@ -17,10 +17,10 @@ use crate::tagger::PixaiTaggerModel;
 use rayon::prelude::*;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct FileReadMeta {
@@ -178,9 +178,16 @@ fn spawn_chunked_file_readers(
 ///   (so Python can release the GIL via `py.detach(|| inner.shutdown())`).
 /// - `check_eof()` verifies after channel EOF that the background pipeline finished cleanly rather
 ///   than dying from an unexpected panic (`IO-15`).
+pub enum RecvPoll<T> {
+    Item(std::result::Result<T, Error>),
+    Timeout,
+    Eof,
+}
+
 struct PipelineState<T> {
     rx: Mutex<Option<Receiver<T>>>,
-    cancel: Arc<AtomicBool>,
+    user_cancelled: AtomicBool,
+    stop: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     error_reported: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -189,13 +196,14 @@ struct PipelineState<T> {
 impl<T> PipelineState<T> {
     fn new(
         rx: Receiver<T>,
-        cancel: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
         completed: Arc<AtomicBool>,
         worker: JoinHandle<()>,
     ) -> Self {
         Self {
             rx: Mutex::new(Some(rx)),
-            cancel,
+            user_cancelled: AtomicBool::new(false),
+            stop,
             completed,
             error_reported: AtomicBool::new(false),
             worker: Mutex::new(Some(worker)),
@@ -210,6 +218,19 @@ impl<T> PipelineState<T> {
         true
     }
 
+    fn finish_eof(&self) -> RecvPoll<T> {
+        let joined_ok = self.join_worker();
+        if !self.user_cancelled.load(Ordering::Acquire)
+            && (!joined_ok || !self.completed.load(Ordering::Acquire))
+            && !self.error_reported.swap(true, Ordering::AcqRel)
+        {
+            return RecvPoll::Item(Err(Error::internal(
+                "background image batch worker terminated unexpectedly",
+            )));
+        }
+        RecvPoll::Eof
+    }
+
     fn recv_item(&self) -> Option<std::result::Result<T, Error>> {
         let recv_res = {
             let guard = self.rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,20 +240,30 @@ impl<T> PipelineState<T> {
         if let Some(item) = recv_res {
             return Some(Ok(item));
         }
-        let joined_ok = self.join_worker();
-        if !self.cancel.load(Ordering::Acquire)
-            && (!joined_ok || !self.completed.load(Ordering::Acquire))
-            && !self.error_reported.swap(true, Ordering::AcqRel)
-        {
-            return Some(Err(Error::internal(
-                "background image batch worker terminated unexpectedly",
-            )));
+        match self.finish_eof() {
+            RecvPoll::Item(res) => Some(res),
+            RecvPoll::Eof | RecvPoll::Timeout => None,
         }
-        None
+    }
+
+    fn poll_item(&self, timeout: Duration) -> RecvPoll<T> {
+        let recv_res = {
+            let guard = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rx_ref) = guard.as_ref() else {
+                return RecvPoll::Eof;
+            };
+            rx_ref.recv_timeout(timeout)
+        };
+        match recv_res {
+            Ok(item) => RecvPoll::Item(Ok(item)),
+            Err(RecvTimeoutError::Timeout) => RecvPoll::Timeout,
+            Err(RecvTimeoutError::Disconnected) => self.finish_eof(),
+        }
     }
 
     fn shutdown(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.user_cancelled.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
         if let Ok(mut guard) = self.rx.lock() {
             guard.take();
         }
@@ -416,6 +447,10 @@ impl SiglipBatchPrefetcher {
         self.state.recv_item()
     }
 
+    pub fn poll_next_batch(&self, timeout: Duration) -> RecvPoll<PrefetchedSiglipBatch> {
+        self.state.poll_item(timeout)
+    }
+
     pub fn shutdown(&self) {
         self.state.shutdown();
     }
@@ -592,6 +627,10 @@ impl TaggerBatchPrefetcher {
         self.state.recv_item()
     }
 
+    pub fn poll_next_batch(&self, timeout: Duration) -> RecvPoll<PrefetchedTaggerBatch> {
+        self.state.poll_item(timeout)
+    }
+
     pub fn shutdown(&self) {
         self.state.shutdown();
     }
@@ -705,7 +744,7 @@ impl NativeSiglipFileStreamer {
                             coords.extend_from_slice(&pre.patch_coord);
                             valid.extend_from_slice(&pre.patch_valid);
                         }
-                        let encoded = wg.install(|| {
+                        let encoded = wg.install_cancellable(Arc::clone(&cancel_compute), || {
                             model.image.encode_with_trace(
                                 &patches,
                                 &coords,
@@ -715,6 +754,13 @@ impl NativeSiglipFileStreamer {
                                 |_, _, _| Ok(()),
                             )
                         });
+                        if matches!(
+                            encoded.as_ref().err().map(Error::kind),
+                            Some(crate::error::ErrorKind::Cancelled)
+                        ) && cancel_compute.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
                         let msg = encoded.map(|embeddings| EncodedSiglipFileBatch {
                             metas,
                             embeddings,
@@ -847,6 +893,15 @@ impl NativeSiglipFileStreamer {
         }
     }
 
+    pub fn poll_next_batch(&self, timeout: Duration) -> RecvPoll<EncodedSiglipFileBatch> {
+        match self.state.poll_item(timeout) {
+            RecvPoll::Item(Ok(batch_res)) => RecvPoll::Item(batch_res),
+            RecvPoll::Item(Err(worker_err)) => RecvPoll::Item(Err(worker_err)),
+            RecvPoll::Timeout => RecvPoll::Timeout,
+            RecvPoll::Eof => RecvPoll::Eof,
+        }
+    }
+
     pub fn shutdown(&self) {
         self.state.shutdown();
     }
@@ -944,7 +999,16 @@ impl NativeTaggerFileStreamer {
                             continue;
                         }
                         let count = metas.len();
-                        let encoded = wg.install(|| model.encode_u8_chw_probs(&chw_batch, count));
+                        let encoded = wg.install_cancellable(Arc::clone(&cancel_compute), || {
+                            model.encode_u8_chw_probs(&chw_batch, count)
+                        });
+                        if matches!(
+                            encoded.as_ref().err().map(Error::kind),
+                            Some(crate::error::ErrorKind::Cancelled)
+                        ) && cancel_compute.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
                         let msg = encoded.map(|probs| EncodedTaggerFileBatch {
                             metas,
                             probs,
@@ -1073,7 +1137,60 @@ impl NativeTaggerFileStreamer {
         }
     }
 
+    pub fn poll_next_batch(&self, timeout: Duration) -> RecvPoll<EncodedTaggerFileBatch> {
+        match self.state.poll_item(timeout) {
+            RecvPoll::Item(Ok(batch_res)) => RecvPoll::Item(batch_res),
+            RecvPoll::Item(Err(worker_err)) => RecvPoll::Item(Err(worker_err)),
+            RecvPoll::Timeout => RecvPoll::Timeout,
+            RecvPoll::Eof => RecvPoll::Eof,
+        }
+    }
+
     pub fn shutdown(&self) {
         self.state.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_stop_on_compute_panic_still_reports_unexpected_termination() {
+        // Guards `RI-02`: setting `stop` inside the coordinator when a compute thread dies and
+        // closes `pre_rx` must NOT suppress `PipelineState`'s error reporting (only `shutdown()`
+        // sets `user_cancelled`).
+        let stop = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = sync_channel::<u32>(2);
+        let stop_worker = Arc::clone(&stop);
+        let completed_worker = Arc::clone(&completed);
+
+        let worker = thread::spawn(move || {
+            let (pre_tx, pre_rx) = sync_channel::<u32>(1);
+            let compute = thread::spawn(move || {
+                let _ = pre_rx.recv();
+                panic!("simulated compute worker panic");
+            });
+            let _ = pre_tx.send(1);
+            // Wait for compute thread to panic and drop `pre_rx`, causing `pre_tx.send` to fail.
+            let _ = compute.join();
+            assert!(pre_tx.send(2).is_err());
+            stop_worker.store(true, Ordering::Release);
+            drop(out_tx);
+            // `all_ok` is false, so `completed_worker` is not set.
+            let _ = completed_worker;
+        });
+
+        let state = PipelineState::new(out_rx, stop, completed, worker);
+        match state.poll_item(Duration::from_secs(5)) {
+            RecvPoll::Item(Err(err)) => {
+                assert!(err.to_string().contains("terminated unexpectedly"));
+            }
+            other => panic!(
+                "expected Item(Err), got unexpected poll variant ({:?})",
+                matches!(other, RecvPoll::Eof)
+            ),
+        }
     }
 }

@@ -53,9 +53,10 @@ the strokes reliably, SAM 2 needed a tight box, and expanding the mask by 3-6 px
 edges; flat backgrounds are often fine with mean fill, while LaMa on texture synthesizes something plausible rather
 than restoring it. Inspect the preview before accepting.
 
-An accepted repair is stored under the project (`masks/`, `patches/`) with the hash of the image it was computed
-from; export reuses it and never runs a model. If an earlier edit of the same image changes, the repair is stale and
-refuses to render until it is removed and redone, or the earlier change is undone.
+An accepted repair is stored under the project (`masks/`, `patches/`) with `input_hash` and `decode_policy`
+(`rgb8-exif-white255-v1`); export reuses it and never runs a model. If an earlier edit of the same image or the
+decode policy changes, the repair is stale and refuses to render until it is removed and redone, or the earlier
+change is undone.
 
 The models need the `repair` extra plus Hi-SAM and SAM 2 from source, and download weights from the Hugging Face Hub
 on first use, at pinned revisions (the Hi-SAM and Big-LaMa weights come from third-party mirrors, `GoGiants1/Hi-SAM`

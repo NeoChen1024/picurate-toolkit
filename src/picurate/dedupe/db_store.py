@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..common.images import ImageRecord
+from ..common.images import DECODE_POLICY_GREY128, ImageRecord
 
 SCHEMA_VERSION = "4"
 EMBEDDING_DTYPE = np.float16
@@ -107,14 +107,25 @@ class EmbeddingDB:
         return self.get_meta("encoder_dtype")
 
     @property
+    def decode_policy(self) -> str | None:
+        return self.get_meta("decode_policy")
+
+    @property
     def dim(self) -> int | None:
         value = self.get_meta("dim")
         return None if value is None else int(value)
 
-    def _bind(self, model_id: str, *, encoder_dtype: str | None = None) -> None:
+    def _bind(
+        self,
+        model_id: str,
+        *,
+        encoder_dtype: str | None = None,
+        decode_policy: str = DECODE_POLICY_GREY128,
+    ) -> None:
         self.set_meta("schema_version", SCHEMA_VERSION)
         self.set_meta("model_id", model_id)
         self.set_meta("dtype", np.dtype(EMBEDDING_DTYPE).name)
+        self.set_meta("decode_policy", decode_policy)
         if encoder_dtype is not None:
             self.set_meta("encoder_dtype", encoder_dtype)
         self.conn.commit()
@@ -124,40 +135,52 @@ class EmbeddingDB:
         model_id: str,
         *,
         encoder_dtype: str | None = None,
+        decode_policy: str = DECODE_POLICY_GREY128,
         reset_on_mismatch: bool = False,
     ) -> None:
-        """Bind the database to ``model_id`` (and optional ``encoder_dtype``) and the current schema.
+        """Bind the database to ``model_id``, ``encoder_dtype``, ``decode_policy``, and the current schema.
 
-        A fresh database adopts them. An existing database must match ``model_id`` and, when already recorded on the
-        database, ``encoder_dtype`` (leaving legacy databases without ``encoder_dtype`` valid), unless
-        ``reset_on_mismatch`` is set, in which case all rows are dropped and the database is re-bound.
+        A fresh or empty database adopts them. With ``reset_on_mismatch`` (``--force-update``), all rows are dropped
+        and every binding metadata key is written anew. Otherwise an existing non-empty database must match
+        ``model_id``, ``decode_policy``, and (when supplied) ``encoder_dtype``; legacy databases lacking
+        ``decode_policy`` or ``encoder_dtype`` are refused until ``--force-update`` rebuilds them.
         """
+        if reset_on_mismatch:
+            self.conn.execute("DELETE FROM embeddings")
+            self.conn.execute("DELETE FROM meta")
+            self._bind(model_id, encoder_dtype=encoder_dtype, decode_policy=decode_policy)
+            return
+
         current_model = self.model_id
         if current_model is None:
-            self._bind(model_id, encoder_dtype=encoder_dtype)
+            self._bind(model_id, encoder_dtype=encoder_dtype, decode_policy=decode_policy)
             return
-        current_enc_dtype = self.encoder_dtype
-        if current_model == model_id:
-            if current_enc_dtype is None:
-                if encoder_dtype is not None and len(self) == 0:
-                    self.set_meta("encoder_dtype", encoder_dtype)
-                    self.conn.commit()
-                return
-            if encoder_dtype is None or current_enc_dtype == encoder_dtype:
-                return
-            if not reset_on_mismatch:
-                raise ModelMismatchError(
-                    f"Database {self.path} was encoded with precision '{current_enc_dtype}' (model '{current_model}'), "
-                    f"but '{encoder_dtype}' was requested. Pass --force-update to re-encode everything, or use a different database file."
-                )
-        elif not reset_on_mismatch:
+        if current_model != model_id:
             raise ModelMismatchError(
                 f"Database {self.path} was encoded with model '{current_model}', but '{model_id}' was requested. "
                 "Pass --force-update to re-encode everything, or use a different database file."
             )
-        self.conn.execute("DELETE FROM embeddings")
-        self.conn.execute("DELETE FROM meta")
-        self._bind(model_id, encoder_dtype=encoder_dtype)
+
+        if len(self) == 0:
+            self._bind(model_id, encoder_dtype=encoder_dtype, decode_policy=decode_policy)
+            return
+
+        current_decode = self.decode_policy
+        if current_decode != decode_policy:
+            shown = current_decode if current_decode is not None else "legacy (pre-canonical RGB8)"
+            raise ModelMismatchError(
+                f"Database {self.path} was encoded with image decode policy '{shown}', "
+                f"but '{decode_policy}' is active. Pass --force-update to re-encode everything, or use a different database file."
+            )
+
+        if encoder_dtype is not None:
+            current_enc_dtype = self.encoder_dtype
+            if current_enc_dtype != encoder_dtype:
+                shown_dt = current_enc_dtype if current_enc_dtype is not None else "unbound"
+                raise ModelMismatchError(
+                    f"Database {self.path} was encoded with precision '{shown_dt}' (model '{current_model}'), "
+                    f"but '{encoder_dtype}' was requested. Pass --force-update to re-encode everything, or use a different database file."
+                )
 
     # -- rows ------------------------------------------------------------------------------------------------------
 
@@ -259,6 +282,11 @@ def load_rows(db_path: str, items: Sequence[bytes]) -> tuple[str, np.ndarray, np
         meta = dict(conn.execute("SELECT key, value FROM meta"))
         if meta.get("schema_version") != SCHEMA_VERSION:
             raise ModelMismatchError(f"Database {db_path} uses schema version {meta.get('schema_version')}, not {SCHEMA_VERSION}")
+        if meta.get("decode_policy") != DECODE_POLICY_GREY128:
+            raise ModelMismatchError(
+                f"Database {db_path} uses decode policy {meta.get('decode_policy') or 'legacy'!r}, not {DECODE_POLICY_GREY128!r}; "
+                "re-encode with --force-update"
+            )
         if "model_id" not in meta or "dim" not in meta:
             raise ModelMismatchError(f"Database {db_path} holds no embeddings yet")
         dim = int(meta["dim"])

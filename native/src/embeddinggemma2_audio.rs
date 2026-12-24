@@ -930,6 +930,7 @@ impl EmbeddingGemma2AudioModel {
         let mut lconv_dw = ScratchVec::zeroed(total * hidden);
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            crate::runtime::check_aborted()?;
             // 1. Half-step Macaron FFN 1
             self.run_feed_forward(
                 &layer.ffw1,

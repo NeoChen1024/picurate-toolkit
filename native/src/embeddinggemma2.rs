@@ -838,6 +838,7 @@ impl EmbeddingGemma2TextModel {
         let mut attn_scratch = VarlenAttentionScratch::default();
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
+            crate::runtime::check_aborted()?;
             let attn = &layer.attention;
             let head_dim = attn.head_dim;
             let kv_heads = attn.kv_heads;

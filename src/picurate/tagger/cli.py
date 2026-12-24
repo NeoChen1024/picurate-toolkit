@@ -12,7 +12,7 @@ import json
 import logging
 import os
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import click
@@ -94,7 +94,44 @@ def _mtimes(items: list[Item], roots: Roots) -> list[float | None]:
     return [_mtime(item, roots) for item in items]
 
 
-_FORBIDDEN_CAPTION_EXTENSIONS = frozenset(ext.lower() for ext in (IMAGE_EXTENSIONS | PROJECT_IMAGE_EXTENSIONS))
+_EXTRA_IMAGE_EXTENSIONS = frozenset(
+    {
+        ".avif",
+        ".heic",
+        ".heif",
+        ".jxl",
+        ".tif",
+        ".tiff",
+        ".gif",
+        ".ico",
+        ".cur",
+        ".svg",
+        ".psd",
+        ".xcf",
+        ".qoi",
+        ".exr",
+        ".hdr",
+        ".tga",
+        ".dds",
+        ".jp2",
+        ".j2k",
+        ".pbm",
+        ".pgm",
+        ".ppm",
+        ".pnm",
+        ".raw",
+        ".cr2",
+        ".cr3",
+        ".nef",
+        ".arw",
+        ".dng",
+        ".orf",
+        ".rw2",
+    }
+)
+_FORBIDDEN_CAPTION_EXTENSIONS = frozenset(
+    ext.lower() for ext in (IMAGE_EXTENSIONS | PROJECT_IMAGE_EXTENSIONS | _EXTRA_IMAGE_EXTENSIONS)
+)
 
 
 def validate_caption_extension(extension: str) -> str:
@@ -107,7 +144,8 @@ def validate_caption_extension(extension: str) -> str:
         or os.sep in extension
     ):
         raise ValueError(f"Invalid caption extension {extension!r}: must start with '.' (for example '.txt')")
-    if extension.lower() in _FORBIDDEN_CAPTION_EXTENSIONS:
+    final_suffix = os.path.splitext("x" + extension)[1].lower()
+    if extension.lower() in _FORBIDDEN_CAPTION_EXTENSIONS or final_suffix in _FORBIDDEN_CAPTION_EXTENSIONS:
         raise ValueError(f"Refusing image extension {extension!r} for captions: caption sidecars must never overwrite image files")
     return extension
 
@@ -150,15 +188,29 @@ def _print_frequency(counts: Counter[str]) -> None:
 class CaptionWriter:
     """Writes captions as files next to the images, or collects them for one JSON/JSONL file at the end."""
 
-    def __init__(self, image_dir: str, *, existing: str, extension: str, separator: str, output_path: str | None, debug: bool):
+    def __init__(
+        self,
+        image_dir: str,
+        *,
+        existing: str,
+        extension: str,
+        separator: str,
+        output_path: str | None,
+        debug: bool,
+        protected_paths: Iterable[str] = (),
+    ):
         self.image_dir = image_dir
         self.existing = existing
         self.extension = extension if output_path else validate_caption_extension(extension)
         self.separator = separator
         self.output_path = output_path
         self.debug = debug
+        self._protected_paths = {os.path.normcase(os.path.abspath(p)) for p in protected_paths}
         self.results: dict[str, dict] = {}
         self.counts: Counter[str] = Counter()
+
+    def set_protected_paths(self, paths: Iterable[str]) -> None:
+        self._protected_paths = {os.path.normcase(os.path.abspath(p)) for p in paths}
 
     def has_caption(self, rel: str) -> bool:
         return self.output_path is None and os.path.exists(_caption_path(self.image_dir, rel, self.extension))
@@ -169,10 +221,16 @@ class CaptionWriter:
             self.results[path] = {"tags": caption.text, "image_size": [rec.width, rec.height]}
         else:
             txt = _caption_path(self.image_dir, rec.path, self.extension)
-            if os.path.normcase(os.path.abspath(txt)) == os.path.normcase(os.path.abspath(path)) or (
-                os.path.exists(txt) and os.path.exists(path) and os.path.samefile(txt, path)
+            txt_norm = os.path.normcase(os.path.abspath(txt))
+            path_norm = os.path.normcase(os.path.abspath(path))
+            txt_suffix = os.path.splitext(txt)[1].lower()
+            if (
+                txt_suffix in _FORBIDDEN_CAPTION_EXTENSIONS
+                or txt_norm == path_norm
+                or txt_norm in self._protected_paths
+                or (os.path.exists(txt) and os.path.exists(path) and os.path.samefile(txt, path))
             ):
-                raise RuntimeError(f"Refusing to overwrite source image {path} with caption {txt}")
+                raise RuntimeError(f"Refusing to overwrite image file {txt} with caption for {path}")
             text = caption.text
             if self.existing == "append" and os.path.exists(txt):
                 with open(txt, encoding="utf-8") as f:
@@ -463,9 +521,22 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
         debug=kw.pop("debug"),
     )
     frequency = kw.pop("frequency")
-    images = standalone_items(image_dir, recursive=recursive, include_hidden=include_hidden)
-    if writer.existing == "skip":
-        images = [i for i in images if not writer.has_caption(i.path)]
+    all_images = standalone_items(image_dir, recursive=recursive, include_hidden=include_hidden)
+    writer.set_protected_paths(os.path.join(image_dir, i.path) for i in all_images)
+    if writer.output_path is None:
+        by_caption: dict[str, list[str]] = {}
+        for item in all_images:
+            cap_norm = os.path.normcase(os.path.abspath(_caption_path(image_dir, item.path, writer.extension)))
+            by_caption.setdefault(cap_norm, []).append(item.path)
+        collisions = [(cap, owners) for cap, owners in by_caption.items() if len(owners) > 1]
+        if collisions:
+            first_cap, first_owners = collisions[0]
+            extra = f" (and {len(collisions) - 1} other collision(s))" if len(collisions) > 1 else ""
+            raise click.ClickException(
+                f"Multiple images map to the same caption file {first_cap}: {', '.join(first_owners)}{extra}. "
+                "Rename colliding stems or write captions to JSON/JSONL with --output-path."
+            )
+    images = [i for i in all_images if not writer.has_caption(i.path)] if writer.existing == "skip" else all_images
     logger.info("%d images to tag", len(images))
     if not images:
         return
@@ -490,6 +561,13 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
             )
             if done is None:
                 done = run_pipeline(roots, images, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw)
+        except NativeDaemonError as exc:
+            hint = (
+                "The JSON output was not written."
+                if writer.output_path
+                else "Captions written so far were saved; rerun with --existing skip to resume."
+            )
+            raise click.ClickException(f"{exc}\n{hint}") from exc
         except KeyboardInterrupt:
             hint = "The JSON output was not written." if writer.output_path else "Rerun with --existing skip to continue."
             raise _interrupted(hint) from None
@@ -585,6 +663,11 @@ def update(project_dir: str, force_update: bool, score_floor: float, verbose: bo
                 )
                 if done is None:
                     run_pipeline(roots, candidates, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw)
+            except NativeDaemonError as exc:
+                raise click.ClickException(
+                    f"{exc}\n{stored} images stored this run ({len(store)} in database); "
+                    "run 'picurate tag update' again to resume."
+                ) from exc
             except KeyboardInterrupt:
                 raise _interrupted(
                     f"{stored} images stored this run, {len(store)} in the database; run the same command again to resume."

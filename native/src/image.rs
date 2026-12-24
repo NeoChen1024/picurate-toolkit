@@ -84,7 +84,57 @@ pub fn peek_image_decode_info(bytes: &[u8], policy: AlphaPolicy) -> Result<(usiz
     })
 }
 
-fn parse_tiff_orientation(tiff: &[u8]) -> Option<u8> {
+fn crc32_png_chunk(chunk_type: &[u8], data: &[u8]) -> u32 {
+    const TABLE: [u32; 16] = [
+        0x0000_0000,
+        0x1DB7_1064,
+        0x3B6E_20C8,
+        0x26D9_30AC,
+        0x76DC_4190,
+        0x6B6B_51F4,
+        0x4DB2_6158,
+        0x5005_713C,
+        0xEDB8_8320,
+        0xF00F_9344,
+        0xD6D6_A3E8,
+        0xCB61_B38C,
+        0x9B64_C2B0,
+        0x86D3_D2D4,
+        0xA00A_E278,
+        0xBDBDF21C,
+    ];
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc = TABLE[((crc ^ u32::from(b)) & 0x0F) as usize] ^ (crc >> 4);
+        crc = TABLE[((crc ^ (u32::from(b) >> 4)) & 0x0F) as usize] ^ (crc >> 4);
+    }
+    !crc
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TiffHeaderInfo {
+    orientation: u8,
+    bits_per_sample: usize,
+    samples_per_pixel: usize,
+    compression: u16,
+    associated_alpha: bool,
+    sample_format: u16,
+}
+
+impl Default for TiffHeaderInfo {
+    fn default() -> Self {
+        Self {
+            orientation: 1,
+            bits_per_sample: 8,
+            samples_per_pixel: 3,
+            compression: 1,
+            associated_alpha: false,
+            sample_format: 1,
+        }
+    }
+}
+
+fn inspect_tiff_ifd0(tiff: &[u8], allow_long_orient: bool) -> Option<TiffHeaderInfo> {
     if tiff.len() < 8 {
         return None;
     }
@@ -115,138 +165,346 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u8> {
     let ifd0_off = read_u32(4)? as usize;
     let entry_count = (read_u16(ifd0_off)? as usize).min(512);
     let entries_base = ifd0_off.checked_add(2)?;
+    let mut info = TiffHeaderInfo::default();
+    let mut saw_spp = false;
+    let mut bps_count = 0usize;
+
+    let read_short_or_long_first = |field_type: u16, count: usize, val_off: usize| -> Option<u32> {
+        if count == 0 {
+            return None;
+        }
+        match field_type {
+            3 => {
+                if count <= 2 {
+                    read_u16(val_off).map(u32::from)
+                } else {
+                    let ptr = read_u32(val_off)? as usize;
+                    read_u16(ptr).map(u32::from)
+                }
+            }
+            4 => {
+                if count == 1 {
+                    read_u32(val_off)
+                } else {
+                    let ptr = read_u32(val_off)? as usize;
+                    read_u32(ptr)
+                }
+            }
+            _ => None,
+        }
+    };
+
     for idx in 0..entry_count {
         let entry_off = entries_base.checked_add(idx * 12)?;
         if entry_off.checked_add(12)? > tiff.len() {
             break;
         }
-        if read_u16(entry_off)? == 0x0112 {
-            let field_type = read_u16(entry_off + 2)?;
-            let count = read_u32(entry_off + 4)?;
-            if count != 1 {
-                return None;
+        let tag = read_u16(entry_off)?;
+        let field_type = read_u16(entry_off + 2)?;
+        let count = read_u32(entry_off + 4)? as usize;
+        let val_off = entry_off + 8;
+        match tag {
+            0x0102 if field_type == 3 && count > 0 => {
+                bps_count = count.min(16);
+                let mut max_bps = 0usize;
+                if count <= 2 {
+                    for c in 0..count {
+                        if let Some(v) = read_u16(val_off + c * 2) {
+                            max_bps = max_bps.max(usize::from(v));
+                        }
+                    }
+                } else if let Some(ptr) = read_u32(val_off) {
+                    let base = ptr as usize;
+                    for c in 0..bps_count {
+                        if let Some(v) = read_u16(base.saturating_add(c * 2)) {
+                            max_bps = max_bps.max(usize::from(v));
+                        }
+                    }
+                }
+                if max_bps > 0 {
+                    info.bits_per_sample = max_bps.min(64);
+                }
             }
-            let val = match field_type {
-                1 => u16::from(*tiff.get(entry_off + 8)?),
-                3 => read_u16(entry_off + 8)?,
-                4 => u16::try_from(read_u32(entry_off + 8)?).ok()?,
-                _ => return None,
-            };
-            if (1..=8).contains(&val) {
-                return Some(val as u8);
+            0x0103 => {
+                if let Some(v) = read_short_or_long_first(field_type, count, val_off) {
+                    info.compression = u16::try_from(v).unwrap_or(1);
+                }
             }
-            return None;
+            0x0112 if count == 1 => {
+                let val = match field_type {
+                    3 => read_u16(val_off).map(u32::from),
+                    4 if allow_long_orient => read_u32(val_off),
+                    _ => None,
+                };
+                if let Some(v) = val
+                    && (1..=8).contains(&v)
+                {
+                    info.orientation = v as u8;
+                }
+            }
+            0x0115 => {
+                if let Some(v) = read_short_or_long_first(field_type, count, val_off)
+                    && v > 0
+                {
+                    info.samples_per_pixel = (v as usize).min(16);
+                    saw_spp = true;
+                }
+            }
+            0x0152 => {
+                let first = match field_type {
+                    1 if count <= 4 => tiff.get(val_off).copied().map(u32::from),
+                    1 => read_u32(val_off)
+                        .and_then(|p| tiff.get(p as usize).copied())
+                        .map(u32::from),
+                    _ => read_short_or_long_first(field_type, count, val_off),
+                };
+                if first == Some(1) {
+                    info.associated_alpha = true;
+                }
+            }
+            0x0153 => {
+                if let Some(v) = read_short_or_long_first(field_type, count, val_off) {
+                    info.sample_format = u16::try_from(v).unwrap_or(1);
+                }
+            }
+            _ => {}
         }
     }
-    None
+    if !saw_spp && bps_count > 0 {
+        info.samples_per_pixel = bps_count;
+    }
+    Some(info)
+}
+
+fn parse_tiff_orientation(tiff: &[u8], allow_long_orient: bool) -> Option<u8> {
+    inspect_tiff_ifd0(tiff, allow_long_orient).map(|i| i.orientation)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct JpegHeaderInfo {
+    orientation: u8,
+    is_progressive: bool,
+    components: u8,
+    has_sos: bool,
+    has_eoi_after_sos: bool,
+}
+
+impl Default for JpegHeaderInfo {
+    fn default() -> Self {
+        Self {
+            orientation: 1,
+            is_progressive: false,
+            components: 3,
+            has_sos: false,
+            has_eoi_after_sos: false,
+        }
+    }
+}
+
+fn inspect_jpeg_header(bytes: &[u8]) -> JpegHeaderInfo {
+    let mut info = JpegHeaderInfo::default();
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return info;
+    }
+    let mut pos = 2usize;
+    let mut seen_exif_app1 = false;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let Some(len_bytes) = bytes.get(pos..pos + 2) else {
+            break;
+        };
+        let seg_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let Some(seg_end) = pos.checked_add(seg_len) else {
+            break;
+        };
+        let Some(payload) = bytes.get(pos + 2..seg_end) else {
+            break;
+        };
+        if marker == 0xDA {
+            info.has_sos = true;
+            info.has_eoi_after_sos = bytes[seg_end..].windows(2).rev().any(|w| w == [0xFF, 0xD9]);
+            break;
+        }
+        if marker == 0xE1
+            && !seen_exif_app1
+            && let Some(tiff) = payload.strip_prefix(b"Exif\0\0")
+        {
+            // Inspect only the first Exif APP1 segment (`RI-07`), matching Exif 2.32 and Pillow.
+            seen_exif_app1 = true;
+            if let Some(o) = parse_tiff_orientation(tiff, false) {
+                info.orientation = o;
+            }
+        } else if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE) {
+                info.is_progressive = true;
+            }
+            if let Some(&nf) = payload.get(5)
+                && nf > 0
+            {
+                info.components = nf;
+            }
+        }
+        pos = seg_end;
+    }
+    info
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PngHeaderInfo {
+    orientation: u8,
+    has_bad_trns_crc: bool,
+}
+
+fn inspect_png_chunks(bytes: &[u8]) -> PngHeaderInfo {
+    let mut info = PngHeaderInfo {
+        orientation: 1,
+        has_bad_trns_crc: false,
+    };
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return info;
+    }
+    let mut pos = 8usize;
+    while let Some(hdr) = bytes.get(pos..pos + 8) {
+        let chunk_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let chunk_type = &hdr[4..8];
+        let Some(data_start) = pos.checked_add(8) else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            break;
+        };
+        let Some(next_pos) = data_end.checked_add(4) else {
+            break;
+        };
+        if next_pos > bytes.len() {
+            break;
+        }
+        let data = &bytes[data_start..data_end];
+        let crc_bytes = &bytes[data_end..next_pos];
+        let stored_crc =
+            u32::from_be_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+        if chunk_type == b"eXIf" {
+            // Use the last valid-CRC `eXIf` chunk (`RI-07`), matching Pillow's `PngImagePlugin`.
+            if crc32_png_chunk(chunk_type, data) == stored_crc {
+                let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+                info.orientation = parse_tiff_orientation(tiff, false).unwrap_or(1);
+            }
+        } else if chunk_type == b"tRNS" {
+            if crc32_png_chunk(chunk_type, data) != stored_crc {
+                info.has_bad_trns_crc = true;
+            }
+        } else if chunk_type == b"IEND" {
+            break;
+        }
+        pos = next_pos;
+    }
+    info
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WebpHeaderInfo {
+    orientation: u8,
+    bpp: usize,
+}
+
+fn inspect_webp_header(bytes: &[u8]) -> WebpHeaderInfo {
+    let mut info = WebpHeaderInfo {
+        orientation: 1,
+        bpp: 11,
+    };
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return info;
+    }
+    let mut pos = 12usize;
+    let mut saw_first_image_chunk = false;
+    let mut exif_allowed = true;
+    while let Some(hdr) = bytes.get(pos..pos + 8) {
+        let chunk_type = &hdr[0..4];
+        let chunk_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let Some(data_start) = pos.checked_add(8) else {
+            break;
+        };
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            break;
+        };
+        if data_end > bytes.len() {
+            break;
+        }
+        let data = &bytes[data_start..data_end];
+        if !saw_first_image_chunk {
+            match chunk_type {
+                b"VP8X" => {
+                    saw_first_image_chunk = true;
+                    let flags = data.first().copied().unwrap_or(0);
+                    let animated = (flags & 0x02) != 0;
+                    let has_alpha = (flags & 0x10) != 0;
+                    exif_allowed = (flags & 0x08) != 0;
+                    info.bpp = if animated {
+                        13
+                    } else if has_alpha {
+                        11
+                    } else {
+                        6
+                    };
+                }
+                b"VP8 " | b"VP8L" => {
+                    saw_first_image_chunk = true;
+                    info.bpp = 6;
+                }
+                _ => {}
+            }
+        }
+        if chunk_type == b"EXIF" && exif_allowed {
+            let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+            if let Some(o) = parse_tiff_orientation(tiff, false) {
+                info.orientation = o;
+                break;
+            }
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        let Some(next_pos) = data_start.checked_add(padded) else {
+            break;
+        };
+        pos = next_pos;
+    }
+    info
 }
 
 /// Extract EXIF Orientation (`1..=8`, defaulting to `1`) from JPEG APP1, PNG `eXIf`, WebP `EXIF`, or TIFF IFD0.
 pub fn extract_exif_orientation(bytes: &[u8]) -> u8 {
     if bytes.starts_with(b"II\x2a\x00") || bytes.starts_with(b"MM\x00\x2a") {
-        return parse_tiff_orientation(bytes).unwrap_or(1);
+        return parse_tiff_orientation(bytes, true).unwrap_or(1);
     }
     if bytes.starts_with(&[0xFF, 0xD8]) {
-        let mut pos = 2usize;
-        while pos + 1 < bytes.len() {
-            if bytes[pos] != 0xFF {
-                break;
-            }
-            while pos < bytes.len() && bytes[pos] == 0xFF {
-                pos += 1;
-            }
-            if pos >= bytes.len() {
-                break;
-            }
-            let marker = bytes[pos];
-            pos += 1;
-            if marker == 0xDA || marker == 0xD9 {
-                break;
-            }
-            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-                continue;
-            }
-            let Some(len_bytes) = bytes.get(pos..pos + 2) else {
-                break;
-            };
-            let seg_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
-            if seg_len < 2 {
-                break;
-            }
-            let Some(seg_end) = pos.checked_add(seg_len) else {
-                break;
-            };
-            let Some(payload) = bytes.get(pos + 2..seg_end) else {
-                break;
-            };
-            if marker == 0xE1
-                && let Some(tiff) = payload.strip_prefix(b"Exif\0\0")
-                && let Some(o) = parse_tiff_orientation(tiff)
-            {
-                return o;
-            }
-            pos = seg_end;
-        }
-        return 1;
+        return inspect_jpeg_header(bytes).orientation;
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let mut pos = 8usize;
-        while let Some(hdr) = bytes.get(pos..pos + 8) {
-            let chunk_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-            let chunk_type = &hdr[4..8];
-            let Some(data_start) = pos.checked_add(8) else {
-                break;
-            };
-            let Some(data_end) = data_start.checked_add(chunk_len) else {
-                break;
-            };
-            let Some(next_pos) = data_end.checked_add(4) else {
-                break;
-            };
-            if next_pos > bytes.len() {
-                break;
-            }
-            if chunk_type == b"eXIf" {
-                let data = &bytes[data_start..data_end];
-                let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
-                if let Some(o) = parse_tiff_orientation(tiff) {
-                    return o;
-                }
-            } else if chunk_type == b"IEND" {
-                break;
-            }
-            pos = next_pos;
-        }
-        return 1;
+        return inspect_png_chunks(bytes).orientation;
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let mut pos = 12usize;
-        while let Some(hdr) = bytes.get(pos..pos + 8) {
-            let chunk_type = &hdr[0..4];
-            let chunk_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-            let Some(data_start) = pos.checked_add(8) else {
-                break;
-            };
-            let Some(data_end) = data_start.checked_add(chunk_len) else {
-                break;
-            };
-            if data_end > bytes.len() {
-                break;
-            }
-            if chunk_type == b"EXIF" {
-                let data = &bytes[data_start..data_end];
-                let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
-                if let Some(o) = parse_tiff_orientation(tiff) {
-                    return o;
-                }
-            }
-            let padded = chunk_len.saturating_add(chunk_len & 1);
-            let Some(next_pos) = data_start.checked_add(padded) else {
-                break;
-            };
-            pos = next_pos;
-        }
-        return 1;
+        return inspect_webp_header(bytes).orientation;
     }
     1
 }
@@ -404,12 +662,32 @@ fn peek_image_decode_info_inner(
     if width == 0 || height == 0 {
         return Err(Error::invalid_input("decoded image has zero dimension"));
     }
-    // Progressive 4:4:4 JPEG coefficients + RGB8 take ~10 B/px, lossy alpha WebP ~11 B/px,
-    // and 16-bit RGBA TIFF takes 11 B/px once Rgba16 converts directly to RGB8.
+    // Derive container transient bytes/pixel from cheap header fields (`SH-11`, `RI-10`):
+    // - Baseline YCbCr JPEG uses ~3 B/px (`4 B/px` budget admits the full 179 Mpx default under 1 GiB),
+    //   while progressive 4:4:4 (~9 B/px) and progressive 4-component CMYK (~11.3 B/px) get 10-13 B/px.
+    // - Opaque/lossless WebP uses ~4 B/px (`6 B/px`), lossy alpha 11 B/px, animated alpha 13 B/px.
+    // - TIFF scales with IFD0 `BitsPerSample * SamplesPerPixel` (`2 * src_bpp + 3`, covering 16-24 B/px
+    //   for RGBA16 and float32 TIFFs).
     let bpp = match fmt {
-        Some(ImageFormat::Jpeg) => 10,
-        Some(ImageFormat::WebP) => 11,
-        Some(ImageFormat::Tiff) => 12,
+        Some(ImageFormat::Jpeg) => {
+            let j = inspect_jpeg_header(bytes);
+            match (j.is_progressive, j.components >= 4) {
+                (false, false) => 4,
+                (false, true) => 7,
+                (true, false) => 10,
+                (true, true) => 13,
+            }
+        }
+        Some(ImageFormat::WebP) => inspect_webp_header(bytes).bpp,
+        Some(ImageFormat::Tiff) => {
+            let t = inspect_tiff_ifd0(bytes, true).unwrap_or_default();
+            let src_bpp = t
+                .bits_per_sample
+                .max(8)
+                .div_ceil(8)
+                .saturating_mul(t.samples_per_pixel.max(3));
+            src_bpp.saturating_mul(2).saturating_add(3).max(10)
+        }
         Some(ImageFormat::Bmp | ImageFormat::Gif | ImageFormat::Ico) => 6,
         _ => 12,
     } + orient_extra_bpp;
@@ -454,36 +732,27 @@ fn blend_over_u8(src: u8, alpha: u8, bg: u8) -> u8 {
     ((s * a + b * (255 - a) + 127) / 255) as u8
 }
 
-fn composite_rgba8_to_rgb8(rgba: &[u8], bg: u8) -> Vec<u8> {
-    let pixels = rgba.len() / 4;
-    let mut rgb = vec![0u8; pixels * 3];
-    for (src, dst) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-        let a = src[3];
-        if a == 255 {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[2] = src[2];
-        } else if a == 0 {
-            dst[0] = bg;
-            dst[1] = bg;
-            dst[2] = bg;
-        } else {
-            dst[0] = blend_over_u8(src[0], a, bg);
-            dst[1] = blend_over_u8(src[1], a, bg);
-            dst[2] = blend_over_u8(src[2], a, bg);
-        }
-    }
-    rgb
-}
-
 #[inline]
 fn u16_to_u8_channel(v: u16) -> u8 {
     // Matches `image` crate `<u8 as FromPrimitive>::from_u16` (`(v * 255 + 32767) / 65535`).
     ((v as u32 * 255 + 32767) / 65535) as u8
 }
 
+#[inline]
+fn blend_associated_over_u8(premul_src: u8, alpha: u8, bg: u8) -> u8 {
+    if alpha == 0 {
+        return bg;
+    }
+    if alpha == 255 {
+        return premul_src;
+    }
+    // Match Pillow/libtiff unpremultiply (`(c * 255) / a`) followed by straight-alpha composite.
+    let unpremul = ((u32::from(premul_src) * 255) / u32::from(alpha)).min(255) as u8;
+    blend_over_u8(unpremul, alpha, bg)
+}
+
 /// Consume an RGBA8 buffer in place (`4 B/px` -> `3 B/px`) without allocating a second full-image buffer.
-fn rgba8_vec_into_rgb8(mut rgba: Vec<u8>, bg: Option<u8>) -> Vec<u8> {
+fn rgba8_vec_into_rgb8(mut rgba: Vec<u8>, bg: Option<u8>, associated_alpha: bool) -> Vec<u8> {
     let pixels = rgba.len() / 4;
     match bg {
         None => {
@@ -511,6 +780,10 @@ fn rgba8_vec_into_rgb8(mut rgba: Vec<u8>, bg: Option<u8>) -> Vec<u8> {
                     rgba[d] = bg;
                     rgba[d + 1] = bg;
                     rgba[d + 2] = bg;
+                } else if associated_alpha {
+                    rgba[d] = blend_associated_over_u8(r, a, bg);
+                    rgba[d + 1] = blend_associated_over_u8(g, a, bg);
+                    rgba[d + 2] = blend_associated_over_u8(b, a, bg);
                 } else {
                     rgba[d] = blend_over_u8(r, a, bg);
                     rgba[d + 1] = blend_over_u8(g, a, bg);
@@ -524,7 +797,11 @@ fn rgba8_vec_into_rgb8(mut rgba: Vec<u8>, bg: Option<u8>) -> Vec<u8> {
     rgba
 }
 
-fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
+fn dynamic_image_to_rgb(
+    decoded: DynamicImage,
+    policy: AlphaPolicy,
+    associated_alpha: bool,
+) -> Vec<u8> {
     let bg_opt = match policy {
         AlphaPolicy::Drop => None,
         AlphaPolicy::CompositeGrey128 => Some(128u8),
@@ -532,7 +809,9 @@ fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
     };
     match decoded {
         DynamicImage::ImageRgb8(img) => img.into_raw(),
-        DynamicImage::ImageRgba8(img) => rgba8_vec_into_rgb8(img.into_raw(), bg_opt),
+        DynamicImage::ImageRgba8(img) => {
+            rgba8_vec_into_rgb8(img.into_raw(), bg_opt, associated_alpha)
+        }
         DynamicImage::ImageLuma8(img) => {
             let luma = img.into_raw();
             let mut rgb = Vec::with_capacity(luma.len() * 3);
@@ -547,6 +826,7 @@ fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
             for px in la.chunks_exact(2) {
                 let g = match bg_opt {
                     None => px[0],
+                    Some(bg) if associated_alpha => blend_associated_over_u8(px[0], px[1], bg),
                     Some(bg) => blend_over_u8(px[0], px[1], bg),
                 };
                 rgb.extend_from_slice(&[g, g, g]);
@@ -576,6 +856,12 @@ fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
                             rgb.extend_from_slice(&[r, g, b]);
                         } else if a == 0 {
                             rgb.extend_from_slice(&[bg, bg, bg]);
+                        } else if associated_alpha {
+                            rgb.extend_from_slice(&[
+                                blend_associated_over_u8(r, a, bg),
+                                blend_associated_over_u8(g, a, bg),
+                                blend_associated_over_u8(b, a, bg),
+                            ]);
                         } else {
                             rgb.extend_from_slice(&[
                                 blend_over_u8(r, a, bg),
@@ -604,6 +890,9 @@ fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
                 let l = u16_to_u8_channel(px[0]);
                 let g = match bg_opt {
                     None => l,
+                    Some(bg) if associated_alpha => {
+                        blend_associated_over_u8(l, u16_to_u8_channel(px[1]), bg)
+                    }
                     Some(bg) => blend_over_u8(l, u16_to_u8_channel(px[1]), bg),
                 };
                 rgb.extend_from_slice(&[g, g, g]);
@@ -613,7 +902,9 @@ fn dynamic_image_to_rgb(decoded: DynamicImage, policy: AlphaPolicy) -> Vec<u8> {
         other => {
             let has_alpha = matches!(other.color(), ColorType::Rgba32F);
             match (bg_opt, has_alpha) {
-                (Some(bg), true) => composite_rgba8_to_rgb8(&other.into_rgba8().into_raw(), bg),
+                (Some(bg), true) => {
+                    rgba8_vec_into_rgb8(other.into_rgba8().into_raw(), Some(bg), associated_alpha)
+                }
                 _ => other.into_rgb8().into_raw(),
             }
         }
@@ -647,6 +938,11 @@ fn decode_image_with_policy_inner(
         return Err(Error::invalid_input("image data is empty"));
     }
     let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    if is_png && inspect_png_chunks(bytes).has_bad_trns_crc {
+        // Strict `image` crate silently drops ancillary `tRNS` chunks with bad CRCs (`RI-06`);
+        // route directly to `decode_png_lenient` so `tRNS` transparency is applied like Pillow.
+        return decode_png_lenient(bytes, max_pixels, policy);
+    }
     match decode_image_standard(bytes, max_pixels, policy) {
         Ok(img) => Ok(img),
         Err(primary_err) if is_png => {
@@ -696,15 +992,102 @@ fn decode_image_standard(
         )));
     }
 
+    // Pre-decode compressed stream plausibility bounds (`RI-09`, `RI-12`) so forged 69-byte PNGs,
+    // 270-byte uncompressed TIFFs, or 4 KB 400-Mpx JPEGs never trigger multi-GB infallible
+    // decoder allocations, and truncated JPEGs missing EOI fall back cleanly to Pillow.
+    let max_lossless_expanded = bytes
+        .len()
+        .saturating_mul(1032 * 32)
+        .saturating_add(1024 * 1024);
+    let mut tiff_info = TiffHeaderInfo::default();
+    match format {
+        "PNG" => {
+            let min_out_bytes = pixels.saturating_mul(3);
+            if min_out_bytes > max_lossless_expanded {
+                return Err(Error::invalid_input(format!(
+                    "PNG header claims {width}x{height} ({min_out_bytes} bytes), exceeding compressed stream capacity"
+                )));
+            }
+        }
+        "TIFF" => {
+            tiff_info = inspect_tiff_ifd0(bytes, true).unwrap_or_default();
+            if tiff_info.compression == 1 {
+                let min_raw_bytes = pixels
+                    .saturating_mul(tiff_info.bits_per_sample.max(1))
+                    .saturating_mul(tiff_info.samples_per_pixel.max(1))
+                    / 8;
+                if bytes.len() < min_raw_bytes {
+                    return Err(Error::invalid_input(format!(
+                        "uncompressed TIFF claims {width}x{height} ({min_raw_bytes} bytes), but stream has {} bytes",
+                        bytes.len()
+                    )));
+                }
+            } else if pixels.saturating_mul(3) > max_lossless_expanded {
+                return Err(Error::invalid_input(format!(
+                    "TIFF header claims {width}x{height}, exceeding compressed stream capacity"
+                )));
+            }
+        }
+        "BMP" => {
+            let bmp_comp = if bytes.len() >= 34 {
+                u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]])
+            } else {
+                0
+            };
+            if bmp_comp == 0 && bytes.len() < pixels / 8 {
+                return Err(Error::invalid_input(format!(
+                    "uncompressed BMP claims {width}x{height}, exceeding {} stream bytes",
+                    bytes.len()
+                )));
+            }
+        }
+        "JPEG" => {
+            let j = inspect_jpeg_header(bytes);
+            if !j.has_sos || !j.has_eoi_after_sos {
+                return Err(Error::invalid_input(
+                    "truncated JPEG stream (missing SOS or EOI marker)",
+                ));
+            }
+            if pixels
+                > bytes
+                    .len()
+                    .saturating_mul(2048)
+                    .saturating_add(4 * 1024 * 1024)
+            {
+                return Err(Error::invalid_input(format!(
+                    "JPEG header claims {width}x{height} ({pixels} pixels) with insufficient entropy data ({} bytes)",
+                    bytes.len()
+                )));
+            }
+        }
+        _ => {}
+    }
+
     let mut limits = Limits::default();
     limits.max_image_width = Some(raw_w);
     limits.max_image_height = Some(raw_h);
-    // Bound decoder working memory strictly by declared pixels (up to 16 B/px for RGBA16/F32 + 8 MiB
-    // metadata/table slack) with no 256 MiB floor so small-canvas GIFs cannot smuggle huge frames.
+    // Bound decoder working memory strictly by declared pixels (`IO-06`, `RI-01`):
+    // - GIF keeps a tight `6 B/px + 4 MiB` ceiling so small-canvas GIFs cannot smuggle huge frames.
+    // - TIFF scales with source `BitsPerSample * SamplesPerPixel` (`3 * src_bpp + 8`, at least 24 B/px)
+    //   so single-strip RGB16 (18 B/px), RGBA16 (24 B/px), and RGBF32/RGBAF32 (36-48 B/px) TIFFs succeed.
+    let alloc_per_px: u64 = match format {
+        "GIF" => 6,
+        "TIFF" => {
+            let src_bpp = (tiff_info.bits_per_sample.max(8).div_ceil(8)
+                * tiff_info.samples_per_pixel.max(3)) as u64;
+            src_bpp.saturating_mul(3).saturating_add(8).max(24)
+        }
+        _ => 24,
+    };
+    let alloc_slack: u64 = if format == "GIF" {
+        4 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
     limits.max_alloc = Some(
         (pixels as u64)
-            .saturating_mul(16)
-            .saturating_add(8 * 1024 * 1024),
+            .saturating_mul(alloc_per_px)
+            .saturating_add(alloc_slack),
     );
 
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -721,8 +1104,13 @@ fn decode_image_standard(
             decoded.height()
         )));
     }
-    let orient = extract_exif_orientation(bytes);
-    let rgb = dynamic_image_to_rgb(decoded, policy);
+    let orient = if format == "TIFF" {
+        tiff_info.orientation
+    } else {
+        extract_exif_orientation(bytes)
+    };
+    let assoc_alpha = format == "TIFF" && tiff_info.associated_alpha;
+    let rgb = dynamic_image_to_rgb(decoded, policy, assoc_alpha);
     let (out_w, out_h, oriented_rgb) = apply_exif_orientation_rgb(width, height, rgb, orient);
     Ok(DecodedRgbImage {
         image: RgbImage::new(out_w, out_h, oriented_rgb)?,
@@ -802,7 +1190,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::Rgba, false) => {
             raw.truncate(frame_len);
-            rgba8_vec_into_rgb8(raw, bg_opt)
+            rgba8_vec_into_rgb8(raw, bg_opt, false)
         }
         (png::ColorType::Rgba, true) => {
             let frame = &raw[..frame_len];
@@ -1672,5 +2060,122 @@ mod tests {
         );
         assert_eq!(len_grey.image.rgb, std_grey.image.rgb);
         assert_eq!(len_white.image.rgb, std_white.image.rgb);
+    }
+
+    #[test]
+    fn single_strip_rgba16_and_rgbf32_tiff_decode_and_associated_alpha_matches_pillow() {
+        // Guards `RI-01` (single-strip RGBA16/RGBF32 `max_alloc`), `RI-10` (TIFF bpp estimate),
+        // and `RI-11` (`ExtraSamples = 1` associated/premultiplied alpha).
+        let (w, h) = (1200usize, 1000usize);
+        let pixels = w * h;
+        let raw_rgba16 = vec![0x40u8; pixels * 8];
+        let n_entries = 11u16;
+        let bps_off = (8 + 2 + usize::from(n_entries) * 12 + 4) as u32;
+        let data_off = bps_off + 8;
+        let entries: [(u16, u16, u32, u32); 11] = [
+            (256, 4, 1, w as u32),
+            (257, 4, 1, h as u32),
+            (258, 3, 4, bps_off),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, data_off),
+            (277, 3, 1, 4),
+            (278, 4, 1, h as u32),
+            (279, 4, 1, raw_rgba16.len() as u32),
+            (284, 3, 1, 1),
+            (338, 3, 1, 2),
+        ];
+        let mut buf = Vec::with_capacity(data_off as usize + raw_rgba16.len());
+        buf.extend_from_slice(b"II\x2a\x00");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&n_entries.to_le_bytes());
+        for (tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            if typ == 3 && cnt == 1 {
+                buf.extend_from_slice(&(val as u16).to_le_bytes());
+                buf.extend_from_slice(&0u16.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            buf.extend_from_slice(&16u16.to_le_bytes());
+        }
+        buf.extend_from_slice(&raw_rgba16);
+
+        let (pw, ph, pbpp) = peek_image_decode_info(&buf, AlphaPolicy::CompositeGrey128).unwrap();
+        assert_eq!((pw, ph), (w, h));
+        assert!(
+            pbpp >= 19,
+            "expected >= 19 B/px for RGBA16 TIFF, got {pbpp}"
+        );
+        let dec = decode_image(&buf, BATCH_MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!((dec.width, dec.height), (w, h));
+
+        // 2x1 8-bit associated-alpha (`ExtraSamples = 1`) TIFF: premul `(50, 25, 0, 128)` -> `(113, 88, 64)` over 128.
+        let assoc_px = [50u8, 25, 0, 128, 0, 0, 0, 0];
+        let assoc_entries: [(u16, u16, u32, u32); 11] = [
+            (256, 3, 1, 2),
+            (257, 3, 1, 1),
+            (258, 3, 4, bps_off),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, data_off),
+            (277, 3, 1, 4),
+            (278, 3, 1, 1),
+            (279, 4, 1, assoc_px.len() as u32),
+            (284, 3, 1, 1),
+            (338, 3, 1, 1),
+        ];
+        let mut abuf = Vec::new();
+        abuf.extend_from_slice(b"II\x2a\x00");
+        abuf.extend_from_slice(&8u32.to_le_bytes());
+        abuf.extend_from_slice(&n_entries.to_le_bytes());
+        for (tag, typ, cnt, val) in assoc_entries {
+            abuf.extend_from_slice(&tag.to_le_bytes());
+            abuf.extend_from_slice(&typ.to_le_bytes());
+            abuf.extend_from_slice(&cnt.to_le_bytes());
+            if typ == 3 && cnt == 1 {
+                abuf.extend_from_slice(&(val as u16).to_le_bytes());
+                abuf.extend_from_slice(&0u16.to_le_bytes());
+            } else {
+                abuf.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        abuf.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..4 {
+            abuf.extend_from_slice(&8u16.to_le_bytes());
+        }
+        abuf.extend_from_slice(&assoc_px);
+        let adec = decode_image(&abuf, BATCH_MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!(adec.rgb, vec![113, 88, 64, 128, 128, 128]);
+    }
+
+    #[test]
+    fn hostile_claimed_dimensions_and_bad_trns_crc_are_handled_safely() {
+        // 1) Forged tiny uncompressed TIFF claiming 20000x20000 RGBA16 (`RI-09`): rejected pre-alloc.
+        let fake_tiff = make_manual_tiff(20_000, 20_000, 1, &[0u8; 32]);
+        assert!(decode_image(&fake_tiff, BATCH_MAX_IMAGE_PIXELS).is_err());
+
+        // 2) Bad-CRC `tRNS` chunk on 8-bit RGB PNG (`RI-06`): routed to lenient decoder so key applies.
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let trns = [0u8, 10, 0, 20, 0, 30];
+        let mut bad_trns_chunk = png_chunk(b"tRNS", &trns);
+        let last = bad_trns_chunk.len() - 1;
+        bad_trns_chunk[last] ^= 0xFF;
+        let scan = [0u8, 10, 20, 30, 100, 150, 200];
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&bad_trns_chunk);
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib_store(&scan)));
+        png.extend_from_slice(&png_chunk(b"IEND", b""));
+        let dec = decode_image(&png, BATCH_MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!(dec.rgb, vec![128, 128, 128, 100, 150, 200]);
     }
 }

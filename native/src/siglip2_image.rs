@@ -6,8 +6,8 @@ use crate::image::{SIGLIP_PATCH, resize_f32_bilinear_aa_hwc};
 use crate::model_dir::{LinearSpan, ModelDir, TensorSpan};
 use crate::ops::{
     AttentionMask, add_in_place, attention_online, attention_online_stripe, attention_scratch_len,
-    gelu_tanh_in_place, layer_norm, linear, reduce_split_kv_stripes, scatter_heads_row_major,
-    with_attention_workspace,
+    deterministic_kv_splits, gelu_tanh_in_place, layer_norm, linear, reduce_split_kv_stripes,
+    scatter_heads_row_major, with_attention_workspace,
 };
 use crate::siglip2::{
     Siglip2EncoderLayer, Siglip2TextModel, load_siglip2_encoder_layers, run_siglip2_encoder_layers,
@@ -330,72 +330,85 @@ impl Siglip2VisionModel {
         let threads = crate::runtime::threads();
         let base_pool_tasks = heads * batch;
         let k_blocks = seq_len.div_ceil(32);
-        if threads > 1 && m >= 128 && base_pool_tasks < threads * 2 && k_blocks >= 4 {
-            let splits = (threads * 2)
-                .div_ceil(base_pool_tasks.max(1))
-                .clamp(2, k_blocks / 2);
+        let splits = deterministic_kv_splits(heads, k_blocks);
+        if splits > 1 && base_pool_tasks > 0 {
             let n_stripes = base_pool_tasks * splits;
             let mut stripe_out = vec![0.0f32; n_stripes * head_dim];
             let mut stripe_max = vec![[f32::NEG_INFINITY; 32]; n_stripes];
             let mut stripe_sum = vec![[0.0f32; 32]; n_stripes];
-            crate::runtime::install(|| {
-                stripe_out
-                    .par_chunks_mut(head_dim)
-                    .zip(stripe_max.par_iter_mut())
-                    .zip(stripe_sum.par_iter_mut())
+            let run_stripe = |(idx, ((dst, smax), ssum)): (
+                usize,
+                ((&mut [f32], &mut [f32; 32]), &mut [f32; 32]),
+            )| {
+                let task = idx / splits;
+                let s = idx % splits;
+                let head = task / batch;
+                let b = task % batch;
+                let b0 = s * k_blocks / splits;
+                let b1 = (s + 1) * k_blocks / splits;
+                let head_offset = head * head_dim;
+                let base = b * seq_len;
+                with_attention_workspace(|ws| {
+                    let need = attention_scratch_len(1, head_dim);
+                    if ws.scratch.len() < need {
+                        ws.scratch.resize(need, 0.0);
+                    }
+                    let mask = AttentionMask {
+                        valid: Some(&patch_valid[base..base + seq_len]),
+                        q_positions: None,
+                        k_positions: None,
+                        window: None,
+                        int8_qk: false,
+                    };
+                    let kv_batch = &pool_kv[base * hidden * 2..];
+                    let (rm, rs) = attention_online_stripe(
+                        &pool_q[b * hidden..],
+                        hidden,
+                        head_offset,
+                        kv_batch,
+                        hidden * 2,
+                        head_offset,
+                        None,
+                        None,
+                        kv_batch,
+                        hidden * 2,
+                        hidden + head_offset,
+                        head_dim,
+                        1,
+                        seq_len,
+                        b0 * 32,
+                        (b1 * 32).min(seq_len),
+                        attn_scale,
+                        mask,
+                        dst,
+                        head_dim,
+                        0,
+                        &mut ws.scratch[..need],
+                        &mut ws.int8,
+                    );
+                    *smax = rm;
+                    *ssum = rs;
+                });
+            };
+            if threads > 1 && n_stripes > 1 {
+                crate::runtime::install(|| {
+                    stripe_out
+                        .par_chunks_mut(head_dim)
+                        .zip(stripe_max.par_iter_mut())
+                        .zip(stripe_sum.par_iter_mut())
+                        .enumerate()
+                        .for_each(run_stripe);
+                });
+            } else {
+                for item in stripe_out
+                    .chunks_exact_mut(head_dim)
+                    .zip(stripe_max.iter_mut())
+                    .zip(stripe_sum.iter_mut())
                     .enumerate()
-                    .for_each(|(idx, ((dst, smax), ssum))| {
-                        let task = idx / splits;
-                        let s = idx % splits;
-                        let head = task / batch;
-                        let b = task % batch;
-                        let b0 = s * k_blocks / splits;
-                        let b1 = (s + 1) * k_blocks / splits;
-                        let head_offset = head * head_dim;
-                        let base = b * seq_len;
-                        with_attention_workspace(|ws| {
-                            let need = attention_scratch_len(1, head_dim);
-                            if ws.scratch.len() < need {
-                                ws.scratch.resize(need, 0.0);
-                            }
-                            let mask = AttentionMask {
-                                valid: Some(&patch_valid[base..base + seq_len]),
-                                q_positions: None,
-                                k_positions: None,
-                                window: None,
-                                int8_qk: false,
-                            };
-                            let kv_batch = &pool_kv[base * hidden * 2..];
-                            let (rm, rs) = attention_online_stripe(
-                                &pool_q[b * hidden..],
-                                hidden,
-                                head_offset,
-                                kv_batch,
-                                hidden * 2,
-                                head_offset,
-                                None,
-                                None,
-                                kv_batch,
-                                hidden * 2,
-                                hidden + head_offset,
-                                head_dim,
-                                1,
-                                seq_len,
-                                b0 * 32,
-                                (b1 * 32).min(seq_len),
-                                attn_scale,
-                                mask,
-                                dst,
-                                head_dim,
-                                0,
-                                &mut ws.scratch[..need],
-                                &mut ws.int8,
-                            );
-                            *smax = rm;
-                            *ssum = rs;
-                        });
-                    });
-            });
+                {
+                    run_stripe(item);
+                }
+            }
             for task in 0..base_pool_tasks {
                 let s0 = task * splits;
                 let s1 = s0 + splits;

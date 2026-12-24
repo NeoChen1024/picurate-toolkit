@@ -83,9 +83,15 @@ def reuse_embeddings(db: EmbeddingDB, roots: Roots, candidates: Sequence[Item], 
     with EmbeddingDB(source_path) as source:
         if source.model_id != db.model_id or (db.dim is not None and source.dim != db.dim):
             raise RuntimeError(f"{source_path} was encoded with model '{source.model_id}', not '{db.model_id}'; nothing to reuse")
-        if source.encoder_dtype is not None and db.encoder_dtype is not None and source.encoder_dtype != db.encoder_dtype:
+        if source.decode_policy != db.decode_policy:
             raise RuntimeError(
-                f"{source_path} was encoded with precision '{source.encoder_dtype}', not '{db.encoder_dtype}'; nothing to reuse"
+                f"{source_path} was encoded with decode policy '{source.decode_policy or 'legacy'}', "
+                f"not '{db.decode_policy}'; nothing to reuse"
+            )
+        if db.encoder_dtype is not None and source.encoder_dtype != db.encoder_dtype:
+            raise RuntimeError(
+                f"{source_path} was encoded with precision '{source.encoder_dtype or 'unbound'}', "
+                f"not '{db.encoder_dtype}'; nothing to reuse"
             )
         digests = {}
         for item in candidates:

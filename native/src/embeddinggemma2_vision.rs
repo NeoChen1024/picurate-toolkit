@@ -346,6 +346,7 @@ impl EmbeddingGemma2VisionModel {
         let mut attn_scratch = BatchAttentionScratch::default();
 
         for (layer_index, layer) in self.layers.iter().enumerate() {
+            crate::runtime::check_aborted()?;
             run_gemma_qkv_proj_and_norm(
                 &self.dir,
                 &x,

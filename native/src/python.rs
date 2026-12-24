@@ -4,7 +4,7 @@
 //! for GPU PyTorch pipelines, `check_pixel_pairs`, and `F16C` + AVX2/AVX512 distance/cosine kernels.
 
 use crate::batch_io::{
-    DecodedFileMeta, FileFailure, NativeSiglipFileStreamer, NativeTaggerFileStreamer,
+    DecodedFileMeta, FileFailure, NativeSiglipFileStreamer, NativeTaggerFileStreamer, RecvPoll,
     SiglipBatchPrefetcher, TaggerBatchPrefetcher,
 };
 use crate::distance::{
@@ -56,7 +56,9 @@ const GEMMA_DIMENSIONS: [usize; 4] = [128, 256, 512, 768];
 fn to_py_err(err: Error) -> PyErr {
     match err.kind() {
         ErrorKind::InvalidInput => PyValueError::new_err(err.to_string()),
-        ErrorKind::TooLarge | ErrorKind::Internal => PyRuntimeError::new_err(err.to_string()),
+        ErrorKind::TooLarge | ErrorKind::Cancelled | ErrorKind::Internal => {
+            PyRuntimeError::new_err(err.to_string())
+        }
     }
 }
 
@@ -269,10 +271,23 @@ impl SiglipFileStreamer {
     }
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let next = py.detach(|| self.inner.next_batch());
-        let Some(res) = next else {
-            return Ok(None);
+        let poll_dur = std::time::Duration::from_millis(50);
+        let res = loop {
+            match py.detach(|| self.inner.poll_next_batch(poll_dur)) {
+                RecvPoll::Item(res) => break res,
+                RecvPoll::Eof => return Ok(None),
+                RecvPoll::Timeout => {
+                    if let Err(sig) = py.check_signals() {
+                        py.detach(|| self.inner.shutdown());
+                        return Err(sig);
+                    }
+                }
+            }
         };
+        if let Err(sig) = py.check_signals() {
+            py.detach(|| self.inner.shutdown());
+            return Err(sig);
+        }
         let batch = res.map_err(to_py_err)?;
         let count = batch.metas.len();
         let dims = batch.dimensions;
@@ -1238,17 +1253,31 @@ impl PySiglipBatchPrefetcher {
             .map_err(|_| PyValueError::new_err("valid_u8 must be C-contiguous"))?;
         let max_slots = p_shape[0];
 
-        let next = py.detach(|| {
-            let batch = match self.inner.next_batch()? {
-                Ok(b) => b,
-                Err(e) => return Some(Err(e)),
-            };
-            if batch.items.len() > max_slots {
-                return Some(Err(Error::new(format!(
-                    "staging buffer holds {max_slots} items, but batch has {}",
-                    batch.items.len()
-                ))));
+        let poll_dur = std::time::Duration::from_millis(50);
+        let batch = loop {
+            match py.detach(|| self.inner.poll_next_batch(poll_dur)) {
+                RecvPoll::Item(Ok(b)) => break b,
+                RecvPoll::Item(Err(e)) => return Err(to_py_err(e)),
+                RecvPoll::Eof => return Ok(None),
+                RecvPoll::Timeout => {
+                    if let Err(sig) = py.check_signals() {
+                        py.detach(|| self.inner.shutdown());
+                        return Err(sig);
+                    }
+                }
             }
+        };
+        if let Err(sig) = py.check_signals() {
+            py.detach(|| self.inner.shutdown());
+            return Err(sig);
+        }
+        if batch.items.len() > max_slots {
+            return Err(PyRuntimeError::new_err(format!(
+                "staging buffer holds {max_slots} items, but batch has {}",
+                batch.items.len()
+            )));
+        }
+        py.detach(|| {
             for (slot, item) in batch.items.iter().enumerate() {
                 let n_valid = item.valid_patches;
                 let p_dst =
@@ -1267,13 +1296,7 @@ impl PySiglipBatchPrefetcher {
                     v_dst[n_valid..].fill(0);
                 }
             }
-            Some(Ok(batch))
         });
-
-        let Some(res) = next else {
-            return Ok(None);
-        };
-        let batch = res.map_err(to_py_err)?;
         let py_metas = PyList::empty(py);
         let py_grids = PyList::empty(py);
         let py_lengths = PyList::empty(py);
@@ -1392,27 +1415,35 @@ impl PyTaggerBatchPrefetcher {
             .map_err(|_| PyValueError::new_err("chw_u8 must be C-contiguous"))?;
         let item_bytes = 3 * s * s;
 
-        let next = py.detach(|| {
-            let batch = match self.inner.next_batch()? {
-                Ok(b) => b,
-                Err(e) => return Some(Err(e)),
-            };
-            if batch.chw_images.len() > max_slots {
-                return Some(Err(Error::new(format!(
-                    "staging buffer holds {max_slots} items, but batch has {}",
-                    batch.chw_images.len()
-                ))));
+        let poll_dur = std::time::Duration::from_millis(50);
+        let batch = loop {
+            match py.detach(|| self.inner.poll_next_batch(poll_dur)) {
+                RecvPoll::Item(Ok(b)) => break b,
+                RecvPoll::Item(Err(e)) => return Err(to_py_err(e)),
+                RecvPoll::Eof => return Ok(None),
+                RecvPoll::Timeout => {
+                    if let Err(sig) = py.check_signals() {
+                        py.detach(|| self.inner.shutdown());
+                        return Err(sig);
+                    }
+                }
             }
+        };
+        if let Err(sig) = py.check_signals() {
+            py.detach(|| self.inner.shutdown());
+            return Err(sig);
+        }
+        if batch.chw_images.len() > max_slots {
+            return Err(PyRuntimeError::new_err(format!(
+                "staging buffer holds {max_slots} items, but batch has {}",
+                batch.chw_images.len()
+            )));
+        }
+        py.detach(|| {
             for (slot, chw) in batch.chw_images.iter().enumerate() {
                 dst[slot * item_bytes..(slot + 1) * item_bytes].copy_from_slice(chw);
             }
-            Some(Ok(batch))
         });
-
-        let Some(res) = next else {
-            return Ok(None);
-        };
-        let batch = res.map_err(to_py_err)?;
         let count = batch.chw_images.len();
         let py_metas = PyList::empty(py);
         for m in &batch.metas {
@@ -1484,7 +1515,8 @@ fn check_pixel_pairs<'py>(
                     cancel.store(true, Ordering::Relaxed);
                     return;
                 }
-                if let Some(ref cb) = progress_unbound
+                if done_count > 0
+                    && let Some(ref cb) = progress_unbound
                     && let Err(err) = cb.bind(py_inner).call1((done_count,))
                 {
                     cb_err = Some(err);
@@ -1710,10 +1742,23 @@ struct TaggerFileStreamer {
 #[pymethods]
 impl TaggerFileStreamer {
     fn next_batch<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyAny>>> {
-        let next = py.detach(|| self.inner.next_batch());
-        let Some(batch_res) = next else {
-            return Ok(None);
+        let poll_dur = std::time::Duration::from_millis(50);
+        let batch_res = loop {
+            match py.detach(|| self.inner.poll_next_batch(poll_dur)) {
+                RecvPoll::Item(res) => break res,
+                RecvPoll::Eof => return Ok(None),
+                RecvPoll::Timeout => {
+                    if let Err(sig) = py.check_signals() {
+                        py.detach(|| self.inner.shutdown());
+                        return Err(sig);
+                    }
+                }
+            }
         };
+        if let Err(sig) = py.check_signals() {
+            py.detach(|| self.inner.shutdown());
+            return Err(sig);
+        }
         let batch = batch_res.map_err(to_py_err)?;
         let n = batch.metas.len();
         let num_classes = batch.num_classes;
@@ -2132,12 +2177,13 @@ fn list_image_files(
                             continue;
                         };
                         if !ext_set.is_empty() {
-                            let matched = Path::new(name)
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| {
-                                    ext_set.contains(&format!(".{}", e.to_ascii_lowercase()))
-                                });
+                            // Match Python `os.path.splitext(name)[1]` (`RI-13`): leading dots
+                            // belong to the stem, so `..png` and `.png` have no extension.
+                            let trimmed = name.trim_start_matches('.');
+                            let matched = trimmed.rsplit_once('.').is_some_and(|(_, e)| {
+                                !e.is_empty()
+                                    && ext_set.contains(&format!(".{}", e.to_ascii_lowercase()))
+                            });
                             if !matched {
                                 continue;
                             }
@@ -2357,6 +2403,9 @@ impl NativeCaptioner {
 
 #[pymodule]
 fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Eagerly initialize the `numpy` C-API capsule at module import time (`RI-04`) so a pending
+    // `SIGINT` before the first array return never trips `rust-numpy`'s lazy `.expect(...)`.
+    let _ = PyArray1::<f32>::zeros(m.py(), [0], false);
     m.add("__version__", crate::VERSION)?;
     m.add_function(wrap_pyfunction!(configure_isa, m)?)?;
     m.add_function(wrap_pyfunction!(get_active_isa, m)?)?;

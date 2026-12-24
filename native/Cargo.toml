@@ -18,7 +18,15 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:axum", "dep:clap", "dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
+cli = [
+    "dep:axum",
+    "dep:clap",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
 python = ["dep:pyo3", "dep:numpy"]
 
 [dependencies]
@@ -28,6 +36,8 @@ blake3 = "1.8"
 bytemuck = "1"
 clap = { version = "4.5", features = ["derive"], optional = true }
 fast_image_resize = "6"
+hyper = { version = "1.13", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"], optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff", "ico"] }
 libc = "0.2"
 memmap2 = "0.9"

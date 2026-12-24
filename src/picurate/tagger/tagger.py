@@ -484,7 +484,13 @@ class RemoteNativeTagger:
 
     def __init__(self, endpoint: str, *, batch_size: int = 4, timeout: float = 180.0):
         validate_tagger_batch_size(batch_size)
-        self._client = NativeDaemonClient(endpoint, timeout=timeout, max_request_samples=max(batch_size, 1))
+        self._serialize_rpc = False
+        self._client = NativeDaemonClient(
+            endpoint,
+            timeout=timeout,
+            max_request_samples=max(batch_size, 1),
+            on_slow_daemon=self._enable_serial_rpc,
+        )
         info = self._client.tagger_info()
         vocab = self._client.tagger_vocabulary()
         self.endpoint = info.endpoint
@@ -502,6 +508,9 @@ class RemoteNativeTagger:
             self.image_size,
             info.num_classes,
         )
+
+    def _enable_serial_rpc(self) -> None:
+        self._serialize_rpc = True
 
     def get_preprocessor(self) -> _RemoteTaggerPreprocess:
         return _RemoteTaggerPreprocess()
@@ -631,12 +640,18 @@ class RemoteNativeTagger:
                         progress(1)
                     continue
             batch_meta.append((item, fpath, st.st_mtime, st.st_size, b3, raw, mime, orig_fmt))
-            if len(batch_meta) >= batch_size:
+            eff_cap = min(
+                batch_size,
+                self._client._effective_sample_cap(per_sample_queue_bytes=self._client._tagger_sample_bytes),
+            )
+            if len(batch_meta) >= eff_cap:
                 submitted = len(batch_meta)
                 fut = self._pool.submit(self._tag_with_fallback, batch_meta)
                 batch_meta = []
                 drain()
                 in_flight = (fut, submitted)
+                if self._serialize_rpc:
+                    drain()
 
         if batch_meta:
             submitted = len(batch_meta)

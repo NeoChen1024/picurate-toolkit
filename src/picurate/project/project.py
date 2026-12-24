@@ -29,12 +29,20 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat as stat_mod
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
 
-from ..common.images import STANDALONE_SOURCE, PathFilter, file_digest, item_id, list_directory_relative
+from ..common.images import (
+    DECODE_POLICY_GREY128,
+    STANDALONE_SOURCE,
+    PathFilter,
+    file_digest,
+    item_id,
+    list_directory_relative,
+)
 from ..dedupe.db_store import SCHEMA_VERSION as EMBEDDING_SCHEMA
 from ..dedupe.review import SCHEMA_VERSION as REVIEW_SCHEMA
 from ..dedupe.review import losers
@@ -389,30 +397,46 @@ class Project:
                 source_id = new_sources[root] = new_source_id()
             old = modes.get(source_id) or self.source_modes.get(source_id) or {}
             directory = entry.is_dir()
-            modes[source_id] = {
+            try:
+                root_dev = root.stat().st_dev
+            except OSError:
+                root_dev = old.get("root_dev")
+            mode_entry = {
                 "directory": old.get("directory", False) or directory,
                 "recursive": old.get("recursive", False) or (directory and recursive),
                 "include_hidden": old.get("include_hidden", False) or (directory and include_hidden),
                 "captions": captions,
                 "filters": filters if directory else old.get("filters", []),
             }
+            if root_dev is not None:
+                mode_entry["root_dev"] = int(root_dev)
+            modes[source_id] = mode_entry
             candidates += [(root, source_id, path) for path in files if path.suffix.lower() in EXTENSIONS]
 
         # Import real files before symlinks so intra-batch symlinks targeting a sibling file resolve to an already-known item.
         candidates.sort(key=lambda entry_tuple: entry_tuple[2].is_symlink())
         existing_symlink_targets: set[Path] = set()
-        if len(self.items) <= 50_000:
+        known_inodes: set[tuple[int, int]] = set()
+        if len(self.items) <= 100_000:
             for item, row in self.items.items():
                 if item in self.trashed or row["missing"]:
                     continue
                 orig = self.sources[row["source_id"]] / row["path"]
+                try:
+                    ost = orig.stat()
+                    if stat_mod.S_ISREG(ost.st_mode):
+                        known_inodes.add((ost.st_dev, ost.st_ino))
+                except OSError:
+                    pass
                 if orig.is_symlink():
                     try:
                         existing_symlink_targets.add(orig.resolve(strict=True))
                     except OSError:
                         pass
 
-        def present(path: Path) -> bool:
+        def present(path: Path, file_inode: tuple[int, int] | None) -> bool:
+            if file_inode is not None and file_inode in known_inodes:
+                return True
             if any(
                 path.is_relative_to(root) and item_id(sid, path.relative_to(root).as_posix()) in known
                 for sid, root in self.sources.items()
@@ -437,11 +461,17 @@ class Project:
         rows = []
         for done, (root, source_id, path) in enumerate(candidates):
             progress(done, len(candidates))
-            # Never ingest generated artifacts from this project.
-            cached_stat = pre_statted.get(path)
-            if path.is_relative_to(self.directory) or (cached_stat is None and not path.is_file()):
+            # Never ingest generated artifacts from this project or non-regular files.
+            if path.is_relative_to(self.directory):
                 continue
-            if present(path):
+            try:
+                file_stat = path.stat()
+            except OSError:
+                continue
+            if not stat_mod.S_ISREG(file_stat.st_mode):
+                continue
+            file_inode = (file_stat.st_dev, file_stat.st_ino)
+            if present(path, file_inode):
                 skipped += 1
                 continue
             relative = path.relative_to(root).as_posix()
@@ -473,14 +503,15 @@ class Project:
                 self.sources[source_id] = root
                 self.source_modes[source_id] = modes[source_id]
                 self.save_settings()
+            cached_stat = pre_statted.get(path)
             if cached_stat is not None:
                 f_size, f_mtime_ns = cached_stat
             else:
-                stat = path.stat()
-                f_size, f_mtime_ns = stat.st_size, stat.st_mtime_ns
+                f_size, f_mtime_ns = file_stat.st_size, file_stat.st_mtime_ns
             rows.append((identifier, source_id, relative, f_size, f_mtime_ns, caption, caption_path, stem, 0))
             names.add(stem.casefold())
             known.add(identifier)
+            known_inodes.add(file_inode)
             imported += 1
             if len(rows) == COMMIT_EVERY:
                 self._insert_items(rows)
@@ -501,7 +532,7 @@ class Project:
         Returns counts of ``added``, ``changed``, ``missing`` and ``back``, the unavailable source folders, and the
         trash files of trashed images that are gone (``trash_gone``; gc removes those items)."""
         counts = {"added": 0, "changed": 0, "missing": 0, "back": 0}
-        unavailable = {key for key, root in self.sources.items() if not root.is_dir()}
+        unavailable = {key for key, root in self.sources.items() if not self._is_source_mounted(key)}
         updates = []
         items_snapshot = list(self.items.items())
         active_items = [
@@ -525,6 +556,8 @@ class Project:
                 f_size, f_mtime_ns = st
                 if row["missing"]:
                     counts["back"] += 1
+                    if (f_size, f_mtime_ns) != (row["size"], row["mtime_ns"]):
+                        counts["changed"] += 1
                 elif (f_size, f_mtime_ns) != (row["size"], row["mtime_ns"]):
                     counts["changed"] += 1
                 else:
@@ -544,6 +577,8 @@ class Project:
                     continue
                 if row["missing"]:
                     counts["back"] += 1
+                    if (stat.st_size, stat.st_mtime_ns) != (row["size"], row["mtime_ns"]):
+                        counts["changed"] += 1
                 elif (stat.st_size, stat.st_mtime_ns) != (row["size"], row["mtime_ns"]):
                     counts["changed"] += 1
                 else:
@@ -615,6 +650,10 @@ class Project:
             raise ValueError(f"None of the source's images are in {root}")
         old_trash = self._source_trash_dir(source_id)
         self.sources[source_id] = root
+        try:
+            self.source_modes.setdefault(source_id, {})["root_dev"] = int(root.stat().st_dev)
+        except OSError:
+            self.source_modes.setdefault(source_id, {}).pop("root_dev", None)
         new_trash = self.directory / TRASH / f"{root.name}-{source_id.hex()[:8]}"
         if old_trash != new_trash and old_trash.exists() and not new_trash.exists():
             old_trash.rename(new_trash)
@@ -908,15 +947,37 @@ class Project:
             moved = self.reconcile_trash() if touches_trash else 0
         return new, skipped, restored, moved
 
+    def _is_source_mounted(self, source_id: bytes) -> bool:
+        """Whether ``self.sources[source_id]`` exists on its recorded filesystem rather than an empty unmounted mountpoint."""
+        source_root = self.sources.get(source_id)
+        if source_root is None or not source_root.is_dir():
+            return False
+        try:
+            cur_dev = int(source_root.stat().st_dev)
+        except OSError:
+            return False
+        recorded_dev = self.source_modes.get(source_id, {}).get("root_dev")
+        if recorded_dev is not None:
+            return cur_dev == int(recorded_dev)
+        # Legacy projects without recorded `root_dev`: if the source has active non-missing items, at least one must exist.
+        active_paths = [
+            source_root / row["path"]
+            for item, row in self.items.items()
+            if row["source_id"] == source_id and item not in self.trashed and not row["missing"]
+        ]
+        if active_paths:
+            return any(p.exists() for p in active_paths)
+        return True
+
     def _can_untrash(self, item: bytes, before: str | None) -> bool:
         """Whether a rollback can set ``trashed`` back to ``before``: moving out of the trash needs the trash file
-        (one deleted by hand means the image is gone; gc removes it), an available source folder, and a free place."""
+        (one deleted by hand means the image is gone; gc removes it), an available mounted source folder, and a free place."""
         if item not in self.items:
             return False
         if before is not None:  # rolling back a rollback: into the trash again
             return self.original_path(item).exists() or self.trash_path(item).exists()
-        source_root = self.sources[self.items[item]["source_id"]]
-        return source_root.is_dir() and self.trash_path(item).exists() and not self.original_path(item).exists()
+        source_id = self.items[item]["source_id"]
+        return self._is_source_mounted(source_id) and self.trash_path(item).exists() and not self.original_path(item).exists()
 
     # The trash.
 
@@ -936,6 +997,7 @@ class Project:
         sidecars = tag_captions.sidecar_digests(self.directory / tag_captions.TAGS)
         active_users = self._active_caption_users(sidecars)
         hashes: dict[bytes, tuple[float, bytes]] | None = None
+        refused_modified: list[tuple[bytes, Path]] = []
         candidates = set(self.trashed) | self._in_trash_directory()
         for item in candidates:
             if item not in self.items:
@@ -949,23 +1011,25 @@ class Project:
                 if inside:
                     if not self._matches_recorded_stat(item, source):
                         logger.warning(
-                            "Leaving %s in place: trashed copy %s is gone and source file changed since trashing",
+                            "Leaving %s in place and clearing trashed state: trashed copy %s is gone and source file changed since trashing",
                             source,
                             target,
                         )
+                        refused_modified.append((item, source))
                         continue
                     if hashes is None:
                         hashes = self.content_hashes()
                     if item in hashes and not source.is_symlink() and file_digest(source) != hashes[item][1]:
                         logger.warning(
-                            "Leaving %s in place: trashed copy %s is gone and source contents differ from encoded digest",
+                            "Leaving %s in place and clearing trashed state: trashed copy %s is gone and source contents differ from encoded digest",
                             source,
                             target,
                         )
+                        refused_modified.append((item, source))
                         continue
-                elif not self.sources[row["source_id"]].is_dir():
+                elif not self._is_source_mounted(row["source_id"]):
                     logger.warning(
-                        "Source folder %s is unavailable; deferring restore of %s from trash",
+                        "Source folder %s is unavailable or unmounted; deferring restore of %s from trash",
                         self.sources[row["source_id"]],
                         source,
                     )
@@ -973,6 +1037,30 @@ class Project:
                 move_file(source, target)
                 moved += 1
             self._move_caption(item, inside, sidecars, active_users)
+        if refused_modified:
+            with self._lock:
+                self.db.execute("BEGIN")
+                try:
+                    op = self.begin_op("reconcile", f"kept {len(refused_modified)} modified source image(s) out of trash")
+                    cleared = 0
+                    for item, src_path in refused_modified:
+                        cleared += int(self._write(item, TRASHED, None, op))
+                        try:
+                            lst = src_path.lstat()
+                            self.db.execute(
+                                "UPDATE items SET size = ?, mtime_ns = ?, missing = 0 WHERE id = ?",
+                                (lst.st_size, lst.st_mtime_ns, item),
+                            )
+                            self.items[item].update(size=lst.st_size, mtime_ns=lst.st_mtime_ns, missing=0)
+                        except OSError:
+                            pass
+                    if not cleared:
+                        self.db.execute("DELETE FROM ops WHERE id = ?", (op,))
+                    self.db.execute("COMMIT")
+                except BaseException:
+                    self.db.execute("ROLLBACK")
+                    self.trashed = {r[0] for r in self.db.execute("SELECT item FROM state WHERE field = ?", (TRASHED,))}
+                    raise
         if moved:
             logger.warning("Finished %d moves into or out of the trash that an interrupted run left undone", moved)
         return moved
@@ -989,32 +1077,64 @@ class Project:
                         found.add(item)
         return found
 
-    def _has_live_kept_copy(self, state: dict) -> bool:
+    def _has_live_kept_copy(
+        self,
+        state: dict,
+        *,
+        hashes: dict[bytes, tuple[float, bytes]] | None = None,
+        loser_inode: tuple[int, int] | None = None,
+    ) -> bool:
         by = state.get("excluded_by")
         if not by or by.get("by") != "dedupe":
             return True
         kept_hexes = by.get("kept") or []
         if not kept_hexes:
             return True  # reviewer explicitly marked the whole group discard
+        if hashes is None:
+            hashes = self.content_hashes()
+        if loser_inode is None:
+            try:
+                lst = self.original_path(state["item_id"]).stat()
+                loser_inode = (lst.st_dev, lst.st_ino)
+            except OSError:
+                loser_inode = None
         for kh in kept_hexes:
             k = bytes.fromhex(kh)
-            if k in self.items and k not in self.trashed and not self.items[k]["missing"] and self.original_path(k).is_file():
-                return True
+            if k not in self.items or k in self.trashed or self.items[k]["missing"]:
+                continue
+            k_path = self.original_path(k)
+            try:
+                kst = k_path.stat()
+            except OSError:
+                continue
+            if not stat_mod.S_ISREG(kst.st_mode):
+                continue
+            if loser_inode is not None and (kst.st_dev, kst.st_ino) == loser_inode:
+                continue
+            row = self.items[k]
+            if (kst.st_size, kst.st_mtime_ns) != (row["size"], row["mtime_ns"]):
+                continue
+            if hashes:
+                if k not in hashes:
+                    continue
+                if abs(kst.st_mtime - hashes[k][0]) > 1e-3:
+                    continue
+            return True
         return False
 
-    def _active_symlink_target_inodes(self, states: Sequence[dict]) -> set[tuple[int, int]]:
+    def _active_kept_inodes(self, states: Sequence[dict]) -> set[tuple[int, int]]:
         inodes: set[tuple[int, int]] = set()
         for st in states:
             item = st["item_id"]
             if st["excluded"] or self.items[item]["missing"]:
                 continue
             orig = self.original_path(item)
-            if orig.is_symlink():
-                try:
-                    tst = orig.stat()
+            try:
+                tst = orig.stat()
+                if stat_mod.S_ISREG(tst.st_mode):
                     inodes.add((tst.st_dev, tst.st_ino))
-                except OSError:
-                    pass
+            except OSError:
+                pass
         return inodes
 
     def trash_candidates(self, move_type: str = "all") -> list[dict]:
@@ -1024,7 +1144,8 @@ class Project:
             raise ValueError(f"Unknown move type {move_type!r}")
         wanted = {"dedupe", "human"} if move_type == "all" else {move_type}
         all_states = self.states(captions=False)
-        protected_inodes = self._active_symlink_target_inodes(all_states)
+        protected_inodes = self._active_kept_inodes(all_states)
+        hashes = self.content_hashes()
         out: list[dict] = []
         for state in all_states:
             if not state["excluded"] or state["excluded_by"]["by"] not in wanted:
@@ -1033,20 +1154,20 @@ class Project:
             orig = self.original_path(item)
             if not orig.is_file():
                 continue
-            if not self._has_live_kept_copy(state):
+            try:
+                target_st = orig.stat()
+            except OSError:
+                continue
+            loser_inode = (target_st.st_dev, target_st.st_ino)
+            if not self._has_live_kept_copy(state, hashes=hashes, loser_inode=loser_inode):
                 logger.warning(
-                    "Not trashing duplicate %s: none of its kept copies exist on disk (run 'picurate project sync')",
+                    "Not trashing duplicate %s: no intact distinct kept copy exists on disk (run 'picurate project sync' and 'picurate dedupe run')",
                     orig,
                 )
                 continue
-            if protected_inodes and not orig.is_symlink():
-                try:
-                    lst = orig.lstat()
-                except OSError:
-                    continue
-                if (lst.st_dev, lst.st_ino) in protected_inodes:
-                    logger.warning("Not trashing %s: an active symlink in the project points to it", orig)
-                    continue
+            if not orig.is_symlink() and loser_inode in protected_inodes:
+                logger.warning("Not trashing %s: an active item in the project shares the same file on disk", orig)
+                continue
             out.append(state)
         return out
 
@@ -1086,18 +1207,25 @@ class Project:
             return 0
         sidecars = tag_captions.sidecar_digests(self.directory / tag_captions.TAGS)
         active_users = self._active_caption_users(sidecars)
+        hashes = self.content_hashes()
+        protected_inodes = self._active_kept_inodes(self.states(captions=False))
         op = self.begin_op("trash", f"{len(candidates)} excluded images ({move_type})")
         for done, state in enumerate(candidates):
             progress(done, len(candidates))
             item = state["item_id"]
             orig = self.original_path(item)
-            if not self._has_live_kept_copy(state):
-                logger.warning("Not trashing duplicate %s: none of its kept copies exist on disk", orig)
-                continue
             try:
                 lst = orig.lstat()
+                target_st = orig.stat()
             except OSError as error:
                 logger.error("Cannot stat %s before moving to the trash: %s", orig, error)
+                continue
+            loser_inode = (target_st.st_dev, target_st.st_ino)
+            if not self._has_live_kept_copy(state, hashes=hashes, loser_inode=loser_inode):
+                logger.warning("Not trashing duplicate %s: no intact distinct kept copy exists on disk", orig)
+                continue
+            if not orig.is_symlink() and loser_inode in protected_inodes:
+                logger.warning("Not trashing %s: an active item in the project shares the same file on disk", orig)
                 continue
             with self._lock:
                 self.db.execute("BEGIN")
@@ -1137,14 +1265,14 @@ class Project:
         return op
 
     def trash_gone(self) -> list[bytes]:
-        """Trashed items whose file was removed from the trash by hand (and is not an unfinished move in its available
-        source folder)."""
+        """Trashed items whose file was removed from the trash by hand (and has no file left at its original path in
+        its available mounted source folder)."""
         return [
             item
             for item in self.trashed
             if not self.trash_path(item).exists()
-            and self.sources[self.items[item]["source_id"]].is_dir()
-            and not self._matches_recorded_stat(item, self.original_path(item))
+            and self._is_source_mounted(self.items[item]["source_id"])
+            and not self.original_path(item).exists()
         ]
 
     def remove_items(self, items: Iterable[bytes]) -> None:
@@ -1305,21 +1433,32 @@ class Project:
             conn = sqlite3.connect(f"{emb_path.as_uri()}?mode=ro", uri=True)
             try:
                 meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-                schema_ok = meta.get("schema_version") == EMBEDDING_SCHEMA
+                encoded_ids = (
+                    {row[0] for row in conn.execute("SELECT id FROM embeddings")}
+                    if meta.get("schema_version") == EMBEDDING_SCHEMA
+                    else set()
+                )
+                policy_ok = len(encoded_ids) == 0 or meta.get("decode_policy") == DECODE_POLICY_GREY128
+                schema_ok = meta.get("schema_version") == EMBEDDING_SCHEMA and policy_ok
                 if schema_ok:
-                    encoded_ids = {row[0] for row in conn.execute("SELECT id FROM embeddings")}
                     act_enc = len(active_ids & encoded_ids)
                     emb_info = {
                         "model_id": meta.get("model_id"),
                         "dim": int(meta["dim"]) if meta.get("dim") else None,
                         "dtype": meta.get("dtype"),
+                        "encoder_dtype": meta.get("encoder_dtype"),
+                        "decode_policy": meta.get("decode_policy"),
                         "rows": len(encoded_ids),
                         "active_encoded": act_enc,
                         "active_unencoded": len(active_ids) - act_enc,
                         "schema_mismatch": False,
                     }
                 else:
-                    emb_info = {"schema_mismatch": True, "schema_version": meta.get("schema_version")}
+                    emb_info = {
+                        "schema_mismatch": True,
+                        "schema_version": meta.get("schema_version"),
+                        "decode_policy": meta.get("decode_policy"),
+                    }
             finally:
                 conn.close()
 

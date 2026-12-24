@@ -24,18 +24,20 @@ A file of another schema version is refused; there is no upgrade, matching runs 
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import os
 import sqlite3
 import time
+from collections import deque
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from blake3 import blake3
 
-from ..common.images import ImageRecord, Roots
+from ..common.images import DECODE_POLICY_GREY128, ImageRecord, Roots
 from .keeping import Policy
 from .pixel_check import SAME, PixelVerdict
 
@@ -152,13 +154,20 @@ class UpsertStats:
     predecided: int = 0  # new groups that start decided
     redecided: int = 0  # untouched groups that went from pending to decided under the current rule
     reopened: int = 0  # untouched groups that went from decided back to pending
+    keeps_changed: int = 0  # untouched groups whose automatically chosen kept member(s) changed
     pixel_same: int = 0  # groups of this run whose every edge differs only by compression
     carried: int = 0  # new groups that took over the keeps of a changed group sharing members
 
 
-def initial_status(max_distance: float, pixel: str | None, auto_threshold: float) -> str:
+def initial_status(
+    max_distance: float,
+    pixel: str | None,
+    auto_threshold: float,
+    *,
+    same_dimensions: bool = True,
+) -> str:
     if pixel is not None:
-        return "decided" if pixel == SAME else "pending"
+        return "decided" if (pixel == SAME and same_dimensions) else "pending"
     return "decided" if max_distance <= auto_threshold else "pending"
 
 
@@ -262,25 +271,27 @@ class ReviewDB:
         pixel: dict[EdgeKey, PixelVerdict] | None = None,
         *,
         preserved_absent: Collection[bytes] = (),
+        trashed_items: Collection[bytes] = (),
     ) -> UpsertStats:
         """Store the groups of one matching run.
 
         Each item is ``(member records, edges as (id_a, id_b, distance))``; ``pixel`` holds the pixel check of
         every edge, or is ``None`` when the check is off. New groups keep what :meth:`Policy.keepers` picks (the
         policy's winner, or one copy per page of a work) and start as :func:`initial_status` says; groups holding
-        several pages of one work start pending. Existing groups keep their decision; file metadata, edges and
-        pixel results are refreshed, and an untouched group's status and keeps are re-derived. Groups not in this run
-        that were still open are marked ``stale``, except groups whose absent members are in ``preserved_absent``
-        (such as ``project.trashed``) and whose remaining non-absent members (< 2) did not form any new group.
+        several pages of one work or members of differing dimensions start pending. Existing groups keep their
+        decision; file metadata, edges and pixel results are refreshed, and an untouched group's status and keeps are
+        re-derived unless any of its members is already in ``trashed_items``.
         """
         stats = UpsertStats()
         now = time.time()
         seen: set[bytes] = set()
         current_group_members: set[bytes] = set()
+        trashed_set = set(trashed_items)
         for records, edges in groups:
             key = group_key(r.id for r in records)
             seen.add(key)
-            current_group_members.update(r.id for r in records)
+            member_id_set = {r.id for r in records}
+            current_group_members.update(member_id_set)
             if not edges:
                 raise ValueError("A group needs at least one edge")
             dmin = min(d for _, _, d in edges)
@@ -289,9 +300,15 @@ class ReviewDB:
             group_pixel = None if verdicts is None else ("same" if all(v.same for v in verdicts) else "different")
             if group_pixel == "same":
                 stats.pixel_same += 1
+            same_dimensions = len({(r.width, r.height) for r in records}) == 1
             keepers = policy.keepers(records, edges)
             # Different pages of one work keep a copy each, decided by a person: never a decision of matching.
-            start = "pending" if len(set(keepers.values())) > 1 else initial_status(dmax, group_pixel, auto_threshold)
+            # Resized/upscaled copies (differing dimensions) also start pending so a larger re-encode never drops an original unreviewed.
+            start = (
+                "pending"
+                if len(set(keepers.values())) > 1
+                else initial_status(dmax, group_pixel, auto_threshold, same_dimensions=same_dimensions)
+            )
             by_pair = {}
             for a, b, d in edges:
                 by_pair[(a, b)] = d
@@ -348,7 +365,13 @@ class ReviewDB:
                         "SELECT status FROM history WHERE group_id = ? ORDER BY id DESC LIMIT 1", (gid,)
                     ).fetchone()
                     new_status = last["status"] if last is not None else "pending"
-                rederive = not row["touched"] and row["carried_from"] is None and new_status in ("pending", "decided")
+                has_trashed_member = bool(trashed_set and (member_id_set & trashed_set))
+                rederive = (
+                    not row["touched"]
+                    and row["carried_from"] is None
+                    and new_status in ("pending", "decided")
+                    and not has_trashed_member
+                )
                 old_keeps: dict[bytes, bool] | None = None
                 new_keeps: dict[bytes, bool] | None = None
                 if rederive:
@@ -358,6 +381,8 @@ class ReviewDB:
                         for mr in self.conn.execute("SELECT item, keep FROM members WHERE group_id = ?", (gid,))
                     }
                     new_keeps = {r.id: keepers[r.id] == r.id for r in records}
+                    if new_keeps != old_keeps:
+                        stats.keeps_changed += 1
                     if old_status == "pending" and new_status == "decided":
                         stats.redecided += 1
                     elif old_status == "decided" and new_status == "pending":
@@ -430,6 +455,8 @@ class ReviewDB:
                             continue
                 self.conn.execute("UPDATE groups SET status = 'stale', updated_at = ? WHERE id = ?", (now, r["id"]))
                 stats.stale += 1
+        if pixel is not None:
+            self.set_meta("pixel_decode_policy", DECODE_POLICY_GREY128)
         self.conn.commit()
         return stats
 
@@ -544,8 +571,10 @@ class ReviewDB:
 
     def pixel_cache(self) -> dict[EdgeKey, tuple[PixelVerdict, tuple[float, int, float, int]]]:
         """Stored pixel results by edge, with ``(mtime_a, size_a, mtime_b, size_b)`` as recorded when they were
-        measured, so a re-run can skip pairs whose files did not change. Verdicts are re-derived from peak and mean,
-        so a changed rule applies without re-reading anything; unreadable pairs are not cached."""
+        measured, so a re-run can skip pairs whose files did not change. Cached verdicts from an older decode policy
+        (before canonical EXIF orientation / grey-128 alpha compositing) are ignored."""
+        if self.get_meta("pixel_decode_policy") != DECODE_POLICY_GREY128:
+            return {}
         rows = self.conn.execute(
             """SELECT e.item_a, e.item_b, e.pixel, e.pixel_peak, e.pixel_mean, ma.mtime AS mta, ma.size AS sa, mb.mtime AS mtb, mb.size AS sb
                FROM edges e
@@ -716,17 +745,100 @@ def store_matches(
     pixel: dict[tuple[int, int], PixelVerdict] | None = None,
     *,
     preserved_absent: Collection[bytes] = (),
+    trashed_items: Collection[bytes] = (),
 ) -> UpsertStats:
     """Translate row-index groups from :func:`~.dedupe.group_edges` (and pixel results keyed by row pairs) into
     ID-keyed rows and upsert them."""
     items = [([records[i] for i in g.members], [(records[i].id, records[j].id, d) for i, j, d in g.edges]) for g in groups]
     by_id = None if pixel is None else {(records[i].id, records[j].id): v for (i, j), v in pixel.items()}
-    return review.upsert_groups(items, policy, auto_threshold, by_id, preserved_absent=preserved_absent)
+    return review.upsert_groups(
+        items,
+        policy,
+        auto_threshold,
+        by_id,
+        preserved_absent=preserved_absent,
+        trashed_items=trashed_items,
+    )
 
 
 _LOSER = (
     "g.status = 'decided' AND NOT m.keep AND (g.discard OR EXISTS (SELECT 1 FROM members k WHERE k.group_id = g.id AND k.keep))"
 )
+
+
+def _backing_keepers_for_multi_keep_group(
+    kept_ordered: Sequence[bytes],
+    losers_in_group: Iterable[bytes],
+    edges: Sequence[tuple[bytes, bytes, float, str | None]],
+) -> dict[bytes, list[bytes]]:
+    """Map each loser in a multi-keep decided group to the specific kept member(s) it is a copy of (`PD-01`).
+
+    1. If a loser reaches one or more kept members through ``pixel == 'same'`` edges, ONLY those pixel-verified kept
+       members back it (never an unrelated kept page of the same group).
+    2. Otherwise (e.g. ``--no-pixel-check`` or a human-decided non-pixel-same group), map the loser to the nearest kept
+       member(s) by shortest-path embedding distance in the group's edge graph.
+    """
+    kept_set = set(kept_ordered)
+    kept_rank = {k: idx for idx, k in enumerate(kept_ordered)}
+    same_adj: dict[bytes, list[bytes]] = {}
+    dist_adj: dict[bytes, list[tuple[bytes, float]]] = {}
+    for a, b, dist, px in edges:
+        d = max(0.0, float(dist))
+        dist_adj.setdefault(a, []).append((b, d))
+        dist_adj.setdefault(b, []).append((a, d))
+        if px == SAME:
+            same_adj.setdefault(a, []).append(b)
+            same_adj.setdefault(b, []).append(a)
+
+    # Multi-source shortest path from `kept_ordered` over `dist_adj` for fallback when no pixel-same keeper is reachable.
+    best_dist: dict[bytes, float] = {}
+    best_keepers: dict[bytes, set[bytes]] = {}
+    pq: list[tuple[float, int, bytes, bytes]] = []
+    for k in kept_ordered:
+        best_dist[k] = 0.0
+        best_keepers[k] = {k}
+        heapq.heappush(pq, (0.0, kept_rank[k], k, k))
+    while pq:
+        d_cur, k_rank, node, origin_k = heapq.heappop(pq)
+        if d_cur > best_dist.get(node, float("inf")) + 1e-7:
+            continue
+        for nb, w in dist_adj.get(node, ()):
+            nd = d_cur + w
+            prev = best_dist.get(nb)
+            if prev is None or nd < prev - 1e-7:
+                best_dist[nb] = nd
+                best_keepers[nb] = {origin_k}
+                heapq.heappush(pq, (nd, k_rank, nb, origin_k))
+            elif abs(nd - prev) <= 1e-7 and origin_k not in best_keepers[nb]:
+                best_keepers[nb].add(origin_k)
+                heapq.heappush(pq, (nd, k_rank, nb, origin_k))
+
+    result: dict[bytes, list[bytes]] = {}
+    for loser in losers_in_group:
+        # 1. BFS over `pixel == 'same'` edges to find pixel-verified kept copies of `loser`.
+        visited = {loser}
+        q = deque([loser])
+        same_found: set[bytes] = set()
+        while q:
+            cur = q.popleft()
+            for nb in same_adj.get(cur, ()):
+                if nb in visited:
+                    continue
+                visited.add(nb)
+                if nb in kept_set:
+                    same_found.add(nb)
+                q.append(nb)
+        if same_found:
+            result[loser] = [k for k in kept_ordered if k in same_found]
+            continue
+
+        # 2. Nearest kept copy by embedding distance in the group's edge graph.
+        nearest = best_keepers.get(loser)
+        if nearest:
+            result[loser] = [k for k in kept_ordered if k in nearest]
+        else:
+            result[loser] = list(kept_ordered)
+    return result
 
 
 def losers(conn: sqlite3.Connection, items: Collection[bytes] | None = None) -> dict[bytes, tuple[int, list[bytes]]]:
@@ -740,20 +852,51 @@ def losers(conn: sqlite3.Connection, items: Collection[bytes] | None = None) -> 
     rows = conn.execute(
         f"SELECT m.item, g.id FROM members m JOIN groups g ON g.id = m.group_id WHERE {_LOSER}{where} ORDER BY g.id", args
     ).fetchall()
-    out: dict[bytes, tuple[int, list[bytes]]] = {}
+    if not rows:
+        return {}
+    losers_by_group: dict[int, list[bytes]] = {}
+    first_group_of: dict[bytes, int] = {}
     for member, gid in rows:
-        out.setdefault(member, (gid, []))
-    groups = {gid: kept for gid, kept in out.values()}
+        if member not in first_group_of:
+            first_group_of[member] = gid
+            losers_by_group.setdefault(gid, []).append(member)
+
+    group_ids = list(losers_by_group)
+    kept_by_group: dict[int, list[bytes]] = {gid: [] for gid in group_ids}
     if items is None:
         kept_rows = conn.execute(
             "SELECT k.group_id, k.item FROM members k JOIN groups g ON g.id = k.group_id WHERE g.status = 'decided' AND k.keep ORDER BY k.rowid"
         )
     else:
-        marks = ",".join("?" * len(groups))
+        marks = ",".join("?" * len(group_ids))
         kept_rows = conn.execute(
-            f"SELECT group_id, item FROM members WHERE keep AND group_id IN ({marks}) ORDER BY rowid", list(groups)
+            f"SELECT group_id, item FROM members WHERE keep AND group_id IN ({marks}) ORDER BY rowid", group_ids
         )
     for gid, kept in kept_rows:
-        if gid in groups:
-            groups[gid].append(kept)
+        if gid in kept_by_group:
+            kept_by_group[gid].append(kept)
+
+    multi_keep_gids = [gid for gid, ks in kept_by_group.items() if len(ks) >= 2]
+    edges_by_group: dict[int, list[tuple[bytes, bytes, float, str | None]]] = {}
+    if multi_keep_gids:
+        # Chunk IN (...) queries under SQLite's parameter limit.
+        for start in range(0, len(multi_keep_gids), 500):
+            chunk = multi_keep_gids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            for gid, ia, ib, dist, px in conn.execute(
+                f"SELECT group_id, item_a, item_b, distance, pixel FROM edges WHERE group_id IN ({marks})",
+                chunk,
+            ):
+                edges_by_group.setdefault(gid, []).append((ia, ib, dist, px))
+
+    out: dict[bytes, tuple[int, list[bytes]]] = {}
+    for gid, group_losers in losers_by_group.items():
+        ks = kept_by_group[gid]
+        if len(ks) <= 1:
+            for member in group_losers:
+                out[member] = (gid, list(ks))
+        else:
+            mapped = _backing_keepers_for_multi_keep_group(ks, group_losers, edges_by_group.get(gid, ()))
+            for member in group_losers:
+                out[member] = (gid, mapped[member])
     return out

@@ -34,7 +34,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..common.images import ImageRecord
+from ..common.images import DECODE_POLICY_WHITE255, ImageRecord
 from .captions import Vocabulary
 
 SCHEMA_VERSION = "3"
@@ -77,12 +77,12 @@ CREATE TABLE IF NOT EXISTS sidecars (
 """
 
 # Keys that must match for scores to be comparable.
-_BINDING_KEYS = ("schema_version", "model_id", "dtype", "score_floor")
+_BINDING_KEYS = ("schema_version", "model_id", "dtype", "score_floor", "decode_policy")
 CAPTION_OPTIONS = "caption_options"
 
 
 class TagDBMismatchError(RuntimeError):
-    """The database holds scores of a different model, precision, floor or schema than requested."""
+    """The database holds scores of a different model, precision, floor, decode policy or schema than requested."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +90,7 @@ class Binding:
     model_id: str
     dtype: str
     score_floor: float
+    decode_policy: str = DECODE_POLICY_WHITE255
 
     def as_meta(self) -> dict[str, str]:
         return {
@@ -97,6 +98,7 @@ class Binding:
             "model_id": self.model_id,
             "dtype": self.dtype,
             "score_floor": repr(self.score_floor),
+            "decode_policy": self.decode_policy,
         }
 
 
@@ -113,6 +115,15 @@ class TagDB:
             if version not in (None, SCHEMA_VERSION):
                 self.conn.close()
                 raise TagDBMismatchError(f"Tag database {path} uses schema version {version}, not {SCHEMA_VERSION}")
+            if self.get_meta("model_id") is not None and self.get_meta("decode_policy") != DECODE_POLICY_WHITE255:
+                has_rows = self.conn.execute("SELECT 1 FROM images LIMIT 1").fetchone() is not None
+                if has_rows:
+                    pol = self.get_meta("decode_policy") or "legacy (pre-canonical RGB8)"
+                    self.conn.close()
+                    raise TagDBMismatchError(
+                        f"Tag database {path} was tagged with image decode policy {pol!r}, not {DECODE_POLICY_WHITE255!r}. "
+                        "Run 'picurate tag update --force-update' to re-tag."
+                    )
             return
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.conn = sqlite3.connect(path)

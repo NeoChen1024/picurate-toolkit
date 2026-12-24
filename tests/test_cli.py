@@ -173,7 +173,95 @@ class PixelCheckCliTests(unittest.TestCase):
         # `dedupe import` refuses --import-image-dir overlapping a project source folder
         bad = CliRunner().invoke(cli, ["import", "-i", self.img, str(project.directory), "--skip-update"])
         self.assertNotEqual(bad.exit_code, 0)
-        self.assertIn("overlaps project source folder", bad.output)
+        self.assertIn("overlaps project source", bad.output)
+
+    def test_dedupe_import_source_modes_and_samefile_guard_and_trashed_group_stability(self):
+        from picurate.dedupe import review as rv
+
+        # 1) Non-recursive project source `dl` allows importing from child `dl/incoming` (`PD-15`),
+        # while a hardlink in `dl/incoming` to a project file in `dl` is never matched against itself (`PD-03`).
+        dl = os.path.join(self.tmp.name, "dl")
+        incoming = os.path.join(dl, "incoming")
+        os.makedirs(incoming)
+        shutil.copy2(os.path.join(self.img, "a.png"), os.path.join(dl, "a.png"))
+        os.link(os.path.join(dl, "a.png"), os.path.join(incoming, "a_hardlink.png"))
+        shutil.copy2(os.path.join(self.img, "b.jpg"), os.path.join(incoming, "b.jpg"))
+
+        proj = Project(os.path.join(self.tmp.name, "nonrec_proj"), create=True)
+        self.projects.append(proj)
+        proj.import_images([dl], recursive=False)
+        base_item = next(iter(proj.items))
+        base_sid = proj.items[base_item]["source_id"]
+        base_recs = [ImageRecord("a.png", 1.0, 100, 640, 480, "PNG", base_sid, base_item)]
+        imp_recs = [
+            ImageRecord("a_hardlink.png", 1.0, 100, 640, 480, "PNG"),
+            ImageRecord("b.jpg", 1.0, 100, 640, 480, "JPEG"),
+        ]
+        with (
+            mock.patch.object(cli_mod, "CLIPImageEncoder"),
+            mock.patch.object(cli_mod, "update_database"),
+            mock.patch.object(
+                cli_mod,
+                "load_database",
+                side_effect=[
+                    (base_recs, np.array([[0.0]], dtype=np.float32)),
+                    (imp_recs, np.array([[0.0], [0.02]], dtype=np.float32)),
+                ],
+            ),
+        ):
+            res = CliRunner().invoke(
+                cli,
+                [
+                    "import",
+                    "-i",
+                    incoming,
+                    str(proj.directory),
+                    "--trash-dir",
+                    self.trash,
+                    "--skip-update",
+                    "-c",
+                    "cpu",
+                    "-j",
+                    "1",
+                ],
+            )
+        self.assertEqual(res.exit_code, 0, res.output)
+        # Only b.jpg moves to trash; a_hardlink.png shares inode with dl/a.png so samefile guard skips self-match
+        self.assertEqual(sorted(os.listdir(self.trash)), ["b.jpg"])
+        self.assertTrue(os.path.exists(os.path.join(incoming, "a_hardlink.png")))
+        self.assertTrue(os.path.exists(os.path.join(dl, "a.png")))
+
+        # 2) Trashed loser stays in matching from trash/ so a 3-member group never goes stale (`PD-10`)
+        three_dir = os.path.join(self.tmp.name, "three")
+        os.makedirs(three_dir)
+        shutil.copy2(os.path.join(self.img, "a.png"), os.path.join(three_dir, "a.png"))
+        shutil.copy2(os.path.join(self.img, "b.jpg"), os.path.join(three_dir, "b.jpg"))
+        shutil.copy2(os.path.join(self.img, "b.jpg"), os.path.join(three_dir, "c.jpg"))
+        proj3 = Project(os.path.join(self.tmp.name, "proj3"), create=True)
+        self.projects.append(proj3)
+        proj3.import_images([three_dir])
+        recs3 = []
+        for iid, row in proj3.items.items():
+            st = os.stat(proj3.source_path(iid))
+            recs3.append(ImageRecord(row["path"], st.st_mtime, st.st_size, 640, 480, "PNG", row["source_id"], iid))
+        recs3.sort(key=lambda r: r.path)
+        emb3 = np.array([[0.0], [0.02], [0.03]], dtype=np.float32)
+
+        res1 = self.run_cli("run", str(proj3.directory), "--review-threshold", "0.5", records=recs3, emb=emb3)
+        self.assertEqual(res1.exit_code, 0, res1.output)
+        with rv.ReviewDB(str(proj3.directory / REVIEW)) as review:
+            self.assertEqual(review.counts()["decided"], 1)
+            gid = review.groups()[0].id
+        # Trash decided losers (b.jpg, c.jpg) into project/trash/
+        op = proj3.trash_excluded("dedupe")
+        self.assertGreater(op, 0)
+        # Re-run dedupe: trashed members participate from trash/, keeping the exact 3-member group with 0 stale!
+        res2 = self.run_cli("run", str(proj3.directory), "--review-threshold", "0.5", records=recs3, emb=emb3)
+        self.assertEqual(res2.exit_code, 0, res2.output)
+        with rv.ReviewDB(str(proj3.directory / REVIEW)) as review:
+            self.assertEqual(review.counts()["stale"], 0)
+            self.assertEqual(review.group(gid).status, "decided")
+            self.assertEqual(review.group(gid).n, 3)
 
     def test_native_config_logs_warning_when_pytorch_cli_flags_are_ignored(self):
         from picurate.tagger.cli import cli as tag_cli

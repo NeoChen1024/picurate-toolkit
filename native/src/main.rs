@@ -128,9 +128,15 @@ enum Command {
         /// Maximum HTTP request body size in bytes (default 256 MiB)
         #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_BODY_BYTES)]
         max_body_bytes: usize,
+        /// Global in-flight HTTP ingress and encoded payload cap in bytes (0 selects max(max_decode_buffer_bytes, 2 * max_body_bytes))
+        #[arg(long, default_value_t = 0)]
+        max_ingress_bytes: usize,
         /// Global transient image decode buffer cap in bytes (default 1 GiB)
         #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_MAX_DECODE_BUFFER_BYTES)]
         max_decode_buffer_bytes: usize,
+        /// Maximum concurrent open HTTP connections across listeners (0 sizes automatically below RLIMIT_NOFILE)
+        #[arg(long, default_value_t = 0)]
+        max_connections: usize,
         /// Maximum pixels allowed for a single decoded image on the server (default 179 Mpx)
         #[arg(long, default_value_t = picurate_cpu::server::DEFAULT_SERVER_MAX_IMAGE_PIXELS)]
         max_image_pixels: usize,
@@ -1123,7 +1129,9 @@ fn run() -> Result<()> {
             max_batch_size,
             batch_window_ms,
             max_body_bytes,
+            max_ingress_bytes,
             max_decode_buffer_bytes,
+            max_connections,
             max_image_pixels,
             max_audio_seconds,
             max_queue_depth,
@@ -1153,7 +1161,9 @@ fn run() -> Result<()> {
                 max_batch_size,
                 batch_window_ms,
                 max_body_bytes,
+                max_ingress_bytes,
                 max_decode_buffer_bytes,
+                max_connections,
                 max_image_pixels,
                 max_audio_seconds,
                 max_queue_depth,

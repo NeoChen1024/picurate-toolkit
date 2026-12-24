@@ -405,19 +405,25 @@ impl WorkerImageCache {
     }
 }
 
+const PROGRESS_FLUSH_PAIRS: usize = 8;
+
 fn check_component(
     paths: &[String],
     pairs: &[(usize, usize, usize)],
     budget: usize,
     cancel: &AtomicBool,
-) -> Vec<(usize, RustPixelVerdict)> {
+    mut emit_chunk: impl FnMut(Vec<(usize, RustPixelVerdict)>),
+) {
     let mut cache = WorkerImageCache::new(budget);
-    let mut out = Vec::with_capacity(pairs.len());
+    let mut out = Vec::with_capacity(pairs.len().min(PROGRESS_FLUSH_PAIRS));
     for &(orig_idx, a, b) in pairs {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         cache.ensure_loaded(a, &paths[a], None);
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         cache.ensure_loaded(b, &paths[b], Some(a));
         let va = cache.entries.get(&a).expect("entry a cached");
         let vb = cache.entries.get(&b).expect("entry b cached");
@@ -439,19 +445,28 @@ fn check_component(
             (CachedEntry::Image(ia), CachedEntry::Image(ib)) => compare_rgb_images(ia, ib),
         };
         out.push((orig_idx, verdict));
+        if out.len() >= PROGRESS_FLUSH_PAIRS {
+            emit_chunk(std::mem::replace(
+                &mut out,
+                Vec::with_capacity(PROGRESS_FLUSH_PAIRS),
+            ));
+        }
     }
-    out
+    if !out.is_empty() {
+        emit_chunk(out);
+    }
 }
 
 /// Compare `pairs` of filesystem paths in parallel across `workers` threads with a total
-/// decoded-pixel cache cap of `buffer_bytes`, invoking `on_component_done(pair_count)` after each
-/// connected component completes and aborting remaining work promptly when `cancel` is set.
+/// decoded-pixel cache cap of `buffer_bytes`, invoking `on_progress(done_delta)` periodically
+/// (`done_delta == 0` on 50 ms signal-check ticks, `> 0` as chunks finish) and aborting promptly
+/// when `cancel` is set (`RI-03`).
 pub fn check_pixel_pairs_parallel<F>(
     pairs: &[(String, String)],
     workers: usize,
     buffer_bytes: usize,
     cancel: &AtomicBool,
-    mut on_component_done: F,
+    mut on_progress: F,
 ) -> Vec<RustPixelVerdict>
 where
     F: FnMut(usize) + Send,
@@ -530,70 +545,72 @@ where
 
     let mut results: Vec<Option<RustPixelVerdict>> = vec![None; pairs.len()];
     let eff_workers = workers.max(1).min(tasks.len());
-    if eff_workers <= 1 {
-        for (task_paths, task_pairs) in &tasks {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let out = check_component(task_paths, task_pairs, buffer_bytes.max(1), cancel);
-            let count = out.len();
-            for (k, verdict) in out {
-                results[k] = Some(verdict);
-            }
-            if count > 0 {
-                on_component_done(count);
-            }
-        }
-    } else {
-        let budget = (buffer_bytes / eff_workers).max(1);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(eff_workers)
-            .thread_name(|i| format!("picurate-px-{i}"))
-            .build();
-        match pool {
-            Ok(pool) => {
-                let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, RustPixelVerdict)>>();
-                std::thread::scope(|scope| {
-                    let tasks_ref = &tasks;
-                    scope.spawn(move || {
+    let budget = (buffer_bytes / eff_workers).max(1);
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, RustPixelVerdict)>>();
+    let poll_tick = std::time::Duration::from_millis(50);
+
+    std::thread::scope(|scope| {
+        let tasks_ref = &tasks;
+        scope.spawn(move || {
+            if eff_workers <= 1 {
+                for (task_paths, task_pairs) in tasks_ref {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    check_component(task_paths, task_pairs, budget, cancel, |chunk| {
+                        let _ = tx.send(chunk);
+                    });
+                }
+            } else {
+                match rayon::ThreadPoolBuilder::new()
+                    .num_threads(eff_workers)
+                    .thread_name(|i| format!("picurate-px-{i}"))
+                    .build()
+                {
+                    Ok(pool) => {
                         pool.install(|| {
                             tasks_ref.par_iter().for_each_with(tx, |sender, (p, q)| {
                                 if cancel.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                let out = check_component(p, q, budget, cancel);
-                                if !out.is_empty() {
-                                    let _ = sender.send(out);
-                                }
+                                check_component(p, q, budget, cancel, |chunk| {
+                                    let _ = sender.send(chunk);
+                                });
                             });
                         });
-                    });
-                    for component_out in rx {
-                        let count = component_out.len();
-                        for (k, verdict) in component_out {
-                            results[k] = Some(verdict);
+                    }
+                    Err(_) => {
+                        for (task_paths, task_pairs) in tasks_ref {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            check_component(task_paths, task_pairs, budget, cancel, |chunk| {
+                                let _ = tx.send(chunk);
+                            });
                         }
-                        on_component_done(count);
-                    }
-                });
-            }
-            Err(_) => {
-                for (task_paths, task_pairs) in &tasks {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let out = check_component(task_paths, task_pairs, budget, cancel);
-                    let count = out.len();
-                    for (k, verdict) in out {
-                        results[k] = Some(verdict);
-                    }
-                    if count > 0 {
-                        on_component_done(count);
                     }
                 }
             }
+        });
+
+        loop {
+            match rx.recv_timeout(poll_tick) {
+                Ok(chunk) => {
+                    let count = chunk.len();
+                    for (k, verdict) in chunk {
+                        results[k] = Some(verdict);
+                    }
+                    if count > 0 {
+                        on_progress(count);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    on_progress(0);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
-    }
+    });
 
     results
         .into_iter()

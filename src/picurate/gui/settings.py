@@ -190,15 +190,22 @@ class SettingsDialog(QDialog):
         self.device_edit.setPlaceholderText("auto (leave blank), cuda, cuda:0, or cpu")
         form.addRow("PyTorch device", self.device_edit)
 
+        self._loaded_batch_size: int | None = None
+        self._loaded_siglip_seq_len: int | None = None
+        self._batch_edited = False
+        self._seq_len_edited = False
+
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(0, 512)
         self.batch_spin.setSpecialValueText("auto")
+        self.batch_spin.valueChanged.connect(self._on_batch_spin_changed)
         form.addRow("Default batch size", self.batch_spin)
 
         self.seq_len_spin = QSpinBox()
         self.seq_len_spin.setRange(0, 4096)
         self.seq_len_spin.setSingleStep(64)
         self.seq_len_spin.setSpecialValueText("default (1024)")
+        self.seq_len_spin.valueChanged.connect(self._on_seq_len_spin_changed)
         form.addRow("SigLIP2 seq-len", self.seq_len_spin)
 
         outer.addLayout(form)
@@ -232,6 +239,12 @@ class SettingsDialog(QDialog):
         if chosen:
             edit.setText(chosen)
 
+    def _on_batch_spin_changed(self, _value: int) -> None:
+        self._batch_edited = True
+
+    def _on_seq_len_spin_changed(self, _value: int) -> None:
+        self._seq_len_edited = True
+
     def _load_backend_fields(self) -> None:
         scope = self.scope_combo.currentData()
         if scope == "project" and self.project is not None:
@@ -245,8 +258,22 @@ class SettingsDialog(QDialog):
         self.tagger_dir_edit.setText(str(data.get("tagger_model_dir") or ""))
         self._set_combo_data(self.isa_combo, data.get("native_isa", ""))
         self.device_edit.setText(str(data.get("device") or ""))
-        self.batch_spin.setValue(int(data.get("batch_size") or 0))
-        self.seq_len_spin.setValue(int(data.get("siglip_seq_len") or 0))
+
+        raw_batch = data.get("batch_size")
+        self._loaded_batch_size = int(raw_batch) if raw_batch is not None else None
+        self.batch_spin.blockSignals(True)
+        self.batch_spin.setRange(0, max(512, self._loaded_batch_size or 0))
+        self.batch_spin.setValue(self._loaded_batch_size or 0)
+        self.batch_spin.blockSignals(False)
+        self._batch_edited = False
+
+        raw_seq = data.get("siglip_seq_len")
+        self._loaded_siglip_seq_len = int(raw_seq) if raw_seq is not None else None
+        self.seq_len_spin.blockSignals(True)
+        self.seq_len_spin.setRange(0, max(4096, self._loaded_siglip_seq_len or 0))
+        self.seq_len_spin.setValue(self._loaded_siglip_seq_len or 0)
+        self.seq_len_spin.blockSignals(False)
+        self._seq_len_edited = False
 
     @staticmethod
     def _set_combo_data(combo: QComboBox, value: Any) -> None:
@@ -309,6 +336,14 @@ class SettingsDialog(QDialog):
     def _save_backend_scope(self) -> None:
         scope = self.scope_combo.currentData()
         proj_dir = self.project.directory if (scope == "project" and self.project is not None) else None
+        batch_val = (
+            (self.batch_spin.value() if self.batch_spin.value() > 0 else None) if self._batch_edited else self._loaded_batch_size
+        )
+        seq_val = (
+            (self.seq_len_spin.value() if self.seq_len_spin.value() > 0 else None)
+            if self._seq_len_edited
+            else self._loaded_siglip_seq_len
+        )
         updates = {
             "mode": self.mode_combo.currentData() or None,
             "native_endpoint": self.endpoint_edit.text().strip() or None,
@@ -316,8 +351,8 @@ class SettingsDialog(QDialog):
             "tagger_model_dir": self.tagger_dir_edit.text().strip() or None,
             "native_isa": self.isa_combo.currentData() or None,
             "device": self.device_edit.text().strip() or None,
-            "batch_size": self.batch_spin.value() if self.batch_spin.value() > 0 else None,
-            "siglip_seq_len": self.seq_len_spin.value() if self.seq_len_spin.value() > 0 else None,
+            "batch_size": batch_val,
+            "siglip_seq_len": seq_val,
         }
         for k, v in updates.items():
             set_backend_config(k, v, project_dir=proj_dir)

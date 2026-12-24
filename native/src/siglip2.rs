@@ -110,6 +110,7 @@ where
     let mut attn_scratch = BatchAttentionScratch::default();
 
     for (index, layer) in layers.iter().enumerate() {
+        crate::runtime::check_aborted()?;
         layer_norm(
             x,
             m,

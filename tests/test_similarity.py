@@ -35,6 +35,18 @@ class DistanceIndexCpuTests(unittest.TestCase):
         ii, jj, _ = find_close_pairs_cross(index, other, 1e-6, 0, 30)
         self.assertEqual(sorted(zip(ii.tolist(), jj.tolist())), [(2, 0), (7, 0), (9, 1), (25, 0)])
 
+    def test_single_row_index_self_and_cross(self):
+        one = _embeddings(1, 16)
+        idx1 = DistanceIndex(one, "cpu")
+        self.assertEqual(idx1.distances(0, 1).shape, (1, 1))
+        self.assertAlmostEqual(float(idx1.distances(0, 1)[0, 0]), 0.0, places=5)
+        ii, jj, _ = find_close_pairs_self(idx1, 1.0, 0, 1)
+        self.assertEqual((len(ii), len(jj)), (0, 0))
+        two = np.vstack([one, one + np.float16(10.0)])
+        idx2 = DistanceIndex(two, "cpu")
+        ci, cj, _ = find_close_pairs_cross(idx1, idx2, 0.1, 0, 1)
+        self.assertEqual(list(zip(ci.tolist(), cj.tolist())), [(0, 0)])
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class DistanceIndexTritonTests(unittest.TestCase):
@@ -56,6 +68,13 @@ class DistanceIndexTritonTests(unittest.TestCase):
         self.assertEqual(d[5], 0.0)
         exact = np.linalg.norm(emb2[6].astype(np.float64) - emb2[4].astype(np.float64))
         self.assertAlmostEqual(float(d[6]), exact, places=4)
+
+        # N == 1 degenerate stride(1) check (`PD-12`)
+        one = _embeddings(1, 1152, seed=2)
+        idx_one = DistanceIndex(one, "cuda")
+        self.assertEqual(float(idx_one.distances(0, 1).cpu().numpy()[0, 0]), 0.0)
+        d_cross = idx_one.distances(0, 1, other=index2).cpu().numpy()
+        self.assertEqual(d_cross.shape, (1, 777))
 
 
 if __name__ == "__main__":

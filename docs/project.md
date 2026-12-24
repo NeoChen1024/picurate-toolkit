@@ -28,8 +28,9 @@ picurate gui my-dataset
   by name are not filtered.
 * A same-stem UTF-8 `.txt` next to an image becomes its imported caption, unless `--no-captions`. The caption file
   is never changed, and later changes to it are not picked up.
-* An image already in the project, through any source folder that contains it, is skipped and keeps its edits, so
-  importing a directory again only adds what is new; nothing appears without an import or a sync.
+* An image already in the project, through any source folder, symlink, hardlink, or bind mount with the same file
+  identity `(st_dev, st_ino)`, is skipped and keeps its edits. Importing a directory again only adds what is new;
+  nothing appears without an import or a sync.
 * Images are only statted (size, mtime), never read, so importing a large library over the network is quick. When
   `picurate_native` is installed, directory walking and sequential metadata statting (`list_image_files`,
   `stat_paths`) run in Rust without holding the GIL. Progress is committed every 1000 images; an interrupted import is
@@ -54,7 +55,8 @@ a standalone image directory has the all-zero source ID, so its databases use th
 
 **Relink Sources** in the editor points a source folder somewhere else after checking that every image is there with
 its recorded file size and, for images in the project's `embeddings.sqlite`, the same content hash (images marked
-missing may stay missing, but at least one must be found); the IDs do not change.
+missing may stay missing, but at least one must be found). Item IDs do not change. Relinking also renames any
+`trash/<source>-<id>` directory to match the new folder name and updates the recorded source filesystem device.
 
 The project keeps no content hash of its own; once the images are encoded for deduplication, the BLAKE3 in
 `embeddings.sqlite` is used. Export refuses a source whose contents differ while its mtime is still the one recorded
@@ -99,20 +101,27 @@ touched; pruned operations can no longer be rolled back. Nothing is pruned autom
 
 ## Trash
 
-`gc --trash-excluded` moves the excluded images that are still in their source folders into the project's `trash/`,
-with their caption files (the imported one, or the one [`picurate tag export`](tagger.md#tagging-a-project)
-wrote, while it is unchanged since): `--move-type dedupe` only the extra copies of decided duplicate groups, `human`
-only the images a person excluded, `all` (default) both. They land at
-`trash/<source folder name>-<first 8 hex digits of its ID>/<path>`, keeping their relative paths, and the run is one
-operation: `rollback` moves them back, skipping any whose place in the source folder has been taken since. Nothing is
-deleted; a move to another filesystem copies to a temporary name, checks the size and renames before removing the
-original.
+`gc --trash-excluded` moves excluded images from their source folders into the project's `trash/`, together with
+their caption files (the imported file, or the file [`picurate tag export`](tagger.md#tagging-a-project) wrote if it
+has not changed). `--move-type dedupe` moves only duplicate losers, `human` moves only human-excluded images, and
+`all` (default) moves both. Files move to `trash/<source folder name>-<first 8 hex digits of its ID>/<path>` in one
+operation. `rollback` moves them back when the source filesystem is mounted and the original path is still free.
+Nothing is deleted; a move across filesystems copies to a temporary file, verifies the size, and renames before
+removing the original.
 
-An image in the trash stays in the project and counts as excluded whatever the other decisions say; the editor
-does not list it, and deduplication leaves it out (its embedding is kept for a rollback). Deleting it from the trash by
-hand is how an image is really discarded: the next GC removes the item with its decisions and history, the stages
-drop their rows on their next update, and a rollback skips it. Each image's `trashed` field is written before its
-file moves; a run interrupted in between is finished by the next `gc --trash-excluded` or rollback.
+Trash moves enforce file-identity checks before touching source folders:
+
+* A duplicate loser moves only when its specific kept copy exists on disk as a distinct physical file with the
+  recorded size and encoding timestamp.
+* If a file shares an inode `(st_dev, st_ino)` with an active kept item, the tool leaves the file in place.
+* If another active image in the same folder shares the caption stem, the caption file stays in the source folder.
+
+An image in the trash stays in the project and counts as excluded; the editor hides it, while deduplication keeps
+matching its `trash/` copy so duplicate groups do not split or shift. If you delete the file from `trash/` by hand,
+the next GC removes the item with its decisions and history, and other stages drop its rows on their next update.
+The project writes each image's `trashed` state before moving the file. If a run stops mid-move, the next
+`gc --trash-excluded` or `rollback` reconciles the move, and if the source file changed in the meantime, the tool
+leaves the modified file in place and clears `trashed`.
 
 ## Project directory
 

@@ -7,8 +7,10 @@ Resolution order (highest wins):
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import json
+import logging
 import os
 import tomllib
 from dataclasses import dataclass
@@ -24,7 +26,10 @@ from .native_client import (
     NATIVE_ISA_CHOICES,
 )
 
+logger = logging.getLogger(__name__)
+
 ENV_CONFIG_PATH = "PICURATE_CONFIG"
+MAX_TAGGER_CONFIG_BATCH_SIZE = 64
 BACKEND_MODES = ("auto", "pytorch", "native_local", "native_daemon")
 BACKEND_KEYS = (
     "mode",
@@ -328,7 +333,7 @@ def resolve_tagger_backend(
     device: str | None = None,
     batch_size: int | None = None,
 ) -> ResolvedBackend:
-    return _resolve_backend(
+    resolved = _resolve_backend(
         task="tagger",
         project_dir=project_dir,
         native_model_dir=native_model_dir,
@@ -337,3 +342,12 @@ def resolve_tagger_backend(
         device=device,
         batch_size=batch_size,
     )
+    if batch_size is None and resolved.batch_size is not None and resolved.batch_size > MAX_TAGGER_CONFIG_BATCH_SIZE:
+        logger.warning(
+            "Configured backend batch_size=%d exceeds the tagger maximum (%d); clamping to %d",
+            resolved.batch_size,
+            MAX_TAGGER_CONFIG_BATCH_SIZE,
+            MAX_TAGGER_CONFIG_BATCH_SIZE,
+        )
+        return dataclasses.replace(resolved, batch_size=MAX_TAGGER_CONFIG_BATCH_SIZE)
+    return resolved

@@ -4,6 +4,7 @@ use std::fmt;
 pub enum ErrorKind {
     InvalidInput,
     TooLarge,
+    Cancelled,
     Internal,
 }
 
@@ -36,6 +37,13 @@ impl Error {
     pub fn too_large(message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::TooLarge,
+            message: message.into(),
+        }
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Cancelled,
             message: message.into(),
         }
     }

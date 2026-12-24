@@ -53,22 +53,38 @@ class EmbeddingDBTests(unittest.TestCase):
                 self.assertEqual(db.model_id, "model-b")
                 self.assertIsNone(db.dim)
 
-    def test_encoder_dtype_mismatch_and_legacy_compatibility(self):
+    def test_strict_decode_policy_and_encoder_dtype_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # Legacy DB without encoder_dtype stays compatible
+            # Non-empty DB lacking encoder_dtype is refused when an explicit encoder_dtype is requested
             legacy_path = os.path.join(tmp, "legacy.sqlite")
             with EmbeddingDB(legacy_path) as db:
                 db.ensure_model("model-a")
                 db.upsert([(rec("a.jpg"), np.zeros(2, dtype=np.float32))])
             with EmbeddingDB(legacy_path) as db:
-                db.ensure_model("model-a", encoder_dtype="fp16")
-                self.assertEqual(len(db), 1)
+                with self.assertRaises(ModelMismatchError):
+                    db.ensure_model("model-a", encoder_dtype="fp16")
+                db.ensure_model("model-a", encoder_dtype="fp16", reset_on_mismatch=True)
+                self.assertEqual(len(db), 0)
+                self.assertEqual(db.encoder_dtype, "fp16")
+                self.assertEqual(db.decode_policy, "rgb8-exif-grey128-v1")
 
-            # New DB bound with encoder_dtype refuses mixing fp16 and fp32 without reset
+            # Non-empty DB lacking decode_policy is refused until reset_on_mismatch rebuilds it
             typed_path = os.path.join(tmp, "typed.sqlite")
             with EmbeddingDB(typed_path) as db:
                 db.ensure_model("model-a", encoder_dtype="fp16")
                 db.upsert([(rec("a.jpg"), np.zeros(2, dtype=np.float32))])
+                db.conn.execute("DELETE FROM meta WHERE key = 'decode_policy'")
+                db.conn.commit()
+            with EmbeddingDB(typed_path) as db:
+                with self.assertRaises(ModelMismatchError):
+                    db.ensure_model("model-a", encoder_dtype="fp16")
+                db.ensure_model("model-a", encoder_dtype="fp16", reset_on_mismatch=True)
+                self.assertEqual(len(db), 0)
+                self.assertEqual(db.decode_policy, "rgb8-exif-grey128-v1")
+                self.assertEqual(db.encoder_dtype, "fp16")
+                db.upsert([(rec("a.jpg"), np.zeros(2, dtype=np.float32))])
+
+            # Precision mismatch (fp16 vs fp32) is refused without reset, and reset_on_mismatch rebinds cleanly
             with EmbeddingDB(typed_path) as db:
                 db.ensure_model("model-a", encoder_dtype="fp16")
                 with self.assertRaises(ModelMismatchError):

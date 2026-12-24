@@ -14,6 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 MEAN_COSINE_TARGET = 0.995
 MIN_COSINE_TARGET = 0.98
+SLIDING_WINDOW_MIN_COSINE_TARGET = 0.999
 
 
 def _parse_args() -> argparse.Namespace:
@@ -103,9 +104,10 @@ def main() -> None:
                 candidate, response = _embed(int8, case.payload)
                 cosine = float(np.dot(reference, candidate) / (np.linalg.norm(reference) * np.linalg.norm(candidate)))
                 cosines.append(cosine)
+                target_cos = SLIDING_WINDOW_MIN_COSINE_TARGET if case.name == "text_sliding_window" else MIN_COSINE_TARGET
                 check(
-                    cosine >= MIN_COSINE_TARGET,
-                    f"{case.name} (int8 isa={int8.isa} vs fp32 isa={fp32.isa}): cosine {cosine:.6f} >= {MIN_COSINE_TARGET}",
+                    cosine >= target_cos,
+                    f"{case.name} (int8 isa={int8.isa} vs fp32 isa={fp32.isa}): cosine {cosine:.6f} >= {target_cos}",
                 )
                 usage = response.get("usage")
                 check(

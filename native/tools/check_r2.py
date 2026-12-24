@@ -231,6 +231,8 @@ def main() -> None:
         + ["text_final_norm", "text_projected", "projected_tokens"]
     )
     text_sample_names = ["text_raw", "text_query", "text_document", "text_zh", "text_batch"]
+    if "text_sliding_window" in gemma_samples:
+        text_sample_names.append("text_sliding_window")
 
     with tempfile.TemporaryDirectory(prefix="picurate-r2-") as temp_dir:
         temp = Path(temp_dir)

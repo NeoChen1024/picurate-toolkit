@@ -83,8 +83,15 @@ class DistanceIndex:
             from .l2_triton import l2_distance_T  # imported lazily so CPU-only installs never touch triton
 
             self._kernel = l2_distance_T
-            # Transpose on the host so the device never holds two copies of the matrix at once.
-            self.dbT = host.to(torch.float16).T.contiguous().to(self.device)  # (D, N)
+            # Transpose on the host into an explicit (D, N) row-major buffer so stride(1) == 1 even when N == 1.
+            host_f16 = host.to(torch.float16)
+            dbT_host = torch.empty((host_f16.shape[1], host_f16.shape[0]), dtype=torch.float16)
+            dbT_host.copy_(host_f16.T)
+            if dbT_host.shape[1] == 1 and dbT_host.stride(1) != 1:
+                dbT_host = dbT_host.as_strided(dbT_host.shape, (dbT_host.stride(0), 1))
+            self.dbT = dbT_host.to(self.device)  # (D, N)
+            if self.dbT.shape[1] == 1 and self.dbT.stride(1) != 1:
+                self.dbT = self.dbT.as_strided(self.dbT.shape, (self.dbT.stride(0), 1))
         else:
             self.db = host.to(self.device, dtype=torch.float32)  # (N, D)
 

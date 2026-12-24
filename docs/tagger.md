@@ -15,7 +15,9 @@ picurate tag run dataset --style sdxl -r --existing skip                       #
 ```
 
 Each caption file is written under a temporary name and renamed into place, so an interrupted run never leaves a
-half-written one; `--existing skip` carries on after an interruption.
+half-written one; `--existing skip` carries on after an interruption. `run` refuses image extensions for
+`--caption-extension` (including multi-dot suffixes such as `.b.png`), and refuses runs where two images in the same
+folder share a caption stem (`a.png` and `a.jpg`) unless `-o` writes a single JSON or JSONL file.
 
 ## Tagging a project
 
@@ -89,9 +91,9 @@ and `scores(image_id, tag_id, prob)`; `item` is the [item ID](project.md#sources
 are EXIF-oriented, and transparency composites onto white `(255, 255, 255)`
 ([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Every tag scoring at least `--score-floor` (default 0.05) is kept, plus all
 ratings: about 60 rows per image. `sidecars(item, digest)` holds the BLAKE3 of the caption file `export` last wrote
-for each image, and `meta` the options `configure` recorded. The database is bound to the model revision, dtype and
-floor, like the embedding database is to its model; a mismatch, or a database of another schema version, is refused
-unless `update -f` rebuilds it (keeping the caption options).
+for each image, and `meta` the options `configure` recorded. The database binds `model_id`, `dtype`, `score_floor`,
+`decode_policy` (`rgb8-exif-white255-v1`), and `schema_version`; a mismatch or missing binding is refused unless
+`update -f` rebuilds the database (keeping the caption options).
 
 ## Model
 
@@ -102,7 +104,8 @@ exact GELU and fuse `mlp.fc2` and global `attn.proj` with residual addition in T
 eager runs also fuse QKV splitting with 2D axial RoPE; this brings eager fp16 to ~16.5-17.5 img/s (~1.4x faster at
 batch 16, ~2.4 GiB peak VRAM) on an RTX 4080-class GPU. Explicit fp32 on CUDA lets matmuls use TF32
 (`torch.set_float32_matmul_precision("high")`), within ~3e-4 of full fp32. `--batch-size` accepts `1` to `64` and
-defaults to `16` on CUDA and `4` on CPU.
+defaults to `16` on CUDA and `4` on CPU (a larger shared backend `batch_size` in `config.toml` or `project.json` is
+clamped to `64` for tagging).
 
 `--model` also accepts a packed `picurate-cpu` W8A8 INT8 tagger directory or Hugging Face repo (such as
 `NeoChen1024/pixai-tagger-v1.0-picurate`, ~605 MiB). On CUDA SM >= 7.5, transformer block linears share the same

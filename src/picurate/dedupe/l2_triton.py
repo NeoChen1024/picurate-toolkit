@@ -52,7 +52,8 @@ def l2_distance_T(qT: torch.Tensor, xT: torch.Tensor) -> torch.Tensor:
     ``(D, N)`` matrix).
     """
     assert qT.dtype == torch.float16 and xT.dtype == torch.float16, "l2_distance_T expects fp16 inputs"
-    assert qT.stride(1) == 1 and xT.stride(1) == 1, "l2_distance_T expects unit stride along columns"
+    assert qT.shape[1] <= 1 or qT.stride(1) == 1, "l2_distance_T expects unit stride along columns"
+    assert xT.shape[1] <= 1 or xT.stride(1) == 1, "l2_distance_T expects unit stride along columns"
     D, M = qT.shape
     N = xT.shape[1]
     assert xT.shape[0] == D

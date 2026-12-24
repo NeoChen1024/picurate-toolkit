@@ -44,18 +44,21 @@ picurate dedupe calibrate library -s 200 --seed 0 --variants jpeg90,half,quarter
 
 ## What takes part
 
-Every image of the project that is present (not marked missing by the last sync, not in the project's
-[trash](project.md#trash)) and not excluded by a person (force exclude in the editor). The losers of decided groups do take part, so their groups stay the same from run to run.
+Every image of the project that is present (not marked missing by the last sync) and not excluded by a person
+(force exclude in the editor) takes part. Duplicate losers, including those already moved to the project's
+[trash](project.md#trash), stay in matching from `trash/` so group membership does not shift (`picurate gui` hides
+groups with fewer than two non-trashed members outside `Show -> in the trash`).
 Rows of missing and excluded images stay in `embeddings.sqlite`, so they are not encoded again if they come back;
 rows of images no longer in the project are dropped. `dedupe` writes `review.sqlite`, so it refuses to start while
-picurate gui has the project's review database open (running Dedupe from inside the GUI coordinates the lock automatically); encoding does not hold that lock, but matching needs it.
+`picurate gui` has the project's review database open (running Dedupe from inside the GUI coordinates the lock
+automatically); encoding does not hold that lock, but matching needs it.
 
 **Starting status.** `dedupe` stores every group found at `--review-threshold` (default: `--threshold`):
 
-* Groups whose every pair passes the pixel check start *decided*, with the keeping policy's winner kept, whatever
-  their embedding distance. Their other members are excluded.
-* Every other group starts *pending*, even one within `--threshold`: that is how artist revisions and pages of one
-  pixiv set reach a human.
+* If every pair passes the pixel check and all members have identical pixel dimensions `(width, height)`, the group
+  starts *decided* with the keeping policy's winner kept. Its other members are excluded.
+* Every other group, including resized or upscaled pixel-same copies, starts *pending* even within `--threshold`.
+  Artist revisions, resizes, and pages of one pixiv set therefore reach a human.
 * With `--no-pixel-check`, groups entirely within `--threshold` start decided instead.
 * Groups holding several pages of one work (the policy's [page variants](#keeping-policies)) start pending either way,
   with a copy of each page kept.
@@ -65,9 +68,10 @@ A looser `--review-threshold` answers "worth a human look", not "safe to merge";
 
 **Re-running.** Groups are identified by their members. A re-run (after adding images, or with another threshold)
 keeps the decisions of groups whose membership did not change and marks the others stale; a stale group excludes
-nothing. Groups nobody has touched get their starting status re-derived, and pixel results are reused for files that
-did not change. A new group that shares members with a group the reviewer changed starts pending with that group's
-keeps, and is never re-derived: a human decision is only replaced by another one.
+nothing. If `-k` is not passed on the command line and `review.sqlite` already records a policy, `dedupe run` uses
+the recorded policy. If `-k` names another policy, untouched non-trashed groups re-derive their keeps and status, and
+pixel results are reused for unchanged files. A new group that shares members with a group the reviewer changed
+starts pending with that group's keeps, and is never re-derived: a human decision is only replaced by another one.
 
 ## Options worth knowing
 
@@ -169,12 +173,13 @@ ID and path (relative to the source folder) it is derived from, `mtime`, `size`,
 `format` as observed at encoding time, `blake3` of the file contents (hashed by the decode worker from the bytes it
 reads anyway), and the raw little-endian float16 embedding. Decoders apply EXIF orientation and composite alpha and
 `tRNS` transparency onto mid-grey `(128, 128, 128)` across every Python and Rust path
-([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Table `meta` records `model_id`, `dim`, `dtype`
-and `schema_version`; a database of another model or schema version is refused unless `--force-update` rebuilds it. FP16 storage is lossless: the model runs in FP16 on CUDA, so
-every value it emits is already an FP16 number. On update, stored mtimes are compared with the files on disk; changed
+([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Table `meta` binds `model_id`, `dim`, `dtype`,
+`encoder_dtype`, `decode_policy` (`rgb8-exif-grey128-v1`), and `schema_version`; a database with another model,
+precision, decode policy, or schema version is refused unless `--force-update` rebuilds it. FP16 storage is lossless on CUDA FP16 runs, where every emitted value is already an FP16 number. On update, stored mtimes are compared with the files on disk; changed
 or new images are (re)encoded. Writes are committed per batch, so an interrupted run keeps its progress. `update-db --reuse-from OTHER.sqlite` first hashes the images that need encoding and copies
-the embedding of every one whose contents another database of the same model already holds; this is how images
-deduplicated with `picurate dedupe import --import-db` and then moved into the library avoid a second encode.
+the embedding of every one whose contents another database of the same model, precision, and decode policy already
+holds; this is how images deduplicated with `picurate dedupe import --import-db` and then moved into the library avoid
+a second encode.
 
 The review database is described under [curation](curate.md#review-database).
 

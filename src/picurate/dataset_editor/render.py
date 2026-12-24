@@ -14,7 +14,7 @@ from pathlib import Path
 from blake3 import blake3
 from PIL import Image, ImageDraw, ImageStat
 
-from ..common.images import ALPHA_BG_WHITE255, file_digest, load_canonical_rgb
+from ..common.images import ALPHA_BG_WHITE255, DECODE_POLICY_WHITE255, file_digest, load_canonical_rgb
 from ..project.project import EXTENSIONS, atomic_json, check_image_size, safe_relative, validate_source
 
 logger = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ def save_repair(directory, item_id: bytes, image: Image.Image, rect, mask: Image
         "method": "lama",
         "rect": list(rect),
         "input_hash": image_digest(image),
+        "decode_policy": DECODE_POLICY_WHITE255,
         "mask": mask_name,
         "patch": patch_name,
         "mask_blake3": file_digest(artifact_path(directory, mask_name)).hex(),
@@ -57,10 +58,20 @@ def save_repair(directory, item_id: bytes, image: Image.Image, rect, mask: Image
     }
 
 
-def render(im: Image.Image, state: dict, crop: bool = True, project_dir=None) -> Image.Image:
+def render(
+    im: Image.Image,
+    state: dict,
+    crop: bool = True,
+    project_dir=None,
+    *,
+    item_label: str | None = None,
+) -> Image.Image:
     """Apply the fills in order, then the crop. Mean fills sample a ring around their rectangle that excludes every
     rectangle painted with a mean colour so far (a LaMa repair's pixels count as picture); LaMa fills paste their
-    accepted patch through their mask, and refuse if an earlier edit changed the pixels they were computed from."""
+    accepted patch through their mask, and refuse if an earlier edit or image decode policy changed the pixels they
+    were computed from."""
+    label = item_label or state.get("image")
+    prefix = f"{label}: " if label else ""
     check_image_size(im.size, state)
     result = im.copy()
     boxes = []
@@ -68,21 +79,28 @@ def render(im: Image.Image, state: dict, crop: bool = True, project_dir=None) ->
         x, y, w, h = fill["rect"]
         if fill.get("method") == "lama":
             if project_dir is None:
-                raise ValueError("A project directory is required to load accepted repairs")
+                raise ValueError(f"{prefix}A project directory is required to load accepted repairs")
             if fill["input_hash"] != image_digest(result):
+                recorded_policy = fill.get("decode_policy")
+                if recorded_policy != DECODE_POLICY_WHITE255:
+                    raise ValueError(
+                        f"{prefix}LaMa repair was created under a previous image decode policy "
+                        f"({recorded_policy or 'pre-canonical RGB8'}); remove and regenerate this repair."
+                    )
                 raise ValueError(
-                    "Stale LaMa repair: an earlier image edit changed. Undo that edit or remove and regenerate this repair."
+                    f"{prefix}Stale LaMa repair: an earlier image edit changed. "
+                    "Undo that edit or remove and regenerate this repair."
                 )
             mask_path = artifact_path(project_dir, fill["mask"])
             patch_path = artifact_path(project_dir, fill["patch"])
             if file_digest(mask_path).hex() != fill["mask_blake3"] or file_digest(patch_path).hex() != fill["patch_blake3"]:
-                raise ValueError("A saved repair artifact changed")
+                raise ValueError(f"{prefix}A saved repair artifact changed")
             with Image.open(mask_path) as file:
                 mask = file.convert("L")
             with Image.open(patch_path) as file:
                 patch = file.convert("RGB")
             if mask.size != (w, h) or patch.size != (w, h):
-                raise ValueError("Repair artifact dimensions do not match the ROI")
+                raise ValueError(f"{prefix}Repair artifact dimensions do not match the ROI")
             result.paste(patch, (x, y), mask)
             continue
         boxes.append((x, y, w, h))
@@ -96,7 +114,7 @@ def render(im: Image.Image, state: dict, crop: bool = True, project_dir=None) ->
             draw.rectangle((bx - left, by - top, bx + bw - 1 - left, by + bh - 1 - top), fill=0)
         stat = ImageStat.Stat(patch, mask)
         if not stat.count[0]:
-            raise ValueError("No pixels available in the fill sampling ring")
+            raise ValueError(f"{prefix}No pixels available in the fill sampling ring")
         color = tuple(round(v) for v in stat.mean)
         result.paste(color, (x, y, x + w, y + h))
     if crop and state.get("crop"):
@@ -116,6 +134,7 @@ def check_content(source, data: bytes, content) -> None:
 
 
 def export_one(source, output, state: dict, fmt: str, output_stem: str, project_dir=None, content=None) -> list[str]:
+    label = f"{state.get('image') or output_stem} ({source})"
     if warning := validate_source(source, state):
         logger.warning("%s", warning)
     if content is None:
@@ -124,7 +143,7 @@ def export_one(source, output, state: dict, fmt: str, output_stem: str, project_
         data = Path(source).read_bytes()
         check_content(source, data, content)
         image = load_image(io.BytesIO(data))
-    image = render(image, state, project_dir=project_dir)
+    image = render(image, state, project_dir=project_dir, item_label=label)
     target = Path(output) / (str(safe_relative(output_stem)) + (".png" if fmt == "PNG" else ".webp"))
     target.parent.mkdir(parents=True, exist_ok=True)
     image.save(target, format=fmt, **({"lossless": True, "method": 4} if fmt == "WEBP" else {}))

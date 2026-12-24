@@ -16,6 +16,7 @@ Restart=on-failure
 RestartSec=3s
 TimeoutStartSec=120s
 TimeoutStopSec=30s
+LimitNOFILE=65536
 
 # Hardening
 NoNewPrivileges=yes

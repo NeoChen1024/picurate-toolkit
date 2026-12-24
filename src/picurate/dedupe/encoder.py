@@ -438,7 +438,8 @@ class NativeImageEncoder:
     def __init__(self, endpoint: str, *, seq_len: int = default_seq_len):
         if seq_len < 1:
             raise ValueError("seq_len must be positive")
-        self._client = NativeDaemonClient(endpoint)
+        self._serialize_rpc = False
+        self._client = NativeDaemonClient(endpoint, on_slow_daemon=self._enable_serial_rpc)
         info = self._client.siglip_info(expected_seq_len=seq_len, require_image=True)
         self.endpoint = info.endpoint
         self.precision = info.precision
@@ -454,6 +455,9 @@ class NativeImageEncoder:
             self.seq_len,
             self.model_id,
         )
+
+    def _enable_serial_rpc(self) -> None:
+        self._serialize_rpc = True
 
     def get_preprocessor(self) -> _NativeImagePreprocess:
         return self.preprocess
@@ -587,12 +591,18 @@ class NativeImageEncoder:
 
             rec = ImageRecord(item.path, st.st_mtime, st.st_size, w, h, fmt, item.source_id, item.id, b3)
             batch_meta.append((rec, fpath, enc_bytes, mime, passthrough))
-            if len(batch_meta) >= batch_size:
+            eff_cap = min(
+                batch_size,
+                self._client._effective_sample_cap(per_sample_queue_bytes=self.seq_len * 768),
+            )
+            if len(batch_meta) >= eff_cap:
                 submitted = len(batch_meta)
                 fut = self._pool.submit(self._encode_with_fallback, batch_meta)
                 batch_meta = []
                 drain()
                 in_flight = (fut, submitted)
+                if self._serialize_rpc:
+                    drain()
 
         if batch_meta:
             submitted = len(batch_meta)

@@ -284,14 +284,21 @@ def _lock_review(project: Project, *, check_only: bool = False) -> None:
         project.unlock("review")
 
 
-def _scope(project: Project) -> tuple[Roots, list[Item]]:
-    """The project's roots, and the items taking part: present (not marked missing by the last sync, not in the
-    trash) and not excluded by a person. Losers of duplicate groups take part, so their groups stay stable."""
+def _scope(project: Project, *, include_trashed: bool = False) -> tuple[Roots, list[Item]]:
+    """The project's roots, and the items taking part: present (not marked missing by the last sync) and not excluded
+    by a person. With ``include_trashed``, trashed items whose file is still in ``trash/`` also take part so duplicate
+    group membership never shifts or goes stale when a subset of losers is moved to the trash."""
     roots = {source: str(path) for source, path in project.sources.items()}
-    out = project.human_excluded() | project.trashed
-    items = [
-        Item(item, row["source_id"], row["path"]) for item, row in project.items.items() if not row["missing"] and item not in out
-    ]
+    human_out = project.human_excluded()
+    items: list[Item] = []
+    for item, row in project.items.items():
+        if row["missing"] or item in human_out:
+            continue
+        if item in project.trashed:
+            if include_trashed and project.trash_path(item).is_file():
+                items.append(Item(item, row["source_id"], row["path"]))
+            continue
+        items.append(Item(item, row["source_id"], row["path"]))
     return roots, items
 
 
@@ -310,14 +317,15 @@ def _update_project(
 ) -> None:
     """Encode the project's new and changed images into its embedding database. Rows of items still in the project
     are kept even when they take no part now (missing, excluded by a person); rows of removed items are dropped."""
-    roots, items = _scope(project)
-    logger.info("Updating %s", _embeddings(project))
+    roots, items = _scope(project, include_trashed=False)
+    emb_path = _embeddings(project)
+    logger.info("Updating %s", emb_path)
     try:
         update_database(
             encoder,
             roots,
             items,
-            _embeddings(project),
+            emb_path,
             force_update=force_update,
             batch_size=batch_size,
             workers=workers,
@@ -325,12 +333,78 @@ def _update_project(
             reuse_from=reuse_from,
             keep_rows=project.items.keys(),
         )
+        human_out = project.human_excluded()
+        trashed_items = [
+            Item(item, project.items[item]["source_id"], project.items[item]["path"])
+            for item in project.trashed
+            if item in project.items and item not in human_out and project.trash_path(item).is_file()
+        ]
+        if trashed_items:
+            need_trashed = force_update
+            if not need_trashed:
+                with EmbeddingDB(emb_path) as db:
+                    existing_idx = db.load_index()
+                need_trashed = any(it.id not in existing_idx for it in trashed_items)
+            if need_trashed:
+                trash_roots = {sid: str(project._source_trash_dir(sid)) for sid in project.sources}
+                update_database(
+                    encoder,
+                    trash_roots,
+                    trashed_items,
+                    emb_path,
+                    force_update=False,
+                    clean_orphans=False,
+                    batch_size=batch_size,
+                    workers=workers,
+                    progress_factory=_progress_factory("Encoding trashed", "image"),
+                    reuse_from=reuse_from,
+                    keep_rows=project.items.keys(),
+                )
+    except NativeDaemonError as e:
+        raise click.ClickException(f"{e}\nEmbeddings encoded so far were committed; rerun the command to resume.") from e
     except RuntimeError as e:
         raise click.ClickException(str(e)) from e
 
 
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return a == b
+
+
+def _dir_within(child: Path, ancestor: Path) -> bool:
+    """True when ``child`` is ``ancestor`` or a descendant directory of ``ancestor``, comparing by inode (`PD-03`)."""
+    for cur in (child, *child.parents):
+        if _same_dir(cur, ancestor):
+            return True
+    return False
+
+
 def _paths_overlap(a: Path, b: Path) -> bool:
-    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+    return _dir_within(a, b) or _dir_within(b, a)
+
+
+def _dir_overlaps_project_source(project: Project, target_dir: Path) -> Path | None:
+    """Check whether recursive directory ``target_dir`` overlaps what any project source actually covers (`PD-03`, `PD-15`)."""
+    for sid, raw_root in project.sources.items():
+        src_root = raw_root.expanduser().resolve()
+        mode = project.source_modes.get(sid, {})
+        if mode.get("directory", False):
+            if mode.get("recursive", False):
+                if _paths_overlap(target_dir, src_root):
+                    return src_root
+            else:
+                if _dir_within(src_root, target_dir):
+                    return src_root
+        else:
+            for item, row in project.items.items():
+                if row["source_id"] != sid or item in project.trashed or row["missing"]:
+                    continue
+                orig = project.original_path(item)
+                if _dir_within(orig.parent, target_dir):
+                    return orig
+    return None
 
 
 def _update_dir(
@@ -358,6 +432,10 @@ def _update_dir(
             workers=workers,
             progress_factory=_progress_factory("Encoding", "image"),
         )
+    except NativeDaemonError as e:
+        raise click.ClickException(
+            f"{e}\nEmbeddings encoded so far were committed; rerun with the same --import-db to resume."
+        ) from e
     except RuntimeError as e:
         raise click.ClickException(str(e)) from e
 
@@ -560,7 +638,8 @@ def dedupe(
         native_isa=native_isa,
         native_endpoint=native_endpoint,
     )
-    policy = _policy(keeping_logic, keeping_config)  # validate before spending time on encoding
+    ctx = click.get_current_context(silent=True)
+    explicit_keeping_logic = ctx is not None and ctx.get_parameter_source("keeping_logic") != ParameterSource.DEFAULT
     if review_threshold is None:
         review_threshold = threshold
     elif review_threshold < threshold:
@@ -569,7 +648,12 @@ def dedupe(
     _lock_review(project, check_only=True)
     review_path = project.directory / REVIEW
     if review_path.exists():
-        _review(review_path).close()  # refuse another schema version before encoding
+        with _review(review_path) as existing_rev:  # refuse another schema version before encoding
+            recorded_policy = existing_rev.get_meta("policy")
+        if not explicit_keeping_logic and recorded_policy:
+            keeping_logic = recorded_policy
+            logger.info("Using recorded keeping policy %r from %s (pass -k to change it)", keeping_logic, review_path)
+    policy = _policy(keeping_logic, keeping_config)  # validate before spending time on encoding
     if not skip_update:
         with _encoder(
             model_id,
@@ -582,7 +666,7 @@ def dedupe(
         ) as encoder:
             _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
     _lock_review(project)
-    roots, items = _scope(project)
+    _, items = _scope(project, include_trashed=True)
     records, index = _load_index(_embeddings(project), device, only={item.id for item in items})
     with _progress(index.n, "Matching") as progress:
         edges = find_duplicate_edges([r.path for r in records], index, review_threshold, progress)
@@ -599,7 +683,7 @@ def dedupe(
         except ValueError as e:
             raise click.ClickException(str(e)) from e
         review.set_meta("pixel_check", "on" if pixel_check else "off")
-        pixel = _review_pixel_check(review, edges, records, roots, workers, pixel_buffer) if pixel_check else None
+        pixel = _review_pixel_check(review, edges, records, project, workers, pixel_buffer) if pixel_check else None
         stats = store_matches(
             review,
             group_edges(index.n, edges),
@@ -608,13 +692,15 @@ def dedupe(
             threshold,
             pixel,
             preserved_absent=project.trashed,
+            trashed_items=project.trashed,
         )
         counts = review.counts()
         excluded = review.excluded_count()
-    rule = "every pair differs by compression only" if pixel_check else f"within {threshold:g}"
+    rule = "every pair is same-resolution compression only" if pixel_check else f"within {threshold:g}"
+    keeps_note = f", {stats.keeps_changed} had keeps updated" if stats.keeps_changed else ""
     logger.info(
         "%s: %d groups this run (%d new, %d of them start decided because %s, %d took over the keeps of a changed group; "
-        "%d seen before, of which %d untouched ones were re-decided and %d reopened), %d went stale; now %d pending, "
+        "%d seen before, of which %d untouched ones were re-decided, %d reopened%s), %d went stale; now %d pending, "
         "%d decided, %d skipped; %d images excluded as duplicates",
         review_path,
         stats.new + stats.kept,
@@ -625,6 +711,7 @@ def dedupe(
         stats.kept,
         stats.redecided,
         stats.reopened,
+        keeps_note,
         stats.stale,
         counts["pending"],
         counts["decided"],
@@ -637,7 +724,7 @@ def _review_pixel_check(
     review: ReviewDB,
     edges: list[tuple[int, int, float]],
     records: list[ImageRecord],
-    roots: Roots,
+    project: Project,
     workers: int | None,
     buffer_mib: int,
 ) -> dict[tuple[int, int], PixelVerdict]:
@@ -654,7 +741,11 @@ def _review_pixel_check(
             todo.append((i, j))
     logger.info("Pixel check: %d pairs to compare, %d unchanged since the last run", len(todo), len(edges) - len(todo))
     if todo:
-        verdicts = _pixel_check([(records[i].file(roots), records[j].file(roots)) for i, j in todo], workers, buffer_mib)
+        verdicts = _pixel_check(
+            [(str(project.source_path(records[i].id)), str(project.source_path(records[j].id))) for i, j in todo],
+            workers,
+            buffer_mib,
+        )
         out.update(zip(todo, verdicts))
     same = sum(1 for v in out.values() if v.same)
     logger.info("Pixel check: %d of %d pairs differ by compression only", same, len(out))
@@ -730,23 +821,22 @@ def dedupe_import(
     proj_root = project.directory
     if _paths_overlap(import_root, proj_root):
         raise click.ClickException(f"--import-image-dir ({import_root}) must not overlap project directory ({proj_root}).")
-    source_roots = [p.expanduser().resolve() for p in project.sources.values()]
-    for src_root in source_roots:
-        if _paths_overlap(import_root, src_root):
-            raise click.ClickException(
-                f"--import-image-dir ({import_root}) overlaps project source folder ({src_root}); "
-                "'dedupe import' compares external incoming folders against the project (use 'dedupe run' for project sources)."
-            )
+    overlap_src = _dir_overlaps_project_source(project, import_root)
+    if overlap_src is not None:
+        raise click.ClickException(
+            f"--import-image-dir ({import_root}) overlaps project source ({overlap_src}); "
+            "'dedupe import' compares external incoming folders against the project (use 'dedupe run' for project sources)."
+        )
     exclude_trash_rel: str | None = None
     if trash_dir is not None:
         trash_root = Path(trash_dir).expanduser().resolve()
-        if trash_root == import_root or import_root.is_relative_to(trash_root):
+        if _dir_within(import_root, trash_root):
             raise click.ClickException(f"--trash-dir ({trash_root}) must not equal or contain --import-image-dir ({import_root}).")
         if _paths_overlap(trash_root, proj_root):
             raise click.ClickException(f"--trash-dir ({trash_root}) must not overlap project directory ({proj_root}).")
-        for src_root in source_roots:
-            if _paths_overlap(trash_root, src_root):
-                raise click.ClickException(f"--trash-dir ({trash_root}) must not overlap project source folder ({src_root}).")
+        overlap_trash = _dir_overlaps_project_source(project, trash_root)
+        if overlap_trash is not None:
+            raise click.ClickException(f"--trash-dir ({trash_root}) must not overlap project source ({overlap_trash}).")
         if trash_root.is_relative_to(import_root):
             exclude_trash_rel = trash_root.relative_to(import_root).as_posix()
 
@@ -794,18 +884,15 @@ def dedupe_import(
                     and imp_db.model_id is not None
                     and (
                         proj_db.model_id != imp_db.model_id
-                        or (
-                            proj_db.encoder_dtype is not None
-                            and imp_db.encoder_dtype is not None
-                            and proj_db.encoder_dtype != imp_db.encoder_dtype
-                        )
+                        or proj_db.decode_policy != imp_db.decode_policy
+                        or proj_db.encoder_dtype != imp_db.encoder_dtype
                     )
                 ):
                     raise click.ClickException(
-                        f"Project database ({proj_db.model_id}, {proj_db.encoder_dtype}) does not match import database "
-                        f"({imp_db.model_id}, {imp_db.encoder_dtype})."
+                        f"Project database ({proj_db.model_id}, {proj_db.encoder_dtype}, {proj_db.decode_policy}) does not match "
+                        f"import database ({imp_db.model_id}, {imp_db.encoder_dtype}, {imp_db.decode_policy})."
                     )
-        roots, items = _scope(project)
+        roots, items = _scope(project, include_trashed=False)
         excluded = {state["item_id"] for state in project.states(captions=False) if state["excluded"]}
         base_records, base_index = _load_index(
             proj_emb_path, device, "project database", only={item.id for item in items} - excluded
@@ -834,19 +921,18 @@ def dedupe_import(
     base_index.release()
     import_index.release()
     import_roots = standalone_roots(import_image_dir)
-    # Guard against bind-mounted or symlinked directory aliases resolving to the exact same real file entry.
+    # Guard against bind-mounted, hardlinked, or parent-symlinked aliases resolving to the exact same physical file (`PD-03`).
     safe_pairs: list[tuple[int, int, float]] = []
     for i, j, dist in pairs:
         imp_file = import_records[i].file(import_roots)
         base_file = base_records[j].file(roots)
-        if (
-            not os.path.islink(imp_file)
-            and os.path.exists(imp_file)
-            and os.path.exists(base_file)
-            and os.path.realpath(imp_file) == os.path.realpath(base_file)
-        ):
+        try:
+            same_physical = not os.path.islink(imp_file) and os.path.samefile(imp_file, base_file)
+        except OSError:
+            same_physical = False
+        if same_physical:
             logger.warning(
-                'Ignoring self-match "%s" == "%s" (incoming path aliases project source file on disk)',
+                'Ignoring self-match "%s" == "%s" (incoming path is the same physical file on disk as project source)',
                 imp_file,
                 base_file,
             )
@@ -1109,11 +1195,15 @@ def calibrate_cmd(
         if not skip_update:
             _update_project(encoder, project, force_update=force_update, batch_size=batch_size, workers=workers)
         with EmbeddingDB(db) as store:
-            if store.model_id != encoder.model_id:
-                raise click.ClickException(
-                    f"Database {db} was encoded with model '{store.model_id}', but '{encoder.model_id}' is loaded."
+            try:
+                store.ensure_model(
+                    encoder.model_id,
+                    encoder_dtype=getattr(encoder, "encoder_dtype", None),
+                    reset_on_mismatch=False,
                 )
-        roots, items = _scope(project)
+            except ModelMismatchError as e:
+                raise click.ClickException(str(e)) from e
+        roots, items = _scope(project, include_trashed=False)
         records, embeddings = _load(db)
         present = {item.id for item in items}
         rows = [i for i, r in enumerate(records) if r.id in present]

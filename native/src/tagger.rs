@@ -510,6 +510,7 @@ impl PixaiTaggerModel {
         let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
 
         for (index, blk) in self.blocks.iter().enumerate() {
+            crate::runtime::check_aborted()?;
             layer_norm(
                 &x,
                 m,

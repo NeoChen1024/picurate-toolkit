@@ -180,6 +180,7 @@ class NativeDaemonClient:
         max_retries: int = 200,
         max_retry_duration: float = 300.0,
         max_request_samples: int = 32,
+        on_slow_daemon: Callable[[], None] | None = None,
     ):
         self.parsed = parse_endpoint(endpoint)
         self.endpoint = self.parsed.display
@@ -189,22 +190,39 @@ class NativeDaemonClient:
         self.max_request_samples = max(1, max_request_samples)
         self.limits = DaemonLimits()
         self._limits_known = False
+        self._connected_once = False
+        self._adaptive_sample_cap: int | None = None
+        self._cap_lock = threading.Lock()
+        self._on_slow_daemon = on_slow_daemon
         self._tagger_sample_bytes = 1008 * 1008 * 3
         self._local = threading.local()
 
-    def _new_connection(self) -> http.client.HTTPConnection:
+    def _timeout_for_samples(self, n_samples: int) -> float:
+        base = float(self.timeout)
+        if base < 30.0 or n_samples <= 1:
+            return base
+        return max(base, 45.0 * n_samples)
+
+    def _new_connection(self, timeout: float) -> http.client.HTTPConnection:
         if self.parsed.kind == "unix":
             assert self.parsed.socket_path is not None
-            return _UnixHTTPConnection(self.parsed.socket_path, timeout=self.timeout)
+            return _UnixHTTPConnection(self.parsed.socket_path, timeout=timeout)
         if self.parsed.kind == "https":
-            return http.client.HTTPSConnection(self.parsed.host, self.parsed.port, timeout=self.timeout)
-        return http.client.HTTPConnection(self.parsed.host, self.parsed.port, timeout=self.timeout)
+            return http.client.HTTPSConnection(self.parsed.host, self.parsed.port, timeout=timeout)
+        return http.client.HTTPConnection(self.parsed.host, self.parsed.port, timeout=timeout)
 
-    def _get_connection(self) -> http.client.HTTPConnection:
+    def _get_connection(self, timeout: float) -> http.client.HTTPConnection:
         conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
         if conn is None:
-            conn = self._new_connection()
+            conn = self._new_connection(timeout)
             self._local.conn = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pass
         return conn
 
     def _drop_connection(self) -> None:
@@ -219,7 +237,15 @@ class NativeDaemonClient:
     def close(self) -> None:
         self._drop_connection()
 
-    def _request_json(self, method: str, route: str, payload: dict[str, Any] | None = None) -> Any:
+    def _request_json(
+        self,
+        method: str,
+        route: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        n_samples: int = 1,
+        retry_timeouts: bool = True,
+    ) -> Any:
         path = f"{self.parsed.base_path}{route}"
         body = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
         if body is not None and self._limits_known and len(body) > self.limits.max_body_bytes:
@@ -233,13 +259,45 @@ class NativeDaemonClient:
         if body is not None:
             headers["Content-Type"] = "application/json"
 
+        eff_timeout = self._timeout_for_samples(n_samples)
         attempt = 0
         reconnected = False
         retry_deadline = time.monotonic() + self.max_retry_duration
         last_warn_at = 0.0
+
+        def _sleep_backoff(reason: str, *, explicit_wait: float | None = None, status_code: int | None = None) -> bool:
+            nonlocal attempt, last_warn_at
+            if attempt >= self.max_retries:
+                return False
+            now = time.monotonic()
+            remaining = retry_deadline - now
+            if attempt > 0 and remaining <= 0:
+                return False
+            attempt += 1
+            if status_code == 429 and (explicit_wait is None or explicit_wait <= 1.0):
+                wait_s = min(max(0.05 * (1.5 ** min(attempt - 1, 10)), 0.02), 1.0)
+            else:
+                exp = min(0.25 * (1.6 ** min(attempt - 1, 10)), 10.0)
+                wait_s = max(explicit_wait, exp) if explicit_wait is not None else exp
+            if remaining > 0:
+                wait_s = min(wait_s, remaining)
+            else:
+                wait_s = min(wait_s, 0.25)
+            if attempt == 1 or (now - last_warn_at) >= 10.0:
+                last_warn_at = now
+                logger.warning(
+                    "picurate-cpu daemon at %s %s; retrying in %.2fs (attempt %d)",
+                    self.endpoint,
+                    reason,
+                    wait_s,
+                    attempt,
+                )
+            time.sleep(wait_s)
+            return True
+
         while True:
             was_reused = getattr(self._local, "conn", None) is not None
-            conn = self._get_connection()
+            conn = self._get_connection(eff_timeout)
             try:
                 try:
                     conn.request(method, path, body=body, headers=headers)
@@ -261,6 +319,8 @@ class NativeDaemonClient:
                     elif was_reused and not reconnected:
                         reconnected = True
                         continue
+                    elif self._connected_once and _sleep_backoff(f"connection interrupted ({exc})"):
+                        continue
                     else:
                         raise NativeDaemonError(f"Cannot reach picurate-cpu daemon at {self.endpoint}: {exc}") from exc
                 else:
@@ -272,6 +332,10 @@ class NativeDaemonClient:
                 raise
             except (TimeoutError, socket.timeout) as exc:
                 self._drop_connection()
+                if self._on_slow_daemon is not None:
+                    self._on_slow_daemon()
+                if retry_timeouts and _sleep_backoff(f"timed out after {eff_timeout:.1f}s ({exc})"):
+                    continue
                 raise NativeDaemonError(
                     f"Timed out waiting for picurate-cpu daemon at {self.endpoint}: {exc}",
                     status=None,
@@ -288,6 +352,8 @@ class NativeDaemonClient:
                 if was_reused and not reconnected:
                     reconnected = True
                     continue
+                if self._connected_once and _sleep_backoff(f"transport error ({exc})"):
+                    continue
                 raise NativeDaemonError(f"Cannot reach picurate-cpu daemon at {self.endpoint}: {exc}") from exc
 
             reconnected = False
@@ -302,42 +368,31 @@ class NativeDaemonClient:
                 ) from exc
 
             if 200 <= status < 300:
+                self._connected_once = True
                 return parsed
 
             err = parsed.get("error") if isinstance(parsed, dict) else None
             msg = err.get("message") if isinstance(err, dict) else f"HTTP {status}"
             code = err.get("code") if isinstance(err, dict) else None
 
-            if status in (429, 503) and attempt < self.max_retries:
-                now = time.monotonic()
-                remaining = retry_deadline - now
-                if attempt == 0 or remaining > 0:
-                    attempt += 1
-                    default_wait = 0.1 if status == 429 else 1.0
-                    try:
-                        base_wait = float(retry_after) if retry_after is not None else default_wait
-                    except ValueError:
-                        base_wait = default_wait
-                    if status == 429:
-                        # Short sub-second backoff first so tight local pipelines refill smoothly without 1s stalls.
-                        wait_s = min(max(0.05 * (1.5 ** min(attempt - 1, 10)), 0.02), max(base_wait, 2.0))
-                    else:
-                        wait_s = min(max(base_wait, 0.5 * (1.5 ** min(attempt - 1, 8))), 5.0)
-                    if remaining > 0:
-                        wait_s = min(wait_s, remaining)
-                    else:
-                        wait_s = min(wait_s, 0.25)
-                    if attempt == 1 or (now - last_warn_at) >= 10.0:
-                        last_warn_at = now
-                        logger.info(
-                            "picurate-cpu daemon at %s returned HTTP %d (%s); backing off %.2fs (attempt %d)",
-                            self.endpoint,
-                            status,
-                            code or msg,
-                            wait_s,
-                            attempt,
-                        )
-                    time.sleep(wait_s)
+            explicit_wait: float | None = None
+            if retry_after is not None:
+                try:
+                    parsed_ra = float(retry_after)
+                    if parsed_ra >= 0:
+                        explicit_wait = parsed_ra
+                except ValueError:
+                    explicit_wait = None
+
+            if status in (429, 503):
+                if _sleep_backoff(f"returned HTTP {status} ({code or msg})", explicit_wait=explicit_wait, status_code=status):
+                    continue
+            elif status == 504:
+                if self._on_slow_daemon is not None:
+                    self._on_slow_daemon()
+                if retry_timeouts and _sleep_backoff(
+                    f"returned HTTP 504 ({code or msg})", explicit_wait=explicit_wait, status_code=504
+                ):
                     continue
 
             raise NativeDaemonError(
@@ -446,12 +501,21 @@ class NativeDaemonClient:
             metas.append((int(item.get("width") or 0), int(item.get("height") or 0), str(item.get("format") or "UNKNOWN")))
         return out, metas
 
+    def _record_timeout_split_cap(self, new_cap: int) -> None:
+        clamped = max(1, int(new_cap))
+        with self._cap_lock:
+            if self._adaptive_sample_cap is None or clamped < self._adaptive_sample_cap:
+                self._adaptive_sample_cap = clamped
+
     def _effective_sample_cap(self, *, per_sample_queue_bytes: int | None = None) -> int:
         cap = min(self.max_request_samples, self.limits.max_samples_per_request)
         if per_sample_queue_bytes is not None and per_sample_queue_bytes > 0:
             # Leave headroom for 2 concurrent client RPC workers plus 1 executing batch inside max_queued_bytes.
             queue_cap = max(1, self.limits.max_queued_bytes // (per_sample_queue_bytes * 3))
             cap = min(cap, queue_cap)
+        with self._cap_lock:
+            if self._adaptive_sample_cap is not None:
+                cap = min(cap, self._adaptive_sample_cap)
         return max(1, cap)
 
     def _max_raw_image_bytes_per_request(self) -> int:
@@ -462,24 +526,27 @@ class NativeDaemonClient:
     def _run_with_timeout_bisect(
         self,
         sub: Sequence[_T],
-        send_fn: Callable[[Sequence[_T]], Any],
+        send_fn: Callable[[Sequence[_T], bool], Any],
     ) -> list[Any]:
-        """Execute ``send_fn`` on ``sub``, splitting multi-sample batches in half on HTTP 504 or client timeout."""
+        """Execute ``send_fn`` on ``sub``, splitting multi-sample batches in half on HTTP 504 or client timeout
+        and remembering the reduced cap for subsequent batches (`PG-02`). Single-sample timeouts retry inside ``_request_json``."""
         results: list[Any] = []
         pending_stack: list[Sequence[_T]] = [sub]
         while pending_stack:
             cur = pending_stack.pop()
             try:
-                results.append(send_fn(cur))
+                results.append(send_fn(cur, len(cur) <= 1))
             except NativeDaemonError as exc:
                 if len(cur) > 1 and _is_timeout_error(exc):
                     mid = len(cur) // 2
+                    self._record_timeout_split_cap(mid)
                     logger.warning(
-                        "picurate-cpu daemon timed out on batch of %d samples (%s); splitting into %d + %d",
+                        "picurate-cpu daemon timed out on batch of %d samples (%s); splitting into %d + %d (future batches capped at %d)",
                         len(cur),
                         exc.code or exc.status,
                         mid,
                         len(cur) - mid,
+                        mid,
                     )
                     pending_stack.append(cur[mid:])
                     pending_stack.append(cur[:mid])
@@ -501,24 +568,39 @@ class NativeDaemonClient:
             return np.empty((0, 0), dtype=np.float32), []
         prob_chunks: list[np.ndarray] = []
         metas: list[tuple[int, int, str]] = []
-        sample_cap = self._effective_sample_cap(per_sample_queue_bytes=self._tagger_sample_bytes)
         raw_cap = self._max_raw_image_bytes_per_request()
 
-        def _send_tag_chunk(chunk: Sequence[tuple[bytes, str]]) -> tuple[np.ndarray, list[tuple[int, int, str]]]:
+        def _send_tag_chunk(
+            chunk: Sequence[tuple[bytes, str]], retry_timeouts: bool
+        ) -> tuple[np.ndarray, list[tuple[int, int, str]]]:
             formatted = [f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}" for raw, mime in chunk]
             payload = {
                 "model": model,
                 "input": formatted,
                 "encoding_format": "probs_base64",
             }
-            return self._decode_tag_probs(self._request_json("POST", "/v1/tag", payload), len(chunk))
+            resp = self._request_json(
+                "POST",
+                "/v1/tag",
+                payload,
+                n_samples=len(chunk),
+                retry_timeouts=retry_timeouts,
+            )
+            return self._decode_tag_probs(resp, len(chunk))
 
-        for sub in _iter_bounded_slices(
-            images,
-            lambda pair: len(pair[0]) + 192,
-            max_samples=sample_cap,
-            max_raw_bytes=raw_cap,
-        ):
+        idx = 0
+        n_total = len(images)
+        while idx < n_total:
+            sample_cap = self._effective_sample_cap(per_sample_queue_bytes=self._tagger_sample_bytes)
+            sub = next(
+                _iter_bounded_slices(
+                    images[idx:],
+                    lambda pair: len(pair[0]) + 192,
+                    max_samples=sample_cap,
+                    max_raw_bytes=raw_cap,
+                )
+            )
+            idx += len(sub)
             for chunk_probs, chunk_metas in self._run_with_timeout_bisect(sub, _send_tag_chunk):
                 prob_chunks.append(chunk_probs)
                 metas.extend(chunk_metas)
@@ -549,10 +631,9 @@ class NativeDaemonClient:
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
         chunks: list[np.ndarray] = []
-        sample_cap = self._effective_sample_cap()
         text_byte_cap = min(max(4096, self.limits.max_body_bytes // 2), 16 * 1024 * 1024)
 
-        def _send_text_chunk(chunk: Sequence[str]) -> np.ndarray:
+        def _send_text_chunk(chunk: Sequence[str], retry_timeouts: bool) -> np.ndarray:
             payload: dict[str, Any] = {
                 "model": model,
                 "input": list(chunk),
@@ -565,14 +646,28 @@ class NativeDaemonClient:
                 payload["task"] = task
             if title is not None:
                 payload["title"] = title
-            return self._decode_embeddings(self._request_json("POST", "/v1/embeddings", payload), len(chunk))
+            resp = self._request_json(
+                "POST",
+                "/v1/embeddings",
+                payload,
+                n_samples=len(chunk),
+                retry_timeouts=retry_timeouts,
+            )
+            return self._decode_embeddings(resp, len(chunk))
 
-        for sub in _iter_bounded_slices(
-            texts,
-            lambda s: len(s.encode("utf-8", errors="replace")) + 32,
-            max_samples=sample_cap,
-            max_raw_bytes=text_byte_cap,
-        ):
+        idx = 0
+        n_total = len(texts)
+        while idx < n_total:
+            sample_cap = self._effective_sample_cap()
+            sub = next(
+                _iter_bounded_slices(
+                    texts[idx:],
+                    lambda s: len(s.encode("utf-8", errors="replace")) + 32,
+                    max_samples=sample_cap,
+                    max_raw_bytes=text_byte_cap,
+                )
+            )
+            idx += len(sub)
             chunks.extend(self._run_with_timeout_bisect(sub, _send_text_chunk))
         return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
 
@@ -587,10 +682,9 @@ class NativeDaemonClient:
         if not images:
             return np.empty((0, 0), dtype=np.float32)
         chunks: list[np.ndarray] = []
-        sample_cap = self._effective_sample_cap(per_sample_queue_bytes=1024 * 768)
         raw_cap = self._max_raw_image_bytes_per_request()
 
-        def _send_image_chunk(chunk: Sequence[tuple[bytes, str]]) -> np.ndarray:
+        def _send_image_chunk(chunk: Sequence[tuple[bytes, str]], retry_timeouts: bool) -> np.ndarray:
             formatted = [
                 [
                     {
@@ -606,13 +700,27 @@ class NativeDaemonClient:
                 "normalize": normalize,
                 "encoding_format": "base64",
             }
-            return self._decode_embeddings(self._request_json("POST", "/v1/embeddings", payload), len(chunk))
+            resp = self._request_json(
+                "POST",
+                "/v1/embeddings",
+                payload,
+                n_samples=len(chunk),
+                retry_timeouts=retry_timeouts,
+            )
+            return self._decode_embeddings(resp, len(chunk))
 
-        for sub in _iter_bounded_slices(
-            images,
-            lambda pair: len(pair[0]) + 256,
-            max_samples=sample_cap,
-            max_raw_bytes=raw_cap,
-        ):
+        idx = 0
+        n_total = len(images)
+        while idx < n_total:
+            sample_cap = self._effective_sample_cap(per_sample_queue_bytes=1024 * 768)
+            sub = next(
+                _iter_bounded_slices(
+                    images[idx:],
+                    lambda pair: len(pair[0]) + 256,
+                    max_samples=sample_cap,
+                    max_raw_bytes=raw_cap,
+                )
+            )
+            idx += len(sub)
             chunks.extend(self._run_with_timeout_bisect(sub, _send_image_chunk))
         return chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)

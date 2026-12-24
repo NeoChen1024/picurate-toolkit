@@ -1,18 +1,27 @@
 //! Blocked online-softmax attention and shared parallel schedulers (FP32 & INT8 across AVX2 & AVX512).
 
+use crate::arena::{ArenaPool, active_or_fallback_pool};
 use crate::ops::elementwise::{exp_rows_in_place, row_maxes, scatter_heads_row_major};
 use crate::simd::float::FloatIsa;
 use crate::simd::int8::Int8Isa;
 use crate::{dispatch_float_isa, dispatch_int8_isa};
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 const QUERY_BLOCK: usize = 32;
 const KEY_BLOCK: usize = 32;
 
-thread_local! {
-    static ATTENTION_WORKSPACE: RefCell<AttentionWorkspace> = RefCell::new(AttentionWorkspace::default());
-    static PACK_MEAN_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+/// Choose a deterministic `Split-KV` factor for one item's `(head, q_block)` job from its own
+/// `per_item_base_jobs` and `k_blocks` (`32`-key blocks), independent of thread count and batch shape (`RC-02`).
+#[inline]
+pub fn deterministic_kv_splits(per_item_base_jobs: usize, k_blocks: usize) -> usize {
+    if per_item_base_jobs >= 64 || k_blocks < 4 {
+        1
+    } else {
+        64usize
+            .div_ceil(per_item_base_jobs.max(1))
+            .clamp(2, (k_blocks / 2).min(8))
+    }
 }
 
 /// Per-worker scratch for INT8 QK and PV attention.
@@ -39,20 +48,28 @@ pub struct AttentionWorkspace {
 }
 
 pub fn with_attention_workspace<R>(f: impl FnOnce(&mut AttentionWorkspace) -> R) -> R {
-    struct Guard(AttentionWorkspace);
+    struct Guard {
+        ws: AttentionWorkspace,
+        owner: Arc<Mutex<ArenaPool>>,
+    }
     impl Drop for Guard {
         fn drop(&mut self) {
-            let ws = std::mem::take(&mut self.0);
-            ATTENTION_WORKSPACE.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                if ws.scratch.capacity() > slot.scratch.capacity() {
-                    *slot = ws;
-                }
-            });
+            let ws = std::mem::take(&mut self.ws);
+            if ws.scratch.capacity() > 0 {
+                self.owner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put_attn_workspace(ws);
+            }
         }
     }
-    let mut guard = Guard(ATTENTION_WORKSPACE.with(|cell| std::mem::take(&mut *cell.borrow_mut())));
-    f(&mut guard.0)
+    let owner = active_or_fallback_pool();
+    let ws = owner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_attn_workspace();
+    let mut guard = Guard { ws, owner };
+    f(&mut guard.ws)
 }
 
 #[derive(Clone, Copy)]
@@ -203,35 +220,36 @@ fn pack_int8_keys_head(
 ) {
     let _profile = crate::profile::scope(crate::profile::Phase::AttentionQuant);
     let panel_bytes = head_dim * 16;
+    let mut stack_mean = [0.0f32; 512];
+    let mut heap_mean = Vec::new();
+    let mean_buf: &mut [f32] = if head_dim <= stack_mean.len() {
+        &mut stack_mean[..head_dim]
+    } else {
+        heap_mean.resize(head_dim, 0.0);
+        &mut heap_mean
+    };
     dispatch_int8_isa!(isa => {
-        PACK_MEAN_SCRATCH.with(|cell| {
-            let mut mean = cell.borrow_mut();
-            if mean.len() < head_dim {
-                mean.resize(head_dim, 0.0);
+        if !compute_key_mean(k, k_stride, k_head_offset, head_dim, keys, valid, mean_buf) {
+            out[..panels * panel_bytes].fill(zero_byte(&isa));
+            scales[..panels].fill(1e-12);
+            return;
+        }
+        for panel in 0..panels {
+            unsafe {
+                isa.pack_key_panel(
+                    k,
+                    k_stride,
+                    k_head_offset,
+                    head_dim,
+                    keys,
+                    valid,
+                    mean_buf,
+                    panel,
+                    &mut out[panel * panel_bytes..(panel + 1) * panel_bytes],
+                    &mut scales[panel],
+                );
             }
-            if !compute_key_mean(k, k_stride, k_head_offset, head_dim, keys, valid, &mut mean) {
-                out[..panels * panel_bytes].fill(zero_byte(&isa));
-                scales[..panels].fill(1e-12);
-                return;
-            }
-            let mean_slice = &mean[..head_dim];
-            for panel in 0..panels {
-                unsafe {
-                    isa.pack_key_panel(
-                        k,
-                        k_stride,
-                        k_head_offset,
-                        head_dim,
-                        keys,
-                        valid,
-                        mean_slice,
-                        panel,
-                        &mut out[panel * panel_bytes..(panel + 1) * panel_bytes],
-                        &mut scales[panel],
-                    );
-                }
-            }
-        });
+        }
     });
 }
 
@@ -1277,15 +1295,9 @@ pub fn bidirectional_batch_attention(
 
     let threads = crate::runtime::threads();
     let k_blocks = seq_len.div_ceil(KEY_BLOCK);
-    if threads > 1
-        && total_tokens >= 16
-        && !scratch.jobs.is_empty()
-        && scratch.jobs.len() < threads * 2
-        && k_blocks >= 4
-    {
-        let splits = (threads * 2)
-            .div_ceil(scratch.jobs.len())
-            .clamp(2, k_blocks / 2);
+    let per_item_jobs = heads.saturating_mul(seq_len.div_ceil(QUERY_BLOCK));
+    let splits = deterministic_kv_splits(per_item_jobs, k_blocks);
+    if splits > 1 && !scratch.jobs.is_empty() {
         let block_elems = QUERY_BLOCK * head_dim;
         scratch.stripes.clear();
         for job_idx in 0..scratch.jobs.len() {
@@ -1311,19 +1323,34 @@ pub fn bidirectional_batch_attention(
         let stripe_out_slice = &mut scratch.stripe_out;
         let stripe_max_slice = &mut scratch.stripe_max;
         let stripe_sum_slice = &mut scratch.stripe_sum;
-        crate::runtime::install(|| {
-            stripes_ref
-                .par_iter()
-                .zip(stripe_out_slice.par_chunks_mut(block_elems))
-                .zip(stripe_max_slice.par_iter_mut())
-                .zip(stripe_sum_slice.par_iter_mut())
-                .for_each(|(((stripe, dst), smax), ssum)| {
-                    let job = &jobs_ref[stripe.job_idx];
-                    let (m, l) = run_job_range(job, stripe.key_begin, stripe.key_end, false, dst);
-                    *smax = m;
-                    *ssum = l;
-                });
-        });
+        if threads > 1 && n_stripes > 1 {
+            crate::runtime::install(|| {
+                stripes_ref
+                    .par_iter()
+                    .zip(stripe_out_slice.par_chunks_mut(block_elems))
+                    .zip(stripe_max_slice.par_iter_mut())
+                    .zip(stripe_sum_slice.par_iter_mut())
+                    .for_each(|(((stripe, dst), smax), ssum)| {
+                        let job = &jobs_ref[stripe.job_idx];
+                        let (m, l) =
+                            run_job_range(job, stripe.key_begin, stripe.key_end, false, dst);
+                        *smax = m;
+                        *ssum = l;
+                    });
+            });
+        } else {
+            for (((stripe, dst), smax), ssum) in stripes_ref
+                .iter()
+                .zip(stripe_out_slice.chunks_exact_mut(block_elems))
+                .zip(stripe_max_slice.iter_mut())
+                .zip(stripe_sum_slice.iter_mut())
+            {
+                let job = &jobs_ref[stripe.job_idx];
+                let (m, l) = run_job_range(job, stripe.key_begin, stripe.key_end, false, dst);
+                *smax = m;
+                *ssum = l;
+            }
+        }
 
         for (job_idx, job) in scratch.jobs.iter().enumerate() {
             let s0 = job_idx * splits;
@@ -1760,41 +1787,35 @@ pub fn varlen_gqa_attention(
     };
 
     let threads = crate::runtime::threads();
-    // Split-KV: when base `(seq, q_block, kv_head)` jobs under-utilize available cores and key ranges
-    // span >= 4 blocks (>= 128 keys), partition keys on 32-key boundaries and reduce deterministically.
-    let want_split_kv = threads > 1
-        && total >= 16
-        && !scratch.jobs.is_empty()
-        && scratch.jobs.len() < threads * 2
-        && scratch
-            .jobs
-            .iter()
-            .any(|j| (j.key_hi - j.key_lo).div_ceil(KEY_BLOCK) >= 4);
-
-    if want_split_kv {
-        let target_splits = (threads * 2).div_ceil(scratch.jobs.len()).max(2);
-        scratch.stripes.clear();
-        scratch.job_stripe_ranges.clear();
-        for (job_idx, job) in scratch.jobs.iter().enumerate() {
-            let keys_len = job.key_hi - job.key_lo;
-            let k_blocks = keys_len.div_ceil(KEY_BLOCK);
-            let splits = if k_blocks >= 4 {
-                target_splits.min(k_blocks / 2).max(1)
-            } else {
-                1
-            };
-            let s0 = scratch.stripes.len();
-            for s in 0..splits {
-                let b0 = s * k_blocks / splits;
-                let b1 = (s + 1) * k_blocks / splits;
-                scratch.stripes.push(KvStripeJob {
-                    job_idx,
-                    key_begin: b0 * KEY_BLOCK,
-                    key_end: (b1 * KEY_BLOCK).min(keys_len),
-                });
-            }
-            scratch.job_stripe_ranges.push((s0, scratch.stripes.len()));
+    // Deterministic Split-KV (`RC-02`): stripe count per job is derived solely from that sequence's
+    // own `seq_base_jobs` and `k_blocks`, making outputs bitwise identical across all thread counts
+    // and across solo vs coalesced micro-batch execution.
+    scratch.stripes.clear();
+    scratch.job_stripe_ranges.clear();
+    let mut any_split = false;
+    for (job_idx, job) in scratch.jobs.iter().enumerate() {
+        let row_len = job.end - job.start;
+        let seq_base_jobs = row_len.div_ceil(token_block).saturating_mul(kv_heads);
+        let keys_len = job.key_hi - job.key_lo;
+        let k_blocks = keys_len.div_ceil(KEY_BLOCK);
+        let splits = deterministic_kv_splits(seq_base_jobs, k_blocks);
+        if splits > 1 {
+            any_split = true;
         }
+        let s0 = scratch.stripes.len();
+        for s in 0..splits {
+            let b0 = s * k_blocks / splits;
+            let b1 = (s + 1) * k_blocks / splits;
+            scratch.stripes.push(KvStripeJob {
+                job_idx,
+                key_begin: b0 * KEY_BLOCK,
+                key_end: (b1 * KEY_BLOCK).min(keys_len),
+            });
+        }
+        scratch.job_stripe_ranges.push((s0, scratch.stripes.len()));
+    }
+
+    if any_split {
         let n_stripes = scratch.stripes.len();
         scratch.stripe_out.resize(n_stripes * block_elems, 0.0);
         scratch
@@ -1803,39 +1824,65 @@ pub fn varlen_gqa_attention(
         scratch.stripe_sum.resize(n_stripes, [0.0f32; QUERY_BLOCK]);
 
         let jobs_ref = &scratch.jobs;
+        let job_ranges_ref = &scratch.job_stripe_ranges;
         let stripes_ref = &scratch.stripes;
         let stripe_out_slice = &mut scratch.stripe_out;
         let stripe_max_slice = &mut scratch.stripe_max;
         let stripe_sum_slice = &mut scratch.stripe_sum;
-        crate::runtime::install(|| {
-            stripes_ref
-                .par_iter()
-                .zip(stripe_out_slice.par_chunks_mut(block_elems))
-                .zip(stripe_max_slice.par_iter_mut())
-                .zip(stripe_sum_slice.par_iter_mut())
-                .for_each(|(((stripe, dst), smax), ssum)| {
-                    let job = &jobs_ref[stripe.job_idx];
-                    let (m, l) =
-                        process_job_range(job, stripe.key_begin, stripe.key_end, false, dst);
-                    *smax = m;
-                    *ssum = l;
-                });
-        });
+        if threads > 1 && n_stripes > 1 {
+            crate::runtime::install(|| {
+                stripes_ref
+                    .par_iter()
+                    .zip(stripe_out_slice.par_chunks_mut(block_elems))
+                    .zip(stripe_max_slice.par_iter_mut())
+                    .zip(stripe_sum_slice.par_iter_mut())
+                    .for_each(|(((stripe, dst), smax), ssum)| {
+                        let job = &jobs_ref[stripe.job_idx];
+                        let (s0, s1) = job_ranges_ref[stripe.job_idx];
+                        let finalize = s1 - s0 == 1;
+                        let (m, l) =
+                            process_job_range(job, stripe.key_begin, stripe.key_end, finalize, dst);
+                        *smax = m;
+                        *ssum = l;
+                    });
+            });
+        } else {
+            for (((stripe, dst), smax), ssum) in stripes_ref
+                .iter()
+                .zip(stripe_out_slice.chunks_exact_mut(block_elems))
+                .zip(stripe_max_slice.iter_mut())
+                .zip(stripe_sum_slice.iter_mut())
+            {
+                let job = &jobs_ref[stripe.job_idx];
+                let (s0, s1) = job_ranges_ref[stripe.job_idx];
+                let finalize = s1 - s0 == 1;
+                let (m, l) =
+                    process_job_range(job, stripe.key_begin, stripe.key_end, finalize, dst);
+                *smax = m;
+                *ssum = l;
+            }
+        }
 
         for (job_idx, job) in scratch.jobs.iter().enumerate() {
             let (s0, s1) = scratch.job_stripe_ranges[job_idx];
             let stacked_queries = job.qcount * group_size;
             let dst = &mut scratch.job_out[job_idx * block_elems..(job_idx + 1) * block_elems];
-            reduce_split_kv_stripes(
-                &scratch.stripe_out[s0 * block_elems..s1 * block_elems],
-                block_elems,
-                &scratch.stripe_max[s0..s1],
-                &scratch.stripe_sum[s0..s1],
-                stacked_queries,
-                head_dim,
-                dst,
-                head_dim,
-            );
+            if s1 - s0 == 1 {
+                let len = stacked_queries * head_dim;
+                dst[..len]
+                    .copy_from_slice(&scratch.stripe_out[s0 * block_elems..s0 * block_elems + len]);
+            } else {
+                reduce_split_kv_stripes(
+                    &scratch.stripe_out[s0 * block_elems..s1 * block_elems],
+                    block_elems,
+                    &scratch.stripe_max[s0..s1],
+                    &scratch.stripe_sum[s0..s1],
+                    stacked_queries,
+                    head_dim,
+                    dst,
+                    head_dim,
+                );
+            }
         }
     } else if threads > 1 && total >= 16 && scratch.jobs.len() > 1 {
         let jobs_ref = &scratch.jobs;
@@ -1874,5 +1921,188 @@ pub fn varlen_gqa_attention(
                     .copy_from_slice(&chunk[src_start..src_start + group_width]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::build_worker_groups;
+
+    fn make_pseudo_random(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        (0..len)
+            .map(|i| {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let v = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                let unit = ((v >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                // Add an asymmetric non-zero key bias per channel so `CORE-01` key-mean subtraction
+                // errors on non-32-aligned tail tiles surface immediately (`rel_l2 > 1.0` when broken).
+                unit * scale + ((i % 17) as f32 - 4.0) * 0.35
+            })
+            .collect()
+    }
+
+    fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = f64::from(x) - f64::from(y);
+            num += d * d;
+            den += f64::from(y) * f64::from(y);
+        }
+        (num.sqrt() / den.sqrt().max(1e-12)) as f32
+    }
+
+    #[test]
+    fn windowed_int8_varlen_gqa_matches_fp32_across_tail_lengths() {
+        // Guards `CORE-01` / `RC-01`: non-multiple-of-32 sequence lengths with `window < seq_len`
+        // so `job.key_lo > 0` slices into `int8_k` / `int8_v` with unaligned tail KV panels.
+        for &(q_heads, kv_heads, head_dim) in &[(4usize, 2usize, 64usize), (4, 2, 256), (4, 1, 128)]
+        {
+            for &window in &[8usize, 19, 32, 45] {
+                let lengths = [19usize, 33, 47, 65, 95, 113, 145];
+                let mut ranges = Vec::new();
+                let mut positions = Vec::new();
+                let mut cur = 0usize;
+                for &len in &lengths {
+                    ranges.push((cur, cur + len));
+                    positions.extend(0..len);
+                    cur += len;
+                }
+                let total = cur;
+                let q_dim = q_heads * head_dim;
+                let kv_dim = kv_heads * head_dim;
+                let scale = 1.0 / (head_dim as f32).sqrt();
+                let q = make_pseudo_random(total * q_dim, 101 + window as u64, 1.2);
+                let k = make_pseudo_random(total * kv_dim, 202 + head_dim as u64, 1.5);
+                let v = make_pseudo_random(total * kv_dim, 303 + kv_heads as u64, 1.1);
+
+                let mut scratch_fp32 = VarlenAttentionScratch::default();
+                let mut scratch_int8 = VarlenAttentionScratch::default();
+                let mut out_fp32 = vec![0.0f32; total * q_dim];
+                let mut out_int8 = vec![0.0f32; total * q_dim];
+
+                varlen_gqa_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &positions,
+                    &ranges,
+                    None,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    Some(window),
+                    scale,
+                    false,
+                    &mut scratch_fp32,
+                    &mut out_fp32,
+                );
+                varlen_gqa_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &positions,
+                    &ranges,
+                    None,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    Some(window),
+                    scale,
+                    true,
+                    &mut scratch_int8,
+                    &mut out_int8,
+                );
+
+                for &(s, e) in &ranges {
+                    let err = rel_l2(
+                        &out_int8[s * q_dim..e * q_dim],
+                        &out_fp32[s * q_dim..e * q_dim],
+                    );
+                    assert!(
+                        err <= 1.2e-2,
+                        "window={window} head_dim={head_dim} kv_heads={kv_heads} len={} rel_l2={err:.4e} > 1.2e-2",
+                        e - s
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_kv_is_bitwise_identical_across_thread_counts_and_batch_shapes() {
+        // Guards `RC-02`: 1 thread vs 8 threads vs 16 threads AND solo vs mixed-batch execution.
+        let (q_heads, kv_heads, head_dim) = (4usize, 2usize, 64usize);
+        let q_dim = q_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let len_a = 199usize; // Triggers Split-KV (`seq_base_jobs = 26 < 64`, `k_blocks = 7 >= 4`)
+        let len_b = 611usize; // Does not split (`seq_base_jobs = 78 >= 64`)
+        let total = len_a + len_b;
+        let q = make_pseudo_random(total * q_dim, 777, 1.0);
+        let k = make_pseudo_random(total * kv_dim, 888, 1.0);
+        let v = make_pseudo_random(total * kv_dim, 999, 1.0);
+        let mut pos_both = (0..len_a).collect::<Vec<_>>();
+        pos_both.extend(0..len_b);
+        let ranges_both = [(0usize, len_a), (len_a, total)];
+
+        let run_on_threads = |n_threads: usize,
+                              q_in: &[f32],
+                              k_in: &[f32],
+                              v_in: &[f32],
+                              pos_in: &[usize],
+                              ranges_in: &[(usize, usize)]|
+         -> Vec<f32> {
+            let wg = build_worker_groups(n_threads, 1).unwrap();
+            wg[0].install(|| {
+                let mut scratch = VarlenAttentionScratch::default();
+                let mut out = vec![0.0f32; pos_in.len() * q_dim];
+                varlen_gqa_attention(
+                    q_in,
+                    k_in,
+                    v_in,
+                    pos_in,
+                    ranges_in,
+                    None,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    None,
+                    1.0 / (head_dim as f32).sqrt(),
+                    true,
+                    &mut scratch,
+                    &mut out,
+                );
+                out
+            })
+        };
+
+        let out_t1 = run_on_threads(1, &q, &k, &v, &pos_both, &ranges_both);
+        let out_t4 = run_on_threads(4, &q, &k, &v, &pos_both, &ranges_both);
+        let out_t16 = run_on_threads(16, &q, &k, &v, &pos_both, &ranges_both);
+        assert_eq!(out_t1, out_t4);
+        assert_eq!(out_t1, out_t16);
+
+        let solo_a = run_on_threads(
+            8,
+            &q[..len_a * q_dim],
+            &k[..len_a * kv_dim],
+            &v[..len_a * kv_dim],
+            &pos_both[..len_a],
+            &[(0, len_a)],
+        );
+        let solo_b = run_on_threads(
+            8,
+            &q[len_a * q_dim..],
+            &k[len_a * kv_dim..],
+            &v[len_a * kv_dim..],
+            &pos_both[len_a..],
+            &[(0, len_b)],
+        );
+        assert_eq!(&out_t1[..len_a * q_dim], solo_a.as_slice());
+        assert_eq!(&out_t1[len_a * q_dim..], solo_b.as_slice());
     }
 }

@@ -437,8 +437,168 @@ def main() -> int:
                 and prom.get("picurate_cpu_images_downscaled_total", 0) == 4.0
                 and prom.get("picurate_cpu_audios_preprocessed_total", 0) == 1.0
                 and prom.get("picurate_cpu_decode_buffer_bytes", -1) == 0.0
-                and prom.get("picurate_cpu_queued_bytes", -1) == 0.0,
-                f">6.7 MiB BMP succeeded; /metrics downscaled_total=4, audios_preprocessed_total=1, decode_bytes=0, queued_bytes=0",
+                and prom.get("picurate_cpu_queued_bytes", -1) == 0.0
+                and prom.get("picurate_cpu_ingress_bytes", -1) == 0.0,
+                f">6.7 MiB BMP succeeded; /metrics downscaled_total=4, audios_preprocessed_total=1, decode/queued/ingress_bytes=0",
+            )
+
+            # 1e. Multi-sub-batch split & concurrent interleave bitwise parity (`SS-07`)
+            # - 13 EmbeddingGemma 2 texts (> max_batch_size=8 -> 2 sub-batches)
+            # - 5 SigLIP2 images (> heavy_media_chunk_cap=2 -> 3 sub-batches)
+            # - 1 EmbeddingGemma 2 multimodal sample with 4 images (> chunk_cap=2 -> LargeGemmaSampleState stepper)
+            split_texts = [f"document passage number {i} about image curation and deduplication" for i in range(13)]
+            solo_text_rows = []
+            for t_item in split_texts:
+                st_s, hdr_s, body_s = _request_json(
+                    tcp_ep,
+                    "POST",
+                    "/v1/embeddings",
+                    {
+                        "model": "embeddinggemma-2",
+                        "input": [t_item],
+                        "normalize": False,
+                        "encoding_format": "base64",
+                    },
+                )
+                assert st_s == 200
+                solo_text_rows.append(_decode_b64_embeddings(body_s, 768)[0])
+            solo_texts_mat = np.stack(solo_text_rows, axis=0)
+
+            five_imgs = [_make_test_image(240 + i * 16, 200 + i * 12, "PNG", seed=100 + i) for i in range(5)]
+            solo_img_rows = []
+            for raw_im in five_imgs:
+                st_s, _, body_s = _request_json(
+                    tcp_ep,
+                    "POST",
+                    "/v1/embeddings",
+                    {
+                        "model": "siglip2-so400m-patch16-naflex",
+                        "input": [[{"type": "image_url", "image_url": _data_url(raw_im, "image/png")}]],
+                        "normalize": False,
+                        "encoding_format": "base64",
+                    },
+                )
+                assert st_s == 200
+                solo_img_rows.append(_decode_b64_embeddings(body_s, 1152)[0])
+            solo_imgs_mat = np.stack(solo_img_rows, axis=0)
+
+            stepper_parts = [{"type": "text", "text": "compare four frames:"}] + [
+                {"type": "image_url", "image_url": _data_url(raw_im, "image/png")} for raw_im in five_imgs[:4]
+            ]
+            # CLI reference for 4-image multimodal sample (runs unsplit in CLI vs stepper on server)
+            stepper_img_paths = []
+            for idx_im, raw_im in enumerate(five_imgs[:4]):
+                p = tmp / f"step_{idx_im}.png"
+                p.write_bytes(raw_im)
+                stepper_img_paths.append(str(p))
+            cli_stepper = _cli_encode(
+                args.binary,
+                args.gemma_dir,
+                [
+                    {
+                        "text": "compare four frames:<|image|><|image|><|image|><|image|>",
+                        "images": stepper_img_paths,
+                        "max_soft_tokens": 70,
+                    }
+                ],
+                tmp,
+                "gem_stepper",
+                isa=args.isa,
+            ).reshape(1, 768)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                f_txt = pool.submit(
+                    _request_json,
+                    tcp_ep,
+                    "POST",
+                    "/v1/embeddings",
+                    {
+                        "model": "embeddinggemma-2",
+                        "input": split_texts,
+                        "normalize": False,
+                        "encoding_format": "base64",
+                    },
+                )
+                f_img = pool.submit(
+                    _request_json,
+                    tcp_ep,
+                    "POST",
+                    "/v1/embeddings",
+                    {
+                        "model": "siglip2-so400m-patch16-naflex",
+                        "input": [[{"type": "image_url", "image_url": _data_url(im, "image/png")}] for im in five_imgs],
+                        "normalize": False,
+                        "encoding_format": "base64",
+                    },
+                )
+                f_step = pool.submit(
+                    _request_json,
+                    tcp_ep,
+                    "POST",
+                    "/v1/embeddings",
+                    {
+                        "model": "embeddinggemma-2",
+                        "input": [stepper_parts],
+                        "max_soft_tokens": 70,
+                        "normalize": False,
+                        "encoding_format": "base64",
+                    },
+                )
+                st_t, hdr_t, body_t = f_txt.result()
+                st_i, _, body_i = f_img.result()
+                st_st, _, body_st = f_step.result()
+
+            split_txt_mat = _decode_b64_embeddings(body_t, 768)
+            split_img_mat = _decode_b64_embeddings(body_i, 1152)
+            stepper_mat = _decode_b64_embeddings(body_st, 768)
+            check(
+                st_t == 200
+                and st_i == 200
+                and st_st == 200
+                and split_txt_mat.tobytes() == solo_texts_mat.tobytes()
+                and split_img_mat.tobytes() == solo_imgs_mat.tobytes()
+                and np.allclose(stepper_mat, cli_stepper, atol=1e-5)
+                and "decode;dur=" in hdr_t.get("server-timing", ""),
+                "Multi-sub-batch text (13), image (5), and 4-image stepper outputs match solo/CLI under concurrency",
+            )
+
+            # 1f. Stage-0 per-frame ingress accounting (`SH-01`) & mid-upload disconnect (`SH-07`)
+            st_m0, _, raw_m0 = _request(tcp_ep, "GET", "/metrics")
+            prom0 = _parse_prometheus(raw_m0.decode("utf-8"))
+            bad_before = prom0.get('picurate_cpu_requests_total{status="bad_request"}', 0.0)
+            canc_before = prom0.get('picurate_cpu_requests_total{status="cancelled"}', 0.0)
+
+            stallers = []
+            try:
+                for _ in range(6):
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                    s.sendall(
+                        b"POST /v1/embeddings HTTP/1.1\r\n"
+                        b"Host: localhost\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 209715200\r\n\r\n{"
+                    )
+                    stallers.append(s)
+                t0 = time.monotonic()
+                st_fast, _, _ = _request_json(
+                    tcp_ep,
+                    "POST",
+                    "/v1/embeddings",
+                    {"model": "embeddinggemma-2", "input": ["hello while 6 stallers hold headers"]},
+                    timeout=5.0,
+                )
+                fast_dt = time.monotonic() - t0
+            finally:
+                for s in stallers:
+                    s.close()
+            time.sleep(0.1)
+            _, _, raw_m1 = _request(tcp_ep, "GET", "/metrics")
+            prom1 = _parse_prometheus(raw_m1.decode("utf-8"))
+            bad_after = prom1.get('picurate_cpu_requests_total{status="bad_request"}', 0.0)
+            canc_after = prom1.get('picurate_cpu_requests_total{status="cancelled"}', 0.0)
+            check(
+                st_fast == 200 and fast_dt < 3.0 and bad_after == bad_before and (canc_after - canc_before) == 6.0,
+                f"6 stalled 200 MiB header uploads did not block fast query ({fast_dt:.2f}s) and closed as 499 cancelled (+{canc_after - canc_before:.0f}, bad_request +0)",
             )
         finally:
             srv.send_signal(signal.SIGTERM)

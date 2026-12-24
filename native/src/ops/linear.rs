@@ -4,68 +4,85 @@
 //! `(row_bands x n_chunks)` panel partitioning so short queries (`rows < 12`) also parallelize
 //! across output N-panels instead of falling back to single-threaded execution.
 
+use crate::arena::{ArenaPool, active_or_fallback_pool};
 use crate::model_dir::{Int8LinearWeight, LinearWeight};
 use crate::simd::float::FloatIsa;
 use crate::simd::int8::Int8Isa;
 use crate::{dispatch_float_isa, dispatch_int8_isa};
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
-thread_local! {
-    static FP32_ACT_WORKSPACE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-    static QUANT_WORKSPACE: RefCell<QuantWorkspace> = RefCell::new(QuantWorkspace::default());
+struct Fp32WorkspaceGuard {
+    buf: Vec<f32>,
+    owner: Arc<Mutex<ArenaPool>>,
 }
-
-struct Fp32WorkspaceGuard(Vec<f32>);
 
 impl Fp32WorkspaceGuard {
     fn take() -> Self {
-        let buf = FP32_ACT_WORKSPACE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        Self(buf)
+        let owner = active_or_fallback_pool();
+        let buf = owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_fp32_workspace();
+        Self { buf, owner }
     }
 }
 
 impl Drop for Fp32WorkspaceGuard {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.0);
-        FP32_ACT_WORKSPACE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if buf.capacity() > slot.capacity() {
-                *slot = buf;
-            }
-        });
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() > 0 {
+            self.owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put_fp32_workspace(buf);
+        }
     }
 }
 
-struct QuantWorkspaceGuard(QuantWorkspace);
+struct QuantWorkspaceGuard {
+    ws: QuantWorkspace,
+    owner: Arc<Mutex<ArenaPool>>,
+}
 
 impl QuantWorkspaceGuard {
     fn take() -> Self {
-        let ws = QUANT_WORKSPACE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        Self(ws)
+        let owner = active_or_fallback_pool();
+        let ws = owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_quant_workspace();
+        Self { ws, owner }
     }
 }
 
 impl Drop for QuantWorkspaceGuard {
     fn drop(&mut self) {
-        let ws = std::mem::take(&mut self.0);
-        QUANT_WORKSPACE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if ws.q_x.capacity() > slot.q_x.capacity() {
-                *slot = ws;
-            }
-        });
+        let ws = std::mem::take(&mut self.ws);
+        if ws.capacity_bytes() > 0 {
+            self.owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put_quant_workspace(ws);
+        }
     }
 }
 
 #[derive(Default)]
-struct QuantWorkspace {
+pub(crate) struct QuantWorkspace {
     q_x: Vec<u8>,
     abs_x: Vec<u8>,
     scale_a: Vec<f32>,
 }
 
 impl QuantWorkspace {
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.q_x
+            .capacity()
+            .saturating_add(self.abs_x.capacity())
+            .saturating_add(self.scale_a.capacity().saturating_mul(size_of::<f32>()))
+    }
+
     fn resize(&mut self, rows: usize, mr: usize, in_dim: usize) {
         let padded_rows = rows.div_ceil(mr) * mr;
         let q_len = padded_rows * in_dim;
@@ -229,7 +246,7 @@ fn run_fp32_parts<I: FloatIsa>(isa: I, x: &[f32], rows: usize, in_dim: usize, sp
     );
 
     let mut packed_guard = Fp32WorkspaceGuard::take();
-    let packed_act = &mut packed_guard.0;
+    let packed_act = &mut packed_guard.buf;
     let group_stride = in_dim * MR;
     packed_act.resize(groups * group_stride, 0.0);
     let packed_slice: &mut [f32] = packed_act;
@@ -343,7 +360,7 @@ fn run_int8_parts<I: Int8Isa>(
         select_2d_grid(rows, mr, in_dim, total_panels, total_out, threads, 1);
 
     let mut ws_guard = QuantWorkspaceGuard::take();
-    let ws = &mut ws_guard.0;
+    let ws = &mut ws_guard.ws;
     ws.resize(rows, mr, in_dim);
     let qx_ptr = ws.q_x.as_ptr() as usize;
     let ax_ptr = ws.abs_x.as_ptr() as usize;

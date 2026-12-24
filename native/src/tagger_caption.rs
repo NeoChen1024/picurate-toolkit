@@ -67,6 +67,24 @@ const SOFTWARE_MEDIUM_TAGS: [&str; 9] = [
     "paint_chat_(medium)",
 ];
 
+fn sanitize_caption_err_val(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in raw.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptionStyle {
     Anima,
@@ -79,7 +97,8 @@ impl CaptionStyle {
             "anima" => Ok(Self::Anima),
             "sdxl" => Ok(Self::Sdxl),
             other => Err(format!(
-                "unknown style {other:?}; expected \"anima\" or \"sdxl\""
+                "unknown style {:?}; expected \"anima\" or \"sdxl\"",
+                sanitize_caption_err_val(other, 64)
             )),
         }
     }
@@ -113,7 +132,8 @@ impl MetaMode {
             "all" => Ok(Self::All),
             "none" => Ok(Self::None),
             other => Err(format!(
-                "unknown meta mode {other:?}; expected \"filtered\", \"all\", or \"none\""
+                "unknown meta mode {:?}; expected \"filtered\", \"all\", or \"none\"",
+                sanitize_caption_err_val(other, 64)
             )),
         }
     }
@@ -133,7 +153,8 @@ impl ResolutionMode {
             "predicted" => Ok(Self::Predicted),
             "none" => Ok(Self::None),
             other => Err(format!(
-                "unknown resolution mode {other:?}; expected \"size\", \"predicted\", or \"none\""
+                "unknown resolution mode {:?}; expected \"size\", \"predicted\", or \"none\"",
+                sanitize_caption_err_val(other, 64)
             )),
         }
     }
@@ -303,7 +324,8 @@ pub fn parse_replacements(text: &str) -> std::result::Result<HashMap<String, Str
         if parts.len() != 2 {
             let pretty = pair.replace("\0c", ",").replace("\0s", ";");
             return Err(format!(
-                "tag replacement must be 'source,target': {pretty:?}"
+                "tag replacement must be 'source,target': {:?}",
+                sanitize_caption_err_val(&pretty, 64)
             ));
         }
         let src = normalize(&parts[0].replace("\0c", ",").replace("\0s", ";"));

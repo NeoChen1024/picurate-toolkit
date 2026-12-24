@@ -267,7 +267,20 @@ def rollback(project_dir: str, op: int) -> None:
         raise click.ClickException(str(e)) from e
     for item, field in skipped:
         if field == "trashed":
-            click.echo(f"Cannot move back (gone from the trash, or its place is taken): {project.trash_path(item)}", err=True)
+            source_id = project.items[item]["source_id"]
+            if not project._is_source_mounted(source_id):
+                click.echo(
+                    f"Cannot move back (source folder is unavailable or unmounted: {project.sources[source_id]}): "
+                    f"{project.trash_path(item)}",
+                    err=True,
+                )
+            elif not project.trash_path(item).exists():
+                click.echo(f"Cannot move back (gone from the trash): {project.trash_path(item)}", err=True)
+            else:
+                click.echo(
+                    f"Cannot move back (its place in the source folder is taken): {project.original_path(item)}",
+                    err=True,
+                )
         else:
             click.echo(f"Changed since, left alone: {project.items[item]['path']} {field}", err=True)
     click.echo(

@@ -10,15 +10,18 @@ use crate::arena::ArenaPool;
 use crate::error::{Error, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
     static ACTIVE_GROUP_THREADS: Cell<usize> = const { Cell::new(0) };
-    static ACTIVE_GROUP_ID: Cell<Option<usize>> = const { Cell::new(None) };
+    static ACTIVE_GROUP_UID: Cell<Option<usize>> = const { Cell::new(None) };
     static ACTIVE_ARENA_POOL: RefCell<Option<Arc<Mutex<ArenaPool>>>> = const { RefCell::new(None) };
+    static ACTIVE_CANCEL_SLOT: RefCell<Option<Arc<Mutex<Option<Arc<AtomicBool>>>>>> = const { RefCell::new(None) };
 }
 
 static GROUPS: OnceLock<Vec<Arc<WorkerGroup>>> = OnceLock::new();
+static NEXT_GROUP_UID: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Debug, Clone)]
 pub struct PhysicalCore {
@@ -30,11 +33,13 @@ pub struct PhysicalCore {
 
 pub struct WorkerGroup {
     id: usize,
+    uid: usize,
     numa_node: u32,
     l3_domain: Option<u32>,
     num_threads: usize,
     exec_lock: Mutex<()>,
     arena_pool: Arc<Mutex<ArenaPool>>,
+    cancel_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pool: rayon::ThreadPool,
 }
 
@@ -59,27 +64,86 @@ impl WorkerGroup {
     ///
     /// Top-level callers from outside this group are serialized so concurrent threads sharing an
     /// engine handle never inject overlapping forwards into the same Rayon pool; nested calls from
-    /// inside this group run directly without re-locking.
-    ///
-    /// Calling `ModelDir::load_ram` inside `group.install(|| ...)` guarantees that Linux
-    /// first-touch page faults (`MADV_HUGEPAGE` + `MADV_POPULATE_WRITE`) allocate physical 2 MiB
-    /// Transparent Huge Pages on `self.numa_node`.
+    /// inside this specific group (`uid`) run directly without re-locking. If the caller is a
+    /// worker thread of a *different* Rayon pool, the call hops across a non-Rayon scoped thread
+    /// so waiting on `self.pool` never re-enters the caller pool's work-stealing loop while
+    /// holding `exec_lock` (`RC-04`).
     pub fn install<F, R>(&self, f: F) -> R
     where
         F: FnOnce() -> R + Send,
         R: Send,
     {
         let _ = &self.arena_pool;
-        if ACTIVE_GROUP_ID.with(Cell::get) == Some(self.id) {
+        if ACTIVE_GROUP_UID.with(Cell::get) == Some(self.uid) {
             return self.pool.install(f);
         }
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.run_locked(f)
+    }
+
+    /// Execute `f` inside this worker group while installing a cooperative cancellation flag that
+    /// model layer loops test via [`check_aborted`] (`SS-02`).
+    pub fn install_cancellable<F, R>(&self, cancel_flag: Arc<AtomicBool>, f: F) -> R
+    where
+        F: FnOnce() -> R + Send,
+        R: Send,
+    {
+        struct CancelGuard<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
+        impl Drop for CancelGuard<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        if ACTIVE_GROUP_UID.with(Cell::get) == Some(self.uid) {
+            return self.pool.install(f);
+        }
+        let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel_flag);
+        let _cancel_guard = CancelGuard(&self.cancel_slot);
+        self.run_locked(f)
+    }
+
+    fn run_locked<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R + Send,
+        R: Send,
+    {
+        if rayon::current_thread_index().is_some() {
+            return std::thread::scope(|s| {
+                let handle = s.spawn(|| self.pool.install(f));
+                match handle.join() {
+                    Ok(val) => val,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            });
+        }
         self.pool.install(f)
     }
 }
 
 pub(crate) fn current_arena_pool() -> Option<Arc<Mutex<ArenaPool>>> {
     ACTIVE_ARENA_POOL.with(|cell| cell.borrow().as_ref().map(Arc::clone))
+}
+
+/// Return `Err(Error::cancelled)` if the active `WorkerGroup` job has been marked abandoned (`SS-02`).
+#[inline]
+pub fn check_aborted() -> Result<()> {
+    let aborted = ACTIVE_CANCEL_SLOT.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(slot) = borrow.as_ref() else {
+            return false;
+        };
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    });
+    if aborted {
+        Err(Error::cancelled("inference cancelled"))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -448,20 +512,26 @@ fn build_one_group(
     assigned_cores: Vec<PhysicalCore>,
     num_threads: usize,
 ) -> Result<Arc<WorkerGroup>> {
+    let uid = NEXT_GROUP_UID.fetch_add(1, Ordering::Relaxed);
     let count = num_threads.max(1);
     let numa_node = assigned_cores.first().map_or(0, |c| c.numa_node);
     let first_l3 = assigned_cores.first().map(|c| c.l3_domain);
     let same_l3 = first_l3.filter(|&d| assigned_cores.iter().all(|c| c.l3_domain == d));
     let arena_pool = Arc::new(Mutex::new(ArenaPool::default()));
+    let cancel_slot = Arc::new(Mutex::new(None));
     let worker_arena = Arc::clone(&arena_pool);
+    let worker_cancel = Arc::clone(&cancel_slot);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(count)
         .thread_name(move |index| format!("picurate-g{id}-w{index}"))
         .start_handler(move |index| {
             ACTIVE_GROUP_THREADS.with(|cell| cell.set(count));
-            ACTIVE_GROUP_ID.with(|cell| cell.set(Some(id)));
+            ACTIVE_GROUP_UID.with(|cell| cell.set(Some(uid)));
             ACTIVE_ARENA_POOL.with(|cell| {
                 *cell.borrow_mut() = Some(Arc::clone(&worker_arena));
+            });
+            ACTIVE_CANCEL_SLOT.with(|cell| {
+                *cell.borrow_mut() = Some(Arc::clone(&worker_cancel));
             });
             if !assigned_cores.is_empty() {
                 let core = &assigned_cores[index % assigned_cores.len()];
@@ -472,11 +542,13 @@ fn build_one_group(
         .map_err(|error| Error::new(format!("build worker group {id}: {error}")))?;
     Ok(Arc::new(WorkerGroup {
         id,
+        uid,
         numa_node,
         l3_domain: same_l3,
         num_threads: count,
         exec_lock: Mutex::new(()),
         arena_pool,
+        cancel_slot,
         pool,
     }))
 }
@@ -595,5 +667,72 @@ where
     match GROUPS.get().and_then(|g| g.first()) {
         Some(wg) => wg.install(f),
         None => f(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayon::prelude::*;
+
+    #[test]
+    fn foreign_rayon_pool_and_cross_group_install_do_not_deadlock() {
+        let groups_a = build_worker_groups(2, 1).unwrap();
+        let groups_b = build_worker_groups(2, 1).unwrap();
+        assert_eq!(groups_a[0].id(), 0);
+        assert_eq!(groups_b[0].id(), 0);
+        assert_ne!(groups_a[0].uid, groups_b[0].uid);
+
+        let foreign = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let target = Arc::clone(&groups_a[0]);
+        let sum: usize = foreign.install(|| {
+            (0..32usize)
+                .into_par_iter()
+                .map(|i| {
+                    let local_arr = [i, i + 1, i + 2, i + 3];
+                    target.install(|| local_arr.par_iter().copied().sum::<usize>())
+                })
+                .sum()
+        });
+        assert_eq!(sum, (0..32usize).map(|i| 4 * i + 6).sum::<usize>());
+
+        // Group A workers calling Group B (`id == 0` on both, distinct `uid`!).
+        let target_b = Arc::clone(&groups_b[0]);
+        let cross_sum: usize = groups_a[0].install(|| {
+            (0..32usize)
+                .into_par_iter()
+                .map(|i| {
+                    target_b.install(|| (0..8usize).into_par_iter().map(|k| i + k).sum::<usize>())
+                })
+                .sum()
+        });
+        assert_eq!(
+            cross_sum,
+            (0..32usize)
+                .map(|i| (0..8usize).map(|k| i + k).sum::<usize>())
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn cancellable_install_trips_check_aborted_and_clears_afterward() {
+        let groups = build_worker_groups(2, 1).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let ok_res = groups[0].install_cancellable(Arc::clone(&flag), || check_aborted());
+        assert!(ok_res.is_ok());
+
+        flag.store(true, Ordering::Release);
+        let err_res = groups[0].install_cancellable(Arc::clone(&flag), || check_aborted());
+        assert_eq!(
+            err_res.unwrap_err().kind(),
+            crate::error::ErrorKind::Cancelled
+        );
+
+        // Subsequent plain `install` must not inherit the old cancelled flag.
+        let after_res = groups[0].install(|| check_aborted());
+        assert!(after_res.is_ok());
     }
 }

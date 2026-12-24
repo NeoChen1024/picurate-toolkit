@@ -8,6 +8,7 @@ tearing it.
 from __future__ import annotations
 
 import logging
+import sys
 
 import tqdm
 
@@ -15,7 +16,7 @@ import tqdm
 class TqdmHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            tqdm.tqdm.write(self.format(record))
+            tqdm.tqdm.write(self.format(record), file=sys.stderr)
         except Exception:  # pragma: no cover - logging must never raise
             self.handleError(record)
 
