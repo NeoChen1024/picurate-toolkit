@@ -133,7 +133,13 @@ struct Int8Spec {
     out_ptr: usize,
 }
 
+/// Smallest task of a GEMM, in multiply-adds.
+const MIN_TASK_WORK: usize = 1 << 20;
+
 /// Choose a balanced `(row_bands, n_chunks)` 2D task grid over `groups` M-blocks and `total_panels` N-panels.
+///
+/// The grid has about `runtime::task_slots()` tasks, and fewer if the tasks would be smaller than
+/// `MIN_TASK_WORK`. It has at least one task for each thread.
 fn select_2d_grid(
     rows: usize,
     mr: usize,
@@ -147,22 +153,24 @@ fn select_2d_grid(
     if threads <= 1 || total_panels == 0 || rows == 0 || work < 524_288 {
         return (false, 1, 1);
     }
+    let slots = (work / MIN_TASK_WORK).clamp(threads, crate::runtime::task_slots().max(threads));
     let groups = rows.div_ceil(mr).max(1);
     let max_rows_band = (768 * 1024 / (in_dim.max(1) * elem_bytes)).max(mr * 2);
     let cache_bands = rows.div_ceil(max_rows_band).clamp(1, groups);
     let r_min = cache_bands;
-    let r_max = groups.min(cache_bands.max(threads * 4));
-    let c_max = total_panels.min(threads * 2).max(1);
+    let r_max = groups.min(cache_bands.max(slots * 4));
+    let c_max = total_panels.min(slots * 2).max(1);
     let mut best: Option<(f64, u64, usize, usize)> = None;
+    // A grid has `tasks_min..=tasks_max` tasks. The column range of each `r` follows from that,
+    // so the search does not visit the grids outside the range.
+    let tasks_min = slots.min(groups * total_panels);
+    let tasks_max = slots * 8;
     for r in r_min..=r_max {
-        for c in 1..=c_max {
+        for c in tasks_min.div_ceil(r).max(1)..=c_max.min(tasks_max / r) {
             let tasks = r * c;
-            if tasks < threads.min(groups * total_panels) || tasks > threads * 8 {
-                continue;
-            }
-            let waves = tasks.div_ceil(threads);
+            let waves = tasks.div_ceil(slots);
             let traffic = (c as u64) * (rows as u64) + (r as u64) * (total_out as u64);
-            let efficiency = ((waves * threads) as f64 / tasks as f64).max(1.0);
+            let efficiency = ((waves * slots) as f64 / tasks as f64).max(1.0);
             let score = traffic as f64 * efficiency;
             if best.is_none_or(|cur| {
                 score < cur.0 - 1e-9 || ((score - cur.0).abs() <= 1e-9 && traffic < cur.1)
@@ -173,8 +181,8 @@ fn select_2d_grid(
     }
     let (r, c) = best.map_or(
         (
-            groups.min(threads),
-            (threads / groups.max(1)).clamp(1, total_panels),
+            groups.min(slots),
+            (slots / groups.max(1)).clamp(1, total_panels),
         ),
         |(_, _, r, c)| (r, c),
     );
@@ -255,6 +263,7 @@ fn run_fp32_parts<I: FloatIsa>(isa: I, x: &[f32], rows: usize, in_dim: usize, sp
             packed_slice
                 .par_chunks_mut(group_stride)
                 .enumerate()
+                .with_max_len(crate::runtime::task_rows(groups, group_stride))
                 .for_each(|(g, dst_g)| pack_fp32_activation_group(x, rows, in_dim, g, dst_g));
         });
     } else {
@@ -314,22 +323,25 @@ fn run_fp32_parts<I: FloatIsa>(isa: I, x: &[f32], rows: usize, in_dim: usize, sp
     if parallel {
         let task_count = row_bands * n_chunks;
         crate::runtime::install(|| {
-            (0..task_count).into_par_iter().for_each(|task| {
-                let band = task / n_chunks;
-                let nc = task % n_chunks;
-                let g0 = band * groups / row_bands;
-                let g1 = (band + 1) * groups / row_bands;
-                if g0 >= g1 {
-                    return;
-                }
-                let start_row = g0 * MR;
-                let end_row = (g1 * MR).min(rows);
-                let p0 = nc * total_panels / n_chunks;
-                let p1 = (nc + 1) * total_panels / n_chunks;
-                if p0 < p1 {
-                    exec_tile(start_row, end_row, p0, p1);
-                }
-            });
+            (0..task_count)
+                .into_par_iter()
+                .with_max_len(1)
+                .for_each(|task| {
+                    let band = task / n_chunks;
+                    let nc = task % n_chunks;
+                    let g0 = band * groups / row_bands;
+                    let g1 = (band + 1) * groups / row_bands;
+                    if g0 >= g1 {
+                        return;
+                    }
+                    let start_row = g0 * MR;
+                    let end_row = (g1 * MR).min(rows);
+                    let p0 = nc * total_panels / n_chunks;
+                    let p1 = (nc + 1) * total_panels / n_chunks;
+                    if p0 < p1 {
+                        exec_tile(start_row, end_row, p0, p1);
+                    }
+                });
         });
     } else {
         exec_tile(0, rows, 0, total_panels);
@@ -408,9 +420,9 @@ fn run_int8_parts<I: Int8Isa>(
             {
                 let _qp = crate::profile::scope(crate::profile::Phase::Quantization);
                 if rows * in_dim >= 16_384 && groups >= 2 {
-                    let q_band = groups.div_ceil(threads).max(1);
+                    let q_band = crate::runtime::task_rows(groups, mr * in_dim);
                     let q_tasks = groups.div_ceil(q_band);
-                    (0..q_tasks).into_par_iter().for_each(|t| {
+                    (0..q_tasks).into_par_iter().with_max_len(1).for_each(|t| {
                         let g0 = t * q_band;
                         let g1 = ((t + 1) * q_band).min(groups);
                         if g0 < g1 {
@@ -444,22 +456,25 @@ fn run_int8_parts<I: Int8Isa>(
                 }
             }
             let task_count = row_bands * n_chunks;
-            (0..task_count).into_par_iter().for_each(|task| {
-                let band = task / n_chunks;
-                let nc = task % n_chunks;
-                let g0 = band * groups / row_bands;
-                let g1 = (band + 1) * groups / row_bands;
-                if g0 >= g1 {
-                    return;
-                }
-                let start_row = g0 * mr;
-                let end_row = (g1 * mr).min(rows);
-                let p0 = nc * total_panels / n_chunks;
-                let p1 = (nc + 1) * total_panels / n_chunks;
-                if p0 < p1 {
-                    exec_tile(start_row, end_row, p0, p1);
-                }
-            });
+            (0..task_count)
+                .into_par_iter()
+                .with_max_len(1)
+                .for_each(|task| {
+                    let band = task / n_chunks;
+                    let nc = task % n_chunks;
+                    let g0 = band * groups / row_bands;
+                    let g1 = (band + 1) * groups / row_bands;
+                    if g0 >= g1 {
+                        return;
+                    }
+                    let start_row = g0 * mr;
+                    let end_row = (g1 * mr).min(rows);
+                    let p0 = nc * total_panels / n_chunks;
+                    let p1 = (nc + 1) * total_panels / n_chunks;
+                    if p0 < p1 {
+                        exec_tile(start_row, end_row, p0, p1);
+                    }
+                });
         });
     } else {
         {
@@ -650,14 +665,22 @@ mod tests {
         (9, 1152, 32),
     ];
 
-    /// The linear layer must give the same bits on every tier, in FP32 and in INT8.
-    #[test]
-    fn linear_gives_the_same_bits_on_every_tier() {
-        let mut golden = crate::simd::TierGolden::new();
-        let mut fp32_bits = Vec::new();
-        let mut int8_bits = Vec::new();
-        for (case, &(rows, in_dim, out_dim)) in SHAPES.iter().enumerate() {
-            let seed = 100 * case as u32;
+    /// Inputs and weights of one linear layer, in FP32 and in INT8.
+    struct Case {
+        rows: usize,
+        in_dim: usize,
+        out_dim: usize,
+        x: Vec<f32>,
+        bias: Vec<f32>,
+        fp32_weight: Vec<f32>,
+        packed: Vec<i8>,
+        colsums: Vec<f32>,
+        scales: Vec<f32>,
+        smooth: Vec<f32>,
+    }
+
+    impl Case {
+        fn new(seed: u32, rows: usize, in_dim: usize, out_dim: usize) -> Self {
             let mut x = floats(rows * in_dim, seed + 1, 3.0);
             if rows > 2 {
                 // A token of zeros has the activation scale 0.
@@ -684,60 +707,132 @@ mod tests {
                 .iter()
                 .map(|v| v + 1.2)
                 .collect();
+            Self {
+                rows,
+                in_dim,
+                out_dim,
+                x,
+                bias,
+                fp32_weight,
+                packed,
+                colsums,
+                scales,
+                smooth,
+            }
+        }
 
+        fn bias(&self, with_extras: bool) -> Option<&[f32]> {
+            with_extras.then_some(self.bias.as_slice())
+        }
+
+        fn int8_weight(&self, with_extras: bool) -> LinearWeight<'_> {
+            LinearWeight::Int8Packed(Int8LinearWeight {
+                packed: &self.packed,
+                scales: &self.scales,
+                colsums: &self.colsums,
+                smooth_inv: with_extras.then_some(self.smooth.as_slice()),
+                out_dim: self.out_dim,
+                in_dim: self.in_dim,
+            })
+        }
+
+        fn fp32(&self, with_extras: bool) -> Vec<f32> {
+            let mut out = vec![0.0f32; self.rows * self.out_dim];
+            let weight = LinearWeight::Fp32Packed(&self.fp32_weight);
+            linear(
+                &self.x,
+                self.rows,
+                self.in_dim,
+                self.out_dim,
+                weight,
+                self.bias(with_extras),
+                &mut out,
+            );
+            out
+        }
+
+        fn int8(&self, with_extras: bool) -> Vec<f32> {
+            let mut out = vec![0.0f32; self.rows * self.out_dim];
+            linear(
+                &self.x,
+                self.rows,
+                self.in_dim,
+                self.out_dim,
+                self.int8_weight(with_extras),
+                self.bias(with_extras),
+                &mut out,
+            );
+            out
+        }
+
+        /// Three projections of one input, as the Q/K/V projections of a layer.
+        fn int8_fused(&self, with_extras: bool) -> Vec<f32> {
+            let mut outs = vec![vec![0.0f32; self.rows * self.out_dim]; 3];
+            let mut parts: Vec<LinearPart<'_>> = outs
+                .iter_mut()
+                .map(|out| LinearPart {
+                    out_dim: self.out_dim,
+                    weight: self.int8_weight(with_extras),
+                    bias: self.bias(with_extras),
+                    out,
+                })
+                .collect();
+            linear_fused(&self.x, self.rows, self.in_dim, &mut parts);
+            outs.concat()
+        }
+    }
+
+    /// The linear layer must give the same bits on every tier, in FP32 and in INT8.
+    #[test]
+    fn linear_gives_the_same_bits_on_every_tier() {
+        let mut golden = crate::simd::TierGolden::new();
+        let mut fp32_bits = Vec::new();
+        let mut int8_bits = Vec::new();
+        for (index, &(rows, in_dim, out_dim)) in SHAPES.iter().enumerate() {
+            let case = Case::new(100 * index as u32, rows, in_dim, out_dim);
             for with_extras in [false, true] {
-                let bias = with_extras.then_some(bias.as_slice());
                 fp32_bits.extend(crate::simd::same_bits_on_host_tiers(
                     &format!(
                         "linear FP32 rows={rows} in={in_dim} out={out_dim} bias={with_extras}"
                     ),
-                    || {
-                        let mut out = vec![0.0f32; rows * out_dim];
-                        let weight = LinearWeight::Fp32Packed(&fp32_weight);
-                        linear(&x, rows, in_dim, out_dim, weight, bias, &mut out);
-                        out
-                    },
+                    || case.fp32(with_extras),
                 ));
-                let int8_weight = LinearWeight::Int8Packed(Int8LinearWeight {
-                    packed: &packed,
-                    scales: &scales,
-                    colsums: &colsums,
-                    smooth_inv: with_extras.then_some(smooth.as_slice()),
-                    out_dim,
-                    in_dim,
-                });
                 int8_bits.extend(crate::simd::same_bits_on_host_tiers(
                     &format!(
                         "linear INT8 rows={rows} in={in_dim} out={out_dim} bias={with_extras}"
                     ),
-                    || {
-                        let mut out = vec![0.0f32; rows * out_dim];
-                        linear(&x, rows, in_dim, out_dim, int8_weight, bias, &mut out);
-                        out
-                    },
+                    || case.int8(with_extras),
                 ));
-                // Three projections of one input, as the Q/K/V projections of a layer.
                 int8_bits.extend(crate::simd::same_bits_on_host_tiers(
                     &format!("fused linear INT8 rows={rows} in={in_dim} out={out_dim}"),
-                    || {
-                        let mut outs = vec![vec![0.0f32; rows * out_dim]; 3];
-                        let mut parts: Vec<LinearPart<'_>> = outs
-                            .iter_mut()
-                            .map(|out| LinearPart {
-                                out_dim,
-                                weight: int8_weight,
-                                bias,
-                                out,
-                            })
-                            .collect();
-                        linear_fused(&x, rows, in_dim, &mut parts);
-                        outs.concat()
-                    },
+                    || case.int8_fused(with_extras),
                 ));
             }
         }
         golden.record("linear FP32", &fp32_bits, 0x8a7e_df21_bd97_ecc1);
         golden.record("linear INT8", &int8_bits, 0x6f04_faf7_2eb3_044d);
         golden.finish();
+    }
+
+    /// The task grid of a linear layer must not change the result. This shape has a grid of more
+    /// tasks than threads, and its last row band and its last panel chunk are not full.
+    #[test]
+    fn linear_gives_the_same_bits_in_one_thread_and_in_a_group() {
+        let (rows, in_dim, out_dim) = (203, 772, 304);
+        let (parallel, row_bands, n_chunks) =
+            select_2d_grid(rows, 6, in_dim, out_dim / 16, out_dim, 4, 4);
+        assert!(parallel && row_bands * n_chunks > 4);
+        let case = Case::new(900, rows, in_dim, out_dim);
+        for with_extras in [false, true] {
+            crate::runtime::same_bits_in_one_thread_and_in_a_group("linear FP32", || {
+                case.fp32(with_extras)
+            });
+            crate::runtime::same_bits_in_one_thread_and_in_a_group("linear INT8", || {
+                case.int8(with_extras)
+            });
+            crate::runtime::same_bits_in_one_thread_and_in_a_group("fused linear INT8", || {
+                case.int8_fused(with_extras)
+            });
+        }
     }
 }

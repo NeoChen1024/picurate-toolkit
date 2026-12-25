@@ -397,6 +397,7 @@ impl Siglip2VisionModel {
                         .zip(stripe_max.par_iter_mut())
                         .zip(stripe_sum.par_iter_mut())
                         .enumerate()
+                        .with_max_len(1)
                         .for_each(run_stripe);
                 });
             } else {
@@ -428,6 +429,7 @@ impl Siglip2VisionModel {
                 pool_head_out
                     .par_chunks_mut(head_dim)
                     .enumerate()
+                    .with_max_len(1)
                     .for_each(|(task, dst)| {
                         let head = task / batch;
                         let b = task % batch;

@@ -321,6 +321,7 @@ fn run_causal_depthwise_conv1d(
         crate::runtime::install(|| {
             out.par_chunks_mut(hidden)
                 .enumerate()
+                .with_max_len(crate::runtime::task_rows(seq_len, hidden))
                 .for_each(|(t, row)| compute_row(t, row));
         });
     } else {
@@ -589,6 +590,7 @@ impl EmbeddingGemma2AudioModel {
             crate::runtime::install(|| {
                 buf0.par_chunks_mut(f1 * c0)
                     .enumerate()
+                    .with_max_len(crate::runtime::task_rows(t1, f1 * c0))
                     .for_each(|(ot, s)| compute_t1(ot, s));
             });
         } else {
@@ -639,6 +641,7 @@ impl EmbeddingGemma2AudioModel {
             crate::runtime::install(|| {
                 buf1.par_chunks_mut(f2 * c1)
                     .enumerate()
+                    .with_max_len(crate::runtime::task_rows(t2, f2 * c1))
                     .for_each(|(ot, s)| compute_t2(ot, s));
             });
         } else {
@@ -854,6 +857,7 @@ impl EmbeddingGemma2AudioModel {
                 attn_out
                     .par_chunks_mut(hidden)
                     .enumerate()
+                    .with_max_len(1)
                     .for_each(|(tok, row)| compute_token(tok, row));
             });
         } else {

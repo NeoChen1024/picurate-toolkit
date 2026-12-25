@@ -166,6 +166,7 @@ fn apply_axial_rope_interleaved(
             tensor
                 .par_chunks_exact_mut(hidden)
                 .enumerate()
+                .with_max_len(crate::runtime::task_rows(total_rows, hidden))
                 .for_each(|(idx, row)| run_row(idx, row));
         });
     } else {
@@ -302,6 +303,7 @@ pub fn patchify_tagger_u8_chw(
         crate::runtime::install(|| {
             out.par_chunks_exact_mut(img_patches * patch_dim)
                 .enumerate()
+                .with_max_len(1)
                 .for_each(run_image);
         });
     } else {
@@ -712,6 +714,7 @@ impl PixaiTaggerModel {
                 pooled
                     .par_chunks_exact_mut(head_dim)
                     .enumerate()
+                    .with_max_len(1)
                     .for_each(run_pool_head);
             });
         } else {

@@ -120,6 +120,7 @@ fn apply_rope(
             values
                 .par_chunks_mut(row_width)
                 .enumerate()
+                .with_max_len(crate::runtime::task_rows(positions.len(), row_width))
                 .for_each(|(token, tv)| apply_token(token, tv));
         });
     } else {

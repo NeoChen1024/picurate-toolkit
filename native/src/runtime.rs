@@ -5,6 +5,18 @@
 //!   and `libc::sched_setaffinity`.
 //! - Windows: `GetLogicalProcessorInformationEx` and `SetThreadGroupAffinity`.
 //! - Other platforms: portable `available_parallelism` fallback without external C libraries.
+//!
+//! The threads of a group are not equally fast. A hybrid CPU has two core types, an SMT sibling
+//! shares its core, and other processes take time from a core. A parallel region therefore makes
+//! more tasks than threads, so that a fast thread takes more tasks than a slow thread:
+//! - Code that divides work asks [`task_slots`] or [`task_rows`] for the task count, not
+//!   [`threads`].
+//! - Each parallel loop sets `with_max_len`. Rayon by default divides a loop into about one piece
+//!   for each thread, and a thread does not give away a part of its piece.
+//! - The job of a group starts on worker 0, which is bound to the first core. The cores of a
+//!   group are in order from fast to slow, so the serial parts of the job run on a fast core.
+//!
+//! The task count and the thread that runs a task do not change the results.
 
 use crate::arena::ArenaPool;
 use crate::error::{Error, Result};
@@ -23,12 +35,19 @@ thread_local! {
 static GROUPS: OnceLock<Vec<Arc<WorkerGroup>>> = OnceLock::new();
 static NEXT_GROUP_UID: AtomicUsize = AtomicUsize::new(1);
 
+/// Tasks that a parallel region makes for each thread of its group.
+const TASKS_PER_THREAD: usize = 8;
+/// Smallest task of a loop over rows, in elements.
+const MIN_TASK_ELEMS: usize = 8192;
+
 #[derive(Debug, Clone)]
 pub struct PhysicalCore {
     pub cpus: Vec<u32>,
     pub numa_node: u32,
     pub package: u32,
     pub l3_domain: u32,
+    /// Speed class of the core type: `0` is the fastest type of the host.
+    pub speed_rank: u32,
 }
 
 pub struct WorkerGroup {
@@ -122,14 +141,41 @@ impl WorkerGroup {
     {
         if rayon::current_thread_index().is_some() {
             return std::thread::scope(|s| {
-                let handle = s.spawn(|| self.pool.install(f));
+                let handle = s.spawn(|| self.run_on_first_worker(f));
                 match handle.join() {
                     Ok(val) => val,
                     Err(payload) => std::panic::resume_unwind(payload),
                 }
             });
         }
-        self.pool.install(f)
+        self.run_on_first_worker(f)
+    }
+
+    /// Run `f` on worker 0 and let the other workers take its parallel tasks.
+    ///
+    /// `ThreadPool::install` gives the job to a worker that Rayon selects, which can be a worker
+    /// on a slow core. That worker then runs every serial part of the job.
+    fn run_on_first_worker<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R + Send,
+        R: Send,
+    {
+        let job = Mutex::new(Some(f));
+        let result = Mutex::new(None);
+        self.pool.broadcast(|context| {
+            if context.index() != 0 {
+                return;
+            }
+            let job = job.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(job) = job {
+                let value = job();
+                *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+            }
+        });
+        result
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("worker 0 ran the job")
     }
 }
 
@@ -210,6 +256,17 @@ mod platform {
         }
     }
 
+    /// CPUs of the efficiency cores of a hybrid Intel CPU. The kernel lists them as the CPUs of
+    /// the `cpu_atom` PMU. The set is empty on a host with one core type.
+    ///
+    /// `cpu_capacity` is not a substitute: a hybrid host can report the same capacity for both
+    /// core types.
+    fn efficiency_core_cpus() -> BTreeSet<u32> {
+        fs::read_to_string("/sys/devices/cpu_atom/cpus")
+            .map(|raw| parse_cpu_list(&raw).into_iter().collect())
+            .unwrap_or_default()
+    }
+
     fn discover_numa_nodes() -> BTreeMap<u32, u32> {
         let mut map = BTreeMap::new();
         let Ok(entries) = fs::read_dir("/sys/devices/system/node") else {
@@ -276,6 +333,7 @@ mod platform {
         }
 
         let numa_map = discover_numa_nodes();
+        let slow_cpus = efficiency_core_cpus();
         let mut seen_cores: BTreeSet<u32> = BTreeSet::new();
         let mut l3_key_to_domain: BTreeMap<(u32, u32, u32), u32> = BTreeMap::new();
         let mut out = Vec::new();
@@ -310,15 +368,17 @@ mod platform {
                 .entry((numa_node, l3_kind, l3_tag))
                 .or_insert(next_domain);
 
+            let speed_rank = u32::from(slow_cpus.contains(&core_key));
             out.push(PhysicalCore {
                 cpus,
                 numa_node,
                 package,
                 l3_domain,
+                speed_rank,
             });
         }
 
-        out.sort_by_key(|c| (c.numa_node, c.package, c.l3_domain, c.cpus[0]));
+        out.sort_by_key(|c| (c.numa_node, c.package, c.l3_domain, c.speed_rank, c.cpus[0]));
         out
     }
 
@@ -465,6 +525,7 @@ mod platform {
                     numa_node,
                     package,
                     l3_domain,
+                    speed_rank: 0,
                 }
             })
             .collect();
@@ -665,6 +726,20 @@ pub fn threads() -> usize {
         .map_or(1, |wg| wg.num_threads())
 }
 
+/// Task count that a parallel region of the active `WorkerGroup` aims for.
+#[inline]
+pub fn task_slots() -> usize {
+    threads() * TASKS_PER_THREAD
+}
+
+/// Row count of one task for a loop over `rows` rows of `dim` elements.
+#[inline]
+pub fn task_rows(rows: usize, dim: usize) -> usize {
+    let by_slots = rows.div_ceil(task_slots());
+    let by_size = MIN_TASK_ELEMS.div_ceil(dim.max(1));
+    by_slots.max(by_size).clamp(1, rows.max(1))
+}
+
 /// Run `f` inside the enclosing `WorkerGroup` if already on one, otherwise on group 0.
 #[inline]
 pub fn install<F, R>(f: F) -> R
@@ -679,6 +754,33 @@ where
         Some(wg) => wg.install(f),
         None => f(),
     }
+}
+
+/// Run `f` in a group of one thread and in a group of four threads, and require the same bits.
+///
+/// The engine promises that the task count and the thread that runs a task do not change a result.
+#[cfg(test)]
+pub(crate) fn same_bits_in_one_thread_and_in_a_group(
+    what: &str,
+    f: impl Fn() -> Vec<f32> + Send + Sync,
+) {
+    let run = |thread_count: usize| -> Vec<u32> {
+        let groups = build_worker_groups(thread_count, 1).expect("worker group");
+        groups[0].install(|| {
+            assert_eq!(threads(), thread_count);
+            f().iter().map(|v| v.to_bits()).collect()
+        })
+    };
+    let serial = run(1);
+    let parallel = run(4);
+    assert_eq!(serial.len(), parallel.len(), "{what}: output length");
+    let differing = serial.iter().zip(&parallel).filter(|(a, b)| a != b).count();
+    assert_eq!(
+        differing,
+        0,
+        "{what}: {differing} of {} values differ between one thread and four threads",
+        serial.len()
+    );
 }
 
 #[cfg(test)]

@@ -183,7 +183,11 @@ pub fn varlen_gqa_attention(
 
         if crate::runtime::threads() > 1 && scratch.pack_tasks.len() > 1 && total >= 32 {
             crate::runtime::install(|| {
-                scratch.pack_tasks.par_iter().for_each(run_pack);
+                scratch
+                    .pack_tasks
+                    .par_iter()
+                    .with_max_len(1)
+                    .for_each(run_pack);
             });
         } else {
             for task in &scratch.pack_tasks {
@@ -439,6 +443,7 @@ pub fn varlen_gqa_attention(
                     .zip(stripe_out_slice.par_chunks_mut(block_elems))
                     .zip(stripe_max_slice.par_iter_mut())
                     .zip(stripe_sum_slice.par_iter_mut())
+                    .with_max_len(1)
                     .for_each(|(((stripe, dst), smax), ssum)| {
                         let job = &jobs_ref[stripe.job_idx];
                         let (s0, s1) = job_ranges_ref[stripe.job_idx];
@@ -494,6 +499,7 @@ pub fn varlen_gqa_attention(
             jobs_ref
                 .par_iter()
                 .zip(job_out_slice.par_chunks_mut(block_elems))
+                .with_max_len(1)
                 .for_each(|(job, dst)| {
                     let _ = process_job_range(job, 0, job.key_hi - job.key_lo, true, dst);
                 });

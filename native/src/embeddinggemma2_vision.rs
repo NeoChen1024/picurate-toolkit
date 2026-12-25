@@ -80,6 +80,7 @@ fn apply_axial_rope(
             values
                 .par_chunks_mut(row_width)
                 .enumerate()
+                .with_max_len(crate::runtime::task_rows(total_tokens, row_width))
                 .for_each(|(token, tv)| apply_token(token, tv));
         });
     } else {

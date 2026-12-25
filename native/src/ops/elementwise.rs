@@ -168,6 +168,7 @@ pub fn add_in_place(dst: &mut [f32], src: &[f32]) {
         crate::runtime::install(|| {
             dst.par_chunks_mut(CHUNK)
                 .zip(src.par_chunks(CHUNK))
+                .with_max_len(1)
                 .for_each(|(d, s)| axpy_scaled(d, s, 1.0));
         });
     } else {
@@ -245,6 +246,7 @@ pub fn scatter_heads_row_major(
         crate::runtime::install(|| {
             out.par_chunks_mut(q_dim)
                 .enumerate()
+                .with_max_len(crate::runtime::task_rows(tokens, q_dim))
                 .for_each(|(token, row)| scatter_row(token, row));
         });
     } else {
@@ -364,10 +366,11 @@ pub fn layer_norm(
         });
     };
     if crate::runtime::threads() > 1 && rows >= 8 && rows * dim >= 65_536 {
-        let rows_per_chunk = rows.div_ceil(crate::runtime::threads()).max(1);
+        let rows_per_chunk = crate::runtime::task_rows(rows, dim);
         crate::runtime::install(|| {
             x.par_chunks(rows_per_chunk * dim)
                 .zip(out.par_chunks_mut(rows_per_chunk * dim))
+                .with_max_len(1)
                 .for_each(|(xs, os)| run_rows(xs, os));
         });
     } else {
@@ -481,10 +484,11 @@ pub fn rms_norm(
         });
     };
     if crate::runtime::threads() > 1 && rows >= 8 && rows * dim >= 65_536 {
-        let step = rows.div_ceil(crate::runtime::threads()).max(1) * dim;
+        let step = crate::runtime::task_rows(rows, dim) * dim;
         crate::runtime::install(|| {
             x.par_chunks(step)
                 .zip(out.par_chunks_mut(step))
+                .with_max_len(1)
                 .for_each(|(xs, os)| run(xs, os));
         });
     } else {
@@ -535,9 +539,9 @@ pub fn rms_norm_in_place(x: &mut [f32], rows: usize, dim: usize, weight: Option<
         });
     };
     if crate::runtime::threads() > 1 && rows >= 8 && rows * dim >= 65_536 {
-        let step = rows.div_ceil(crate::runtime::threads()).max(1) * dim;
+        let step = crate::runtime::task_rows(rows, dim) * dim;
         crate::runtime::install(|| {
-            x.par_chunks_mut(step).for_each(run);
+            x.par_chunks_mut(step).with_max_len(1).for_each(run);
         });
     } else {
         run(x);
@@ -601,10 +605,11 @@ pub fn rms_norm_add_scaled_into(
         });
     };
     if crate::runtime::threads() > 1 && rows >= 8 && rows * dim >= 65_536 {
-        let step = rows.div_ceil(crate::runtime::threads()).max(1) * dim;
+        let step = crate::runtime::task_rows(rows, dim) * dim;
         crate::runtime::install(|| {
             src.par_chunks(step)
                 .zip(residual.par_chunks_mut(step))
+                .with_max_len(1)
                 .for_each(|(ss, rs)| run(ss, rs));
         });
     } else {
@@ -635,7 +640,10 @@ pub fn gelu_tanh_in_place(values: &mut [f32]) {
     const CHUNK: usize = 8192;
     if crate::runtime::threads() > 1 && values.len() >= 262_144 {
         crate::runtime::install(|| {
-            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+            values
+                .par_chunks_mut(CHUNK)
+                .with_max_len(1)
+                .for_each(run_chunk);
         });
     } else {
         run_chunk(values);
@@ -653,7 +661,10 @@ pub fn gelu_exact_in_place(values: &mut [f32]) {
     const CHUNK: usize = 8192;
     if crate::runtime::threads() > 1 && values.len() >= 262_144 {
         crate::runtime::install(|| {
-            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+            values
+                .par_chunks_mut(CHUNK)
+                .with_max_len(1)
+                .for_each(run_chunk);
         });
     } else {
         run_chunk(values);
@@ -708,6 +719,7 @@ pub fn gelu_mul_in_place(gate: &mut [f32], up: &[f32]) {
         crate::runtime::install(|| {
             gate.par_chunks_mut(CHUNK)
                 .zip(up.par_chunks(CHUNK))
+                .with_max_len(1)
                 .for_each(|(g, u)| run_chunk(g, u));
         });
     } else {
@@ -827,8 +839,12 @@ pub fn l2_normalize_rows(values: &mut [f32], dim: usize) {
         });
     };
     if crate::runtime::threads() > 1 && values.len() >= 262_144 {
+        let rows_per_task = crate::runtime::task_rows(values.len() / dim.max(1), dim);
         crate::runtime::install(|| {
-            values.par_chunks_mut(dim).for_each(process_row);
+            values
+                .par_chunks_mut(dim)
+                .with_max_len(rows_per_task)
+                .for_each(process_row);
         });
     } else {
         for row in values.chunks_exact_mut(dim) {
@@ -883,7 +899,10 @@ pub fn clamp_in_place(values: &mut [f32], min_val: f32, max_val: f32) {
     const CHUNK: usize = 8192;
     if crate::runtime::threads() > 1 && values.len() >= 262_144 {
         crate::runtime::install(|| {
-            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+            values
+                .par_chunks_mut(CHUNK)
+                .with_max_len(1)
+                .for_each(run_chunk);
         });
     } else {
         run_chunk(values);
@@ -925,6 +944,7 @@ pub fn clamp_into(src: &[f32], min_val: f32, max_val: f32, dst: &mut [f32]) {
         crate::runtime::install(|| {
             src.par_chunks(CHUNK)
                 .zip(dst.par_chunks_mut(CHUNK))
+                .with_max_len(1)
                 .for_each(|(s, d)| run_chunk(s, d));
         });
     } else {
@@ -951,7 +971,10 @@ pub fn silu_in_place(values: &mut [f32]) {
     const CHUNK: usize = 8192;
     if crate::runtime::threads() > 1 && values.len() >= 262_144 {
         crate::runtime::install(|| {
-            values.par_chunks_mut(CHUNK).for_each(run_chunk);
+            values
+                .par_chunks_mut(CHUNK)
+                .with_max_len(1)
+                .for_each(run_chunk);
         });
     } else {
         run_chunk(values);
@@ -992,10 +1015,11 @@ pub fn glu_rows(src: &[f32], rows: usize, half_dim: usize, dst: &mut [f32]) {
         });
     };
     if crate::runtime::threads() > 1 && rows >= 8 && rows * half_dim >= 65_536 {
-        let r_chunk = rows.div_ceil(crate::runtime::threads()).max(1);
+        let r_chunk = crate::runtime::task_rows(rows, full_dim);
         crate::runtime::install(|| {
             src.par_chunks(r_chunk * full_dim)
                 .zip(dst.par_chunks_mut(r_chunk * half_dim))
+                .with_max_len(1)
                 .for_each(|(s, d)| run_rows(s, d));
         });
     } else {
@@ -1047,9 +1071,11 @@ pub fn layer_norm_no_bias_relu_in_place(
         });
     };
     if crate::runtime::threads() > 1 && rows >= 8 && rows * dim >= 65_536 {
-        let rows_per_chunk = rows.div_ceil(crate::runtime::threads()).max(1);
+        let rows_per_chunk = crate::runtime::task_rows(rows, dim);
         crate::runtime::install(|| {
-            x.par_chunks_mut(rows_per_chunk * dim).for_each(run_rows);
+            x.par_chunks_mut(rows_per_chunk * dim)
+                .with_max_len(1)
+                .for_each(run_rows);
         });
     } else {
         run_rows(x);
@@ -1287,6 +1313,41 @@ mod tests {
 
     /// A value gets the same `exp` in a vector lane and in the scalar remainder of a row, so a
     /// softmax row does not depend on where a reduction step ends.
+    /// The row bands of a parallel loop must not change the result. The shape is above the size
+    /// at which each of these functions divides its rows into tasks.
+    #[test]
+    fn row_loops_give_the_same_bits_in_one_thread_and_in_a_group() {
+        let (rows, dim) = (340usize, 773usize);
+        let x = values(rows * dim, 31, 4.0);
+        let weight = values(dim, 32, 1.5);
+        let bias = values(dim, 33, 0.5);
+        crate::runtime::same_bits_in_one_thread_and_in_a_group("row loops", || {
+            let mut all = Vec::new();
+            let mut out = vec![0.0f32; rows * dim];
+            layer_norm(&x, rows, dim, &weight, &bias, 1e-6, &mut out);
+            all.extend_from_slice(&out);
+            let mut in_place = x.clone();
+            layer_norm_no_bias_relu_in_place(&mut in_place, rows, dim, &weight, 1e-5);
+            all.extend_from_slice(&in_place);
+            rms_norm(&x, rows, dim, Some(&weight), 1e-6, &mut out);
+            all.extend_from_slice(&out);
+            let mut in_place = x.clone();
+            rms_norm_in_place(&mut in_place, rows, dim, None, 1e-6);
+            all.extend_from_slice(&in_place);
+            let mut residual = values(rows * dim, 34, 2.0);
+            rms_norm_add_scaled_into(&x, rows, dim, Some(&weight), 1e-6, &mut residual, 0.7);
+            all.extend_from_slice(&residual);
+            let half = dim / 2;
+            let mut glu = vec![0.0f32; rows * half];
+            glu_rows(&x[..rows * half * 2], rows, half, &mut glu);
+            all.extend_from_slice(&glu);
+            let mut normalized = x.clone();
+            l2_normalize_rows(&mut normalized, dim);
+            all.extend_from_slice(&normalized);
+            all
+        });
+    }
+
     #[test]
     fn scalar_exp_is_the_lane_result_of_the_vector_exp() {
         crate::simd::for_each_host_isa(|isa| {

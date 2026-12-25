@@ -140,6 +140,7 @@ pub fn bidirectional_batch_attention(
                     .zip(scratch.int8_v_scales.par_chunks_mut(v_meta_per_head))
                     .zip(scratch.int8_v_colsums128.par_chunks_mut(v_meta_per_head))
                     .enumerate()
+                    .with_max_len(1)
                     .for_each(|(inst, ((((kd, ks), vd), vs), vcs))| {
                         pack_one(inst, kd, ks, vd, vs, vcs);
                     });
@@ -190,6 +191,7 @@ pub fn bidirectional_batch_attention(
                     .par_chunks_mut(fp32_k_per_head)
                     .zip(scratch.fp32_v.par_chunks_mut(fp32_v_per_head))
                     .enumerate()
+                    .with_max_len(1)
                     .for_each(|(inst, (kd, vd))| pack_one(inst, kd, vd));
             });
         } else {
@@ -364,6 +366,7 @@ pub fn bidirectional_batch_attention(
                     .zip(stripe_out_slice.par_chunks_mut(block_elems))
                     .zip(stripe_max_slice.par_iter_mut())
                     .zip(stripe_sum_slice.par_iter_mut())
+                    .with_max_len(1)
                     .for_each(|(((stripe, dst), smax), ssum)| {
                         let job = &jobs_ref[stripe.job_idx];
                         let (m, l) =
@@ -418,7 +421,7 @@ pub fn bidirectional_batch_attention(
             let _ = run_job_range(job, 0, seq_len, true, out_slice);
         };
         crate::runtime::install(|| {
-            scratch.jobs.par_iter().for_each(run_full);
+            scratch.jobs.par_iter().with_max_len(1).for_each(run_full);
         });
     } else {
         for job in &scratch.jobs {

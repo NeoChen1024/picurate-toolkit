@@ -62,7 +62,9 @@ enum Command {
         /// Load model.safetensors into 2 MiB THP RAM instead of file-backed mmap
         #[arg(long)]
         ram: bool,
-        /// Worker threads for the process pool; 0 selects one per physical core
+        /// Worker threads for the process pool; 0 selects one per physical core.
+        /// A count above the core count also uses SMT siblings. This helps on some CPUs,
+        /// for example on the P-cores of a hybrid Intel CPU, and not on others
         #[arg(long, default_value_t = 0)]
         threads: usize,
         /// SIMD instruction set selection: auto, avx2, avx-vnni, avx512f, or avx512
@@ -104,7 +106,9 @@ enum Command {
         /// Fixed SigLIP2 patch budget for image requests served by this deployment
         #[arg(long, default_value_t = DEFAULT_SIGLIP_SEQ_LEN)]
         siglip_seq_len: usize,
-        /// Worker threads for the process pool; 0 selects one per physical core
+        /// Worker threads for the process pool; 0 selects one per physical core.
+        /// A count above the core count also uses SMT siblings. This helps on some CPUs,
+        /// for example on the P-cores of a hybrid Intel CPU, and not on others
         #[arg(long, default_value_t = 0)]
         threads: usize,
         /// Worker groups (isolated Rayon pools); 0 auto-partitions by NUMA node / L3 CCD
@@ -188,7 +192,7 @@ enum Command {
         /// Comma-separated ISA sweep: auto, avx2, avx-vnni, avx512f, avx512
         #[arg(long, value_delimiter = ',', default_value = "auto")]
         isa: Vec<IsaChoice>,
-        /// Comma-separated thread counts (0 selects all physical cores)
+        /// Comma-separated thread counts (0 selects one per physical core; a count above the core count also uses SMT siblings)
         #[arg(long, value_delimiter = ',', default_value = "0")]
         threads: Vec<usize>,
         /// Comma-separated worker group counts (0 auto-partitions by NUMA/L3 when threads=0)

@@ -250,6 +250,17 @@ The engine decodes `JPEG`, `PNG`, `WebP`, `GIF`, `BMP`, `TIFF`, and `ICO` images
 
 The runtime discovers physical cores, NUMA nodes, and L3 cache domains natively without external C libraries (`/sys/devices/system/{cpu,node}` and `sched_setaffinity` on Linux, `GetLogicalProcessorInformationEx` and `SetThreadGroupAffinity` on Windows, and an `available_parallelism` fallback elsewhere). `--worker-groups 0` creates one isolated pinned Rayon `WorkerGroup` per NUMA or L3 domain, preventing cross-CCD and cross-socket work-stealing contention. Static `musl` builds use `mimalloc` as the global allocator.
 
+The threads of a `WorkerGroup` do not have the same speed. A hybrid CPU has two core types, an SMT sibling shares its core, and other processes take time from a core. The runtime uses these rules:
+
+- A parallel region makes about 8 tasks for each thread. A fast thread takes more tasks than a slow thread.
+- The job of a group starts on the first core of the group. The serial parts of the job run on that core.
+- On Linux, the P-cores of a hybrid Intel CPU are the first cores of a group. On Windows, the runtime does not read the core type.
+- `--threads 0` starts one thread for each physical core of each core type.
+- If `--threads` is larger than the core count, the additional threads use the SMT siblings of the first cores.
+- The thread count and the task count do not change the results.
+
+SMT threads help on some CPUs only. On a desktop CPU with 6 P-cores and 8 E-cores, one E-core thread has about one quarter of the speed of one P-core thread. On that CPU, `--threads 20` gives 12% (W8A8) to 18% (FP32) more SigLIP2 images per second than `--threads 0`. On an 8-core CPU with one core type, `--threads 16` gives no gain. Measure with `picurate-cpu bench --threads 0,<logical CPUs>` before you set `--threads` above the core count.
+
 ### In-process Python extension (`picurate_native`)
 
 The `native/` directory builds an optional companion wheel `picurate-native` (`import picurate_native`) with `maturin`. Cargo gates the HTTP daemon behind the default `cli` feature and builds the extension with `--no-default-features --features python`, so `picurate_native` has no `axum` or `tokio` dependency. Install it into the repository `.venv` with `maturin develop --release` inside `native/`.
