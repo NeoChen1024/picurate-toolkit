@@ -106,7 +106,13 @@ impl CpuCaps {
 struct IsaState {
     active: ActiveIsa,
     explicit_avx512: bool,
+    /// An engine was created: the tier stays for the rest of the process.
     locked: bool,
+    /// Engine constructors that hold the tier while they load a model.
+    pending: usize,
+    /// The selection before the first pending constructor took the tier. It comes back if every
+    /// pending constructor fails and no engine exists.
+    before_pending: Option<(ActiveIsa, bool)>,
 }
 
 impl IsaState {
@@ -115,6 +121,8 @@ impl IsaState {
             active: ActiveIsa::Unset,
             explicit_avx512: false,
             locked: false,
+            pending: 0,
+            before_pending: None,
         }
     }
 
@@ -167,53 +175,83 @@ impl IsaState {
         }
     }
 
+    /// Select the tier for `choice`. With `hold`, the caller is an engine constructor: the tier
+    /// cannot change until the caller ends the hold with [`Self::commit_hold`] or
+    /// [`Self::release_hold`]. A model packs its weights for the tier that is active while it
+    /// loads, so the hold starts before the load.
     fn apply(
         &mut self,
         choice: IsaChoice,
         keep_if_auto: bool,
-        lock: bool,
+        hold: bool,
         caps: CpuCaps,
     ) -> Result<ActiveIsa> {
-        if keep_if_auto && choice == IsaChoice::Auto {
+        let before = (self.active, self.explicit_avx512);
+        let fixed = self.locked || self.pending > 0;
+        let resolved = if keep_if_auto && choice == IsaChoice::Auto {
             if self.active == ActiveIsa::Unset {
                 let (resolved, _) = Self::resolve(IsaChoice::Auto, caps)?;
                 self.active = resolved;
                 self.explicit_avx512 = false;
             }
-            if lock {
-                self.locked = true;
-            }
-            return Ok(self.active);
-        }
-
-        let (resolved, explicit_avx512) = Self::resolve(choice, caps)?;
-        if self.locked {
-            let current = if self.active == ActiveIsa::Unset {
-                let (auto, _) = Self::resolve(IsaChoice::Auto, caps)?;
-                self.active = auto;
-                auto
+            self.active
+        } else {
+            let (resolved, explicit_avx512) = Self::resolve(choice, caps)?;
+            if fixed {
+                let current = if self.active == ActiveIsa::Unset {
+                    let (auto, _) = Self::resolve(IsaChoice::Auto, caps)?;
+                    self.active = auto;
+                    auto
+                } else {
+                    self.active
+                };
+                if resolved != current {
+                    let reason = if self.locked {
+                        "after an engine has been created"
+                    } else {
+                        "while an engine is being created"
+                    };
+                    return Err(Error::invalid_input(format!(
+                        "cannot change active ISA from {} to {} {reason}",
+                        current.as_str(),
+                        resolved.as_str()
+                    )));
+                }
+                if explicit_avx512 {
+                    self.explicit_avx512 = true;
+                }
             } else {
-                self.active
-            };
-            if resolved != current {
-                return Err(Error::invalid_input(format!(
-                    "cannot change active ISA from {} to {} after an engine has been created",
-                    current.as_str(),
-                    resolved.as_str()
-                )));
+                self.active = resolved;
+                self.explicit_avx512 = explicit_avx512;
             }
-            if explicit_avx512 {
-                self.explicit_avx512 = true;
+            self.active
+        };
+        if hold {
+            if !fixed {
+                self.before_pending = Some(before);
             }
-            return Ok(current);
-        }
-
-        self.active = resolved;
-        self.explicit_avx512 = explicit_avx512;
-        if lock {
-            self.locked = true;
+            self.pending += 1;
         }
         Ok(resolved)
+    }
+
+    /// The constructor that held the tier made an engine.
+    fn commit_hold(&mut self) {
+        self.pending -= 1;
+        self.locked = true;
+        self.before_pending = None;
+    }
+
+    /// The constructor that held the tier failed.
+    fn release_hold(&mut self) {
+        self.pending -= 1;
+        if self.pending == 0
+            && !self.locked
+            && let Some((active, explicit_avx512)) = self.before_pending.take()
+        {
+            self.active = active;
+            self.explicit_avx512 = explicit_avx512;
+        }
     }
 }
 
@@ -284,13 +322,51 @@ pub fn init_isa(choice: IsaChoice) -> Result<ActiveIsa> {
     Ok(resolved)
 }
 
-/// Configure the process-wide ISA tier if needed (`IsaChoice::Auto` keeps any tier already active)
-/// and lock it so subsequent calls cannot change the tier while engines exist in the process.
-pub fn lock_isa(choice: IsaChoice) -> Result<ActiveIsa> {
+/// Hold on the process-wide ISA tier for one engine constructor, from [`lock_isa`].
+///
+/// [`IsaHold::commit`] locks the tier for the rest of the process. A hold that is dropped without
+/// a commit belongs to a constructor that failed: it gives the tier back, and if no engine exists
+/// and no other constructor holds the tier, the earlier selection is active again.
+#[must_use = "commit the hold when the engine exists; a dropped hold releases the tier"]
+pub struct IsaHold {
+    isa: ActiveIsa,
+    committed: bool,
+}
+
+impl IsaHold {
+    pub fn isa(&self) -> ActiveIsa {
+        self.isa
+    }
+
+    pub fn commit(mut self) {
+        let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.commit_hold();
+        publish_isa_state(&state);
+        self.committed = true;
+    }
+}
+
+impl Drop for IsaHold {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.release_hold();
+            publish_isa_state(&state);
+        }
+    }
+}
+
+/// Configure the process-wide ISA tier for an engine constructor (`IsaChoice::Auto` keeps any tier
+/// already active) and hold it while the constructor runs. Later calls cannot change the tier
+/// while the hold exists, and never again after [`IsaHold::commit`].
+pub fn lock_isa(choice: IsaChoice) -> Result<IsaHold> {
     let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let resolved = state.apply(choice, true, true, CpuCaps::host())?;
+    let isa = state.apply(choice, true, true, CpuCaps::host())?;
     publish_isa_state(&state);
-    Ok(resolved)
+    Ok(IsaHold {
+        isa,
+        committed: false,
+    })
 }
 
 /// Configure the process-wide ISA tier without locking it, keeping the active tier on `Auto`.
@@ -416,11 +492,12 @@ mod tests {
             ActiveIsa::Avx512Vnni
         );
 
-        // Lock to Avx2 (as the first engine constructor does).
+        // Lock to Avx2 (as the first engine constructor does when it succeeds).
         assert_eq!(
             state.apply(IsaChoice::Avx2, true, true, caps).unwrap(),
             ActiveIsa::Avx2
         );
+        state.commit_hold();
         assert!(state.locked);
 
         // Subsequent engines with `auto` or the same tier keep `Avx2`.
@@ -428,10 +505,12 @@ mod tests {
             state.apply(IsaChoice::Auto, true, true, caps).unwrap(),
             ActiveIsa::Avx2
         );
+        state.commit_hold();
         assert_eq!(
             state.apply(IsaChoice::Avx2, true, true, caps).unwrap(),
             ActiveIsa::Avx2
         );
+        state.commit_hold();
 
         // Requesting a different tier after locking fails with InvalidInput.
         let err = state
@@ -446,5 +525,59 @@ mod tests {
             .unwrap_err();
         assert_eq!(auto_err.kind(), ErrorKind::InvalidInput);
         assert_eq!(state.active, ActiveIsa::Avx2);
+    }
+
+    #[test]
+    fn isa_state_gives_the_tier_back_when_every_holding_constructor_fails() {
+        let caps = CpuCaps {
+            avx2_fma: true,
+            avx_vnni: false,
+            avx512f: true,
+            avx512_vnni: true,
+        };
+
+        // A failed first constructor leaves a fresh process without a selection.
+        let mut state = IsaState::new();
+        state.apply(IsaChoice::Avx2, true, true, caps).unwrap();
+        state.release_hold();
+        assert_eq!((state.active, state.locked), (ActiveIsa::Unset, false));
+
+        // An earlier explicit selection comes back too.
+        state.apply(IsaChoice::Avx512, false, false, caps).unwrap();
+        assert_eq!(
+            state.apply(IsaChoice::Avx2, true, true, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+
+        // While a constructor loads its model, the tier is fixed for every other caller.
+        let err = state
+            .apply(IsaChoice::Avx512, true, true, caps)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("while an engine is being created"));
+        assert_eq!(
+            state.apply(IsaChoice::Auto, true, true, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+
+        // The first constructor fails: the second one still holds the tier.
+        state.release_hold();
+        assert_eq!(state.active, ActiveIsa::Avx2);
+        assert!(state.apply(IsaChoice::Avx512, false, false, caps).is_err());
+
+        // The second one fails too: nothing holds the tier, and the earlier selection is back.
+        state.release_hold();
+        assert_eq!(
+            (state.active, state.explicit_avx512, state.locked),
+            (ActiveIsa::Avx512Vnni, true, false)
+        );
+
+        // An engine exists: a later constructor that fails does not release the lock.
+        state.apply(IsaChoice::Avx512, true, true, caps).unwrap();
+        state.commit_hold();
+        state.apply(IsaChoice::Auto, true, true, caps).unwrap();
+        state.release_hold();
+        assert_eq!((state.active, state.locked), (ActiveIsa::Avx512Vnni, true));
+        assert!(state.apply(IsaChoice::Avx2, true, true, caps).is_err());
     }
 }

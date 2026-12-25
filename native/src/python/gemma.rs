@@ -278,13 +278,13 @@ impl NativeEmbeddingGemma2 {
         worker_groups: usize,
         isa: &str,
     ) -> PyResult<Self> {
-        let _ = lock_engine_isa_arg(isa)?;
+        let isa_hold = lock_engine_isa_arg(isa)?;
         let req_groups = if !ram && worker_groups == 0 {
             1
         } else {
             worker_groups
         };
-        py.detach(|| {
+        let engine = py.detach(|| {
             let groups = build_worker_groups(threads, req_groups).map_err(to_py_err)?;
             let (dirs, replica_for_group) = load_numa_model_dirs(&model_dir, ram, &groups)?;
             let meta = dirs[0].metadata().clone();
@@ -324,7 +324,9 @@ impl NativeEmbeddingGemma2 {
                 tokenizer,
                 rr_group: AtomicUsize::new(0),
             })
-        })
+        })?;
+        isa_hold.commit();
+        Ok(engine)
     }
 
     #[getter]

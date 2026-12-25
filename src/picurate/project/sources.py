@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..common.images import PathFilter, file_digest, item_id, list_directory_relative
+from ..common.images import PathFilter, file_digest, item_id, list_directory_relative, load_native_module
 from .storage import COMMIT_EVERY, EXTENSIONS, ITEM_COLUMNS, TRASH, new_source_id
 
 if TYPE_CHECKING:
@@ -121,10 +121,7 @@ def import_images(
     modes = {}
     filters_list = [list(rule) for rule in filters]
     path_filter = PathFilter(filters_list)
-    try:
-        import picurate_native as _native_fs
-    except ImportError:
-        _native_fs = None
+    _native_fs = load_native_module()
     for entry in paths:
         entry = Path(entry).expanduser().resolve()
         root = entry if entry.is_dir() else entry.parent
@@ -280,10 +277,7 @@ def sync_project(project: Project, progress: Callable[[int, int], None] = lambda
         for key, row in items_snapshot
         if row["source_id"] not in unavailable and key not in project.trashed
     ]
-    try:
-        import picurate_native as _native_fs
-    except ImportError:
-        _native_fs = None
+    _native_fs = load_native_module()
     if _native_fs is not None and active_items and hasattr(_native_fs, "stat_paths"):
         stat_results = _native_fs.stat_paths([full for _, _, full in active_items])
         for done, ((key, row, _), st) in enumerate(zip(active_items, stat_results)):

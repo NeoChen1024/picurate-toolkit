@@ -404,11 +404,13 @@ class ProjectTests(unittest.TestCase):
 
             # If p1.jpg is hardlinked to active kept p1.png, trash_candidates must refuse to trash it
             orig_p1j_bytes = (d / "p1.jpg").read_bytes()
+            orig_p1j_st = os.stat(d / "p1.jpg")
             (d / "p1.jpg").unlink()
             os.link(d / "p1.png", d / "p1.jpg")
             self.assertEqual(proj.trash_candidates("all"), [])
             (d / "p1.jpg").unlink()
             (d / "p1.jpg").write_bytes(orig_p1j_bytes)
+            os.utime(d / "p1.jpg", ns=(orig_p1j_st.st_atime_ns, orig_p1j_st.st_mtime_ns))
 
             # Missing-then-modified file is counted in BOTH `back` and `changed` on sync
             saved_p2 = (d / "p2.png").read_bytes()
@@ -569,6 +571,57 @@ class ProjectTests(unittest.TestCase):
         finally:
             proj.close()
 
+    def test_trash_excluded_leaves_a_file_that_changed_since_it_was_recorded(self):
+        """The file at the path of an excluded image moves only while it is the file the exclusion was made on."""
+        import os
+
+        from picurate.common.images import ImageRecord, file_digest
+        from picurate.dedupe.db_store import EmbeddingDB
+        from picurate.dedupe.keeping import builtin_policies
+        from picurate.dedupe.review import ReviewDB
+
+        d = self.base / "changed"
+        d.mkdir()
+        Image.new("RGB", (80, 60), (200, 40, 40)).save(d / "keep.png")
+        Image.new("RGB", (80, 60), (200, 40, 40)).save(d / "lose.jpg", format="JPEG", quality=92)
+        Image.new("RGB", (80, 60), (40, 200, 40)).save(d / "human.png")
+
+        proj = Project(self.base / "proj_changed", create=True)
+        try:
+            proj.import_images([d])
+            sid = next(iter(proj.sources))
+            id_keep, id_lose, id_human = (item_id(sid, n) for n in ("keep.png", "lose.jpg", "human.png"))
+
+            def records():
+                return [
+                    ImageRecord(n, os.stat(d / n).st_mtime, os.stat(d / n).st_size, 80, 60, "PNG", sid, i, file_digest(d / n))
+                    for n, i in (("keep.png", id_keep), ("lose.jpg", id_lose))
+                ]
+
+            with EmbeddingDB(str(proj.directory / "embeddings.sqlite")) as edb:
+                edb.ensure_model("m", encoder_dtype="fp16")
+                edb.upsert([(r, [1.0, 0.0]) for r in records()])
+            with ReviewDB(str(proj.directory / "review.sqlite")) as rev:
+                rev.upsert_groups([(records(), [(id_keep, id_lose, 0.3)])], builtin_policies()["highest-quality"], 0.1)
+                rev.decide(rev.groups()[0].id, keeps={id_keep: True, id_lose: False}, status="decided")
+            proj.set_exclusions([id_human], "exclude", reason="test")
+            self.assertEqual({s["item_id"] for s in proj.trash_candidates("all")}, {id_lose, id_human})
+
+            # Other pictures take the place of both excluded files. Nothing compared them with anything: they stay.
+            Image.new("RGB", (400, 300), (10, 10, 240)).save(d / "lose.jpg", format="JPEG", quality=98)
+            Image.new("RGB", (400, 300), (240, 240, 10)).save(d / "human.png")
+            replaced = {n: file_digest(d / n) for n in ("lose.jpg", "human.png")}
+            self.assertEqual(proj.trash_candidates("all"), [])
+            self.assertEqual(proj.trash_excluded("all"), 0)
+            self.assertEqual({n: file_digest(d / n) for n in replaced}, replaced)
+            self.assertFalse(proj.trash_path(id_lose).exists() or proj.trash_path(id_human).exists())
+
+            # After a sync the project records the new files. The duplicate still waits for its embeddings row.
+            proj.sync()
+            self.assertEqual([s["item_id"] for s in proj.trash_candidates("all")], [id_human])
+        finally:
+            proj.close()
+
     def test_status_summary_does_not_stat_source_images_or_read_embeddings(self):
         from unittest import mock
 
@@ -605,7 +658,6 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(info["images"]["active"], 2)
             self.assertEqual(info["images"]["trashed"], 2)
             self.assertEqual(info["images"]["excluded_total"], 1)
-            self.assertEqual(info["images"]["trash_candidates"], 1)
         finally:
             proj.close()
 

@@ -327,9 +327,7 @@ class OverviewWorkspace(QWidget):
         self.sub_images.setText(f"{img['total']:,} total · {img['missing']:,} missing · {img['trashed']:,} trashed")
 
         self.val_excluded.setText(f"{img['excluded_total']:,}")
-        self.sub_excluded.setText(
-            f"{img['excluded_dedupe']:,} dedupe · {img['excluded_human']:,} human · {img['trash_candidates']:,} ready to trash"
-        )
+        self.sub_excluded.setText(f"{img['excluded_dedupe']:,} dedupe · {img['excluded_human']:,} human")
 
         rev = info["review"]
         if rev is None:

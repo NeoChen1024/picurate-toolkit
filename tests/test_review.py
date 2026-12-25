@@ -297,7 +297,7 @@ class ReviewDBTests(unittest.TestCase):
         self.assertEqual(stats2.keeps_changed, 1)
         self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"hi.png": True, "lo.jpg": False})
 
-    def test_touched_decided_group_reopens_when_kept_file_changes(self):
+    def test_touched_decided_group_reopens_when_a_member_file_changes(self):
         spec = self.groups((["a.png", "b.png"], [("a.png", "b.png", 0.3)]))
         self.db.upsert_groups(spec, LARGEST, 0.1)
         gid = self.db.groups()[0].id
@@ -327,6 +327,17 @@ class ReviewDBTests(unittest.TestCase):
         self.assertEqual(self.db.group(gid).status, "stale")
         self.db.upsert_groups(changed_spec, LARGEST, 0.1)
         self.assertEqual(self.db.group(gid).status, "pending")
+
+        # The reviewer decides again. Then the rejected file is replaced: the group reopens the same way.
+        self.db.keep_only(gid, I("b.png"))
+        self.assertEqual(self.db.upsert_groups(changed_spec, LARGEST, 0.1).reopened, 0)
+        self.assertEqual(self.db.losers(), {I("a.png"): (gid, [I("b.png")])})
+        self.recs["a.png"] = rec("a.png", size=999, w=40, h=40, mtime=60.0)
+        stats4 = self.db.upsert_groups(self.groups((["a.png", "b.png"], [("a.png", "b.png", 0.05)])), LARGEST, 0.1)
+        self.assertEqual(stats4.reopened, 1)
+        self.assertEqual(self.db.group(gid).status, "pending")
+        self.assertEqual(self.db.losers(), {})
+        self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"a.png": False, "b.png": True})
 
 
 class CliReviewTests(unittest.TestCase):

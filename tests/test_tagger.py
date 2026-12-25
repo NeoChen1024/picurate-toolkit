@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sqlite3
@@ -250,9 +251,10 @@ class ModelTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def test_pillow_fallback_image_is_tagged_and_bad_caption_path_skips_and_continues(self):
+    def test_pillow_fallback_image_is_tagged_and_caption_write_errors_skip_or_stop(self):
         """An image that only Pillow decodes goes through the tagger's fallback loop. If one image's caption file
-        cannot be written, the run logs a warning, skips that image, and still tags the remaining images."""
+        cannot be written, the run logs a warning, skips that image, tags the remaining images and ends with exit
+        status 1. If the file system refuses every write, the run stops."""
         import logging
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,10 +276,20 @@ class CliTests(unittest.TestCase):
             os.mkdir(os.path.join(image_dir, "a.txt"))
             with self.assertLogs("picurate.tagger.cli", level=logging.WARNING) as cm:
                 r = runner.invoke(cli, run, catch_exceptions=False)
-            self.assertEqual(r.exit_code, 0, r.output)
+            self.assertEqual(r.exit_code, 1, r.output)  # the run finished, but not every caption was written
             self.assertTrue(any("Cannot write caption file" in line and "a.ppm" in line for line in cm.output), cm.output)
             self.assertTrue(any("1 skipped due to caption file errors" in line for line in cm.output), cm.output)
             self.assertTrue(Path(image_dir, "b.txt").read_text().startswith("lowres, "))
+
+            # A full file system fails every write: the run stops at the first one instead of skipping each image.
+            os.remove(os.path.join(image_dir, "b.txt"))
+            full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            with mock.patch("picurate.tagger.cli.write_text_atomic", side_effect=full) as write:
+                r = runner.invoke(cli, run)
+            self.assertEqual(r.exit_code, 1, r.output)
+            self.assertIsInstance(r.exception, SystemExit, r.output)  # reported by the command, not a traceback
+            self.assertEqual(write.call_count, 1)
+            self.assertIn("--existing skip to resume", r.output)
 
     def test_tags_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -49,14 +49,15 @@ how they should feed each other.
 
 - Project files are in English, including documentation and comments. Conversation with the user need not be.
 - Python 3.11+, Black (132 columns) and isort (Black profile) per `pyproject.toml`.
-- CLIs use Click and install with the `picurate-` prefix. Progress uses tqdm, with logging routed through it
+- CLIs use Click. One command, `picurate`, is installed; each tool is a subcommand (`picurate dedupe`, `picurate tag`,
+  `picurate project`, `picurate gui`). Progress uses tqdm, with logging routed through it
   (`picurate.common.log`); progress and diagnostics go to stderr.
 - GUIs use PySide6 and live in the `gui` extra; command-line tools never import Qt.
 
 ## Code ownership and dependencies
 
 - One import package, `picurate` under `src/`: `common` (image walking, the decode pipeline, logging, and in `qt`
-  the background jobs the GUIs share), `project` (dataset projects and `picurate-project`), `dedupe` (the CLI and its
+  the background jobs the GUIs share), `project` (dataset projects and `picurate project`), `dedupe` (the CLI and its
   databases), `curate` (the curation GUI), `tagger` and `dataset_editor`. `src/clip_training` holds the separate CLIP
   fine-tuning scripts.
 - Look in `picurate.common` before writing another image walker, loader or pipeline. Share mechanisms with identical

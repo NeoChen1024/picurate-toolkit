@@ -13,23 +13,14 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
+from ..common.images import load_native_module
 from ..dedupe.db_store import load_rows
 
 BLOCK = 1024  # rows per float32 block: 4.5 MiB at D = 1152
 THREADS = 8
-
-
-def _load_native_module() -> Any | None:
-    try:
-        import picurate_native
-
-        return picurate_native
-    except ImportError:
-        return None
 
 
 @dataclass
@@ -45,7 +36,7 @@ class EmbeddingIndex:
         model_id, matrix, found = load_rows(str(path), items)
         matrix = np.ascontiguousarray(matrix)
         index = cls(model_id, matrix, np.ones(len(items), dtype=np.float32))
-        native = _load_native_module()
+        native = load_native_module()
         if native is not None and matrix.dtype == np.float16:
             norms = native.f16_row_norms(matrix.view(np.uint16))
         else:
@@ -62,7 +53,7 @@ class EmbeddingIndex:
 
     def cosine(self, queries: np.ndarray) -> np.ndarray:
         """``(N, k)`` float32 cosine similarities of every row to the ``(k, D)`` query vectors."""
-        native = _load_native_module()
+        native = load_native_module()
         if native is not None and self.matrix.dtype == np.float16:
             return native.f16_cosine_scores(
                 np.ascontiguousarray(self.matrix).view(np.uint16),

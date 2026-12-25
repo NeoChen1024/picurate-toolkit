@@ -135,14 +135,17 @@ removing the original.
 
 Trash moves enforce file-identity checks before touching source folders:
 
+* An excluded image moves only when its file has the size and mtime that the project records. A duplicate loser
+  also needs its row in `embeddings.sqlite`, with the mtime of the file. If a check fails, the file stays. Run
+  `picurate project sync` and `picurate dedupe run`, then run GC again. The contents of the file are not read.
 * A duplicate loser moves only when its specific kept copy exists on disk as a distinct physical file, with the size
   and mtime that the project records and the mtime of its row in `embeddings.sqlite`. If `embeddings.sqlite` is
   absent or has no row for the kept copy, the loser stays. The contents of the kept copy are not read.
 * If a file shares an inode `(st_dev, st_ino)` with an active kept item, the tool leaves the file in place.
 * If another active image in the same folder shares the caption stem, the caption file stays in the source folder.
 
-`picurate project status` and the GUI overview count excluded non-trashed images from the database without statting
-source files. Run `gc --trash-excluded -n` to check kept copies and inodes on disk.
+`picurate project status` and the GUI overview count excluded images from the database. They do not read the source
+folders, so they do not say how many of these images GC can move. Run `gc --trash-excluded -n` to get that list.
 
 An image in the trash stays in the project and counts as excluded; the editor hides it, while deduplication keeps
 matching its `trash/` copy so duplicate groups do not split or shift. If you delete the file from `trash/` by hand,

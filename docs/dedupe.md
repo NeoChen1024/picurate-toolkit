@@ -66,16 +66,16 @@ automatically); encoding does not hold that lock, but matching needs it.
 A looser `--review-threshold` answers "worth a human look", not "safe to merge"; it may well be looser than anything
 `calibrate` would suggest.
 
-**Re-running.** Groups are identified by their members. A re-run (after adding images, or with another threshold)
-keeps the decisions of groups whose membership did not change and marks the others stale; a stale group excludes
-nothing. A group that a run does not find again goes stale, also when some of its members are in the trash. If `-k`
-is not passed on the command line and `review.sqlite` already records a policy, `dedupe run` uses the recorded
-policy. Every run derives the keeps and the status of an untouched group again, with the policy of that run. It
-reuses pixel results for unchanged files. An untouched group with a member in the trash keeps its keeps. It goes
-back to pending if it no longer meets the rule that decided it. A human-decided group whose kept file changed on disk
-(size, dimensions, format, or mtime) reopens to pending while keeping the reviewer's ticks. A new group that shares
-members with a group the reviewer changed starts pending with that group's keeps, and is never re-derived: a human
-decision is only replaced by another one.
+**Re-running.** Groups are identified by their members. A re-run (after adding images, or with another threshold) keeps
+the decisions of groups whose membership did not change and marks the others stale; a stale group excludes nothing. A
+group that a run does not find again goes stale, also when some of its members are in the trash. If `-k` is not passed
+on the command line and `review.sqlite` already records a policy, `dedupe run` uses the recorded policy. Every run
+derives the keeps and the status of an untouched group again, with the policy of that run. It reuses pixel results for
+unchanged files. An untouched group with a member in the trash keeps its keeps. It goes back to pending if it no longer
+meets the rule that decided it. A human-decided group with a member that changed on disk (size, dimensions, format, or
+mtime) reopens to pending while keeping the reviewer's ticks. This applies to kept and to rejected members. A new group
+that shares members with a group the reviewer changed starts pending with that group's keeps, and is never re-derived: a
+human decision is only replaced by another one.
 
 ## Options worth knowing
 
@@ -119,6 +119,9 @@ decision is only replaced by another one.
   image differ between tiers: 0.21 to 0.43 between `avx2` and `avx512_vnni` for 9 encodings of 6 pictures, which is
   above the default threshold. A W8A8 database of another tier is therefore refused like another precision. FP32
   vectors of the same encodings differ by less than 0.00004, so an FP32 ID has no tier.
+  A W8A8 ID does not name the version of the engine. A new engine version can change the W8A8 vectors, and the tool
+  does not detect this. After an update of `picurate_native` or `picurate-cpu`, rebuild a W8A8 database with
+  `--force-update`.
 * `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`): encode images through a running
   [`picurate-cpu serve`](cpu-engine.md) daemon over HTTP (`http://127.0.0.1:8000`) or a Unix domain socket
   (`unix:///path/to.sock`). The client requests raw unnormalized vectors (`normalize=false`) and binds

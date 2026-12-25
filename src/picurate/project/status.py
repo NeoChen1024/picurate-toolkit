@@ -99,9 +99,8 @@ def status_summary(project: Project) -> dict:
         rs = st.get("review_status") or "unreviewed"
         review_counts[rs] = review_counts.get(rs, 0) + 1
 
-    # Count from database state alone (excluded, not trashed, not missing) so status never stats source images
-    # or reads embeddings.sqlite; on-disk kept-copy and inode guards run in `gc --trash-excluded`.
-    trash_count = excluded_dedupe + excluded_human
+    # Status counts from database state alone: it never stats source images or reads embeddings.sqlite. Which
+    # excluded images can move is decided on disk by `gc --trash-excluded`, so no such count is given here.
 
     # Embeddings database summary
     emb_info = None
@@ -204,7 +203,6 @@ def status_summary(project: Project) -> dict:
             "excluded_total": excluded_dedupe + excluded_human,
             "excluded_dedupe": excluded_dedupe,
             "excluded_human": excluded_human,
-            "trash_candidates": trash_count,
             "review": review_counts,
         },
         "embeddings": emb_info,

@@ -18,7 +18,9 @@ Each caption file is written under a temporary name and renamed into place, so a
 half-written one; `--existing skip` carries on after an interruption. `run` refuses image extensions for
 `--caption-extension` (including multi-dot suffixes such as `.b.png`), and refuses runs where two images in the same
 folder share a caption stem (`a.png` and `a.jpg`) unless `-o` writes a single JSON or JSONL file. If `run` cannot read
-or write a caption file, it logs a warning naming the file and the image, skips that image, and continues.
+or write a caption file, it logs a warning naming the file and the image, skips that image, and continues. A run that
+skipped a caption ends with exit status 1. If the file system is full, over quota or read-only, `run` stops at once;
+`--existing skip` carries on later.
 
 ## Tagging a project
 

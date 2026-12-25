@@ -14,7 +14,7 @@ use crate::batch_io::{DecodedFileMeta, FileFailure};
 use crate::error::{Error, ErrorKind};
 use crate::model_dir::ModelDir;
 use crate::runtime::WorkerGroup;
-use crate::simd::{IsaChoice, active_isa, configure_isa_keep_auto, lock_isa};
+use crate::simd::{IsaChoice, IsaHold, active_isa, configure_isa_keep_auto, lock_isa};
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -62,10 +62,11 @@ pub(super) fn apply_isa_arg(isa: &str) -> PyResult<String> {
     Ok(resolved.as_str().to_owned())
 }
 
-pub(super) fn lock_engine_isa_arg(isa: &str) -> PyResult<String> {
+/// Hold the process-wide ISA tier for an engine constructor. The constructor commits the hold
+/// when the engine exists; if it returns an error first, the dropped hold releases the tier.
+pub(super) fn lock_engine_isa_arg(isa: &str) -> PyResult<IsaHold> {
     let choice = parse_isa_arg(isa)?;
-    let resolved = lock_isa(choice).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(resolved.as_str().to_owned())
+    lock_isa(choice).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 pub(super) fn load_numa_model_dirs(

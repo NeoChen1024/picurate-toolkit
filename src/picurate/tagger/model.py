@@ -29,7 +29,7 @@ import torch.nn.functional as F
 import torchvision.transforms.functional as vF
 from safetensors.torch import load_file
 
-from ..common.images import ALPHA_BG_WHITE255, canonicalize_pil_rgb
+from ..common.images import ALPHA_BG_WHITE255, canonicalize_pil_rgb, load_native_module
 from .kernels import fp_fused_linear, qkv_split_rope, quantize_rowwise_triton, w8a8_int_linear
 
 logger = logging.getLogger(__name__)
@@ -409,10 +409,7 @@ class TaggerPreprocess:
 
     def __call__(self, img: PIL.Image.Image) -> np.ndarray:
         img = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
-        try:
-            import picurate_native
-        except ImportError:
-            picurate_native = None
+        picurate_native = load_native_module()
         if picurate_native is not None and hasattr(picurate_native, "preprocess_tagger_rgb_u8"):
             w, h = img.size
             chw_u8 = picurate_native.preprocess_tagger_rgb_u8(w, h, img.tobytes(), self.size)

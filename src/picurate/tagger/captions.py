@@ -223,11 +223,9 @@ class Caption:
 
 
 def _build_native_captioner(vocab: Vocabulary, options: CaptionOptions) -> Any | None:
-    try:
-        import picurate_native
-    except ImportError:
-        return None
-    cls = getattr(picurate_native, "NativeCaptioner", None)
+    from ..common.images import load_native_module
+
+    cls = getattr(load_native_module(), "NativeCaptioner", None)
     if cls is None:
         return None
     slices = {cat: (sl.start, sl.stop) for cat, sl in vocab.slices.items()}

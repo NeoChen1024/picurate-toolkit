@@ -34,7 +34,7 @@ import PIL.Image
 import PIL.ImageFile
 import PIL.ImageFilter
 
-from ..common.images import ALPHA_BG_GREY128, load_canonical_rgb
+from ..common.images import ALPHA_BG_GREY128, load_canonical_rgb, load_native_module
 
 logger = logging.getLogger(__name__)
 
@@ -128,15 +128,6 @@ _DEFAULT_LOAD_RGB = load_rgb
 _DEFAULT_COMPARE_IMAGES = compare_images
 
 
-def _load_native_module():
-    try:
-        import picurate_native
-
-        return picurate_native
-    except ImportError:
-        return None
-
-
 # -- many pairs ----------------------------------------------------------------------------------------------------
 
 
@@ -226,7 +217,7 @@ def check_pairs(
     if not pairs:
         return []
     if load_rgb is _DEFAULT_LOAD_RGB and compare_images is _DEFAULT_COMPARE_IMAGES:
-        native = _load_native_module()
+        native = load_native_module()
         if native is not None:
             raw = native.check_pixel_pairs(
                 list(pairs),

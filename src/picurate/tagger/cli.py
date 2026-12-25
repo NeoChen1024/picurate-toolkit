@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from click.core import ParameterSource
 
 from ..common.config import resolve_tagger_backend
 from ..common.files import write_text_atomic
-from ..common.images import IMAGE_EXTENSIONS, ImageRecord, Item, Roots, standalone_items, standalone_roots
+from ..common.images import IMAGE_EXTENSIONS, ImageRecord, Item, Roots, load_native_module, standalone_items, standalone_roots
 from ..common.log import setup_logging
 from ..common.pipeline import run_pipeline
 
@@ -77,10 +78,7 @@ def _mtimes(items: list[Item], roots: Roots) -> list[float | None]:
     """Batch-stat items without the GIL via picurate_native when available, matching os.path.getmtime bit-for-bit."""
     if not items:
         return []
-    try:
-        import picurate_native
-    except ImportError:
-        picurate_native = None
+    picurate_native = load_native_module()
     if picurate_native is not None and hasattr(picurate_native, "stat_paths"):
         stats = picurate_native.stat_paths([item.file(roots) for item in items])
         out: list[float | None] = []
@@ -189,6 +187,14 @@ class CaptionFileError(RuntimeError):
     """A caption file cannot be read or written; the message names the file and the image."""
 
 
+class CaptionStorageError(CaptionFileError):
+    """The file system refuses every write (full, over quota or read-only): no later caption can succeed."""
+
+
+# Not a property of one caption file: the run stops instead of failing the same way for each image left.
+_STORAGE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS})
+
+
 def _refuse_shared_caption_files(owners: dict[str, list[str]]) -> None:
     """``owners``: caption file -> the images whose caption goes there. Two images with one caption file would
     overwrite each other's caption, so this refuses before anything is written."""
@@ -257,7 +263,8 @@ class CaptionWriter:
             except UnicodeDecodeError as exc:
                 raise CaptionFileError(f"Cannot add tags to caption file {txt} of {path}: it is not UTF-8 text ({exc})") from exc
             except OSError as exc:
-                raise CaptionFileError(f"Cannot write caption file {txt} of {path}: {exc}") from exc
+                kind = CaptionStorageError if exc.errno in _STORAGE_ERRNOS else CaptionFileError
+                raise kind(f"Cannot write caption file {txt} of {path}: {exc}") from exc
         self.counts.update(caption.entries)
         if self.debug:
             logger.info("%s:", path)
@@ -576,6 +583,8 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
         for rec, cap in zip(records, captions):
             try:
                 writer.write(rec, cap)
+            except CaptionStorageError:
+                raise
             except CaptionFileError as exc:
                 caption_failures += 1
                 logger.warning("Skipping %s: %s", os.path.join(image_dir, rec.path), exc)
@@ -590,7 +599,7 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
             )
             if done is None:
                 done = run_pipeline(roots, images, tagger.get_preprocessor(), tagger.submit, finish, progress=bar.update, **kw)
-        except NativeDaemonError as exc:
+        except (NativeDaemonError, CaptionStorageError) as exc:
             hint = (
                 "The JSON output was not written."
                 if writer.output_path
@@ -606,8 +615,9 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
     written = max(0, done - caption_failures)
     if caption_failures:
         logger.warning("Tagged %d of %d images (%d skipped due to caption file errors)", written, len(images), caption_failures)
-    else:
-        logger.info("Tagged %d of %d images", done, len(images))
+        # The command did not write every caption it was asked for; a decode failure is an input that cannot be read.
+        raise click.exceptions.Exit(1)
+    logger.info("Tagged %d of %d images", done, len(images))
 
 
 @cli.command()

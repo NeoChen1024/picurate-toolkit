@@ -193,10 +193,9 @@ def status(project_dir: str, as_json: bool) -> None:
         f"{img['trashed']} trashed · {img['missing']} missing"
     )
     rev_st = img["review"]
-    click.echo(
-        f"Review:  {rev_st['approved']} approved · {rev_st['unreviewed']} unreviewed · {rev_st['skip']} skip"
-        + (f" · {img['trash_candidates']} ready for gc --trash-excluded" if img["trash_candidates"] else "")
-    )
+    click.echo(f"Review:  {rev_st['approved']} approved · {rev_st['unreviewed']} unreviewed · {rev_st['skip']} skip")
+    if img["excluded_total"]:
+        click.echo("Trash:   run 'gc --trash-excluded -n' to list the excluded images that can move")
     click.echo(f"Sources: {len(info['sources'])}")
     for src in info["sources"]:
         flag = "" if src["exists"] else " [MISSING]"

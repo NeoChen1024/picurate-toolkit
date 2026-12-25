@@ -624,8 +624,8 @@ fn unix_socket_bind_rejects_symlink_non_regular_lockfile_and_overlong_path() {
 }
 
 #[test]
-fn connection_limit_accepts_full_capacity_and_rejects_excess_with_503() {
-    use super::transport::{AcceptContext, MAX_CONCURRENT_REJECT_WRITERS, spawn_tcp_accept_loop};
+fn connection_limit_accepts_full_capacity_and_makes_excess_connections_wait() {
+    use super::transport::{AcceptContext, spawn_tcp_accept_loop};
     use axum::Router;
     use axum::routing::get;
     use std::io::{Read, Write};
@@ -644,14 +644,12 @@ fn connection_limit_accepts_full_capacity_and_rejects_excess_with_503() {
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route("/ok", get(|| async { "ok" }));
         let conn_sem = Arc::new(Semaphore::new(2));
-        let reject_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REJECT_WRITERS));
         let metrics = Arc::new(ServerMetrics::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (hard_close_tx, hard_close_rx) = watch::channel(false);
         let accept_ctx = AcceptContext {
             app,
             conn_sem,
-            reject_sem,
             max_connections: 2,
             metrics: metrics.clone(),
             shutdown_rx,
@@ -704,36 +702,27 @@ fn connection_limit_accepts_full_capacity_and_rejects_excess_with_503() {
     assert!(r2.starts_with("HTTP/1.1 200 OK"), "r2={r2:?}");
     assert_eq!(metrics.active_connections.load(Ordering::Relaxed), 2);
 
-    // A 3rd connection gets an immediate 503 with Retry-After and Connection: close.
+    // A 3rd connection gets no answer while both slots are in use: it waits, it is not refused.
     let mut c3 = TcpStream::connect(addr).unwrap();
-    c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    c3.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    c3.set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
+    c3.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut probe = [0u8; 64];
+    let waited = c3.read(&mut probe);
+    assert!(
+        matches!(&waited, Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+        "waited={waited:?}"
+    );
+    assert_eq!(metrics.active_connections.load(Ordering::Relaxed), 2);
+
+    // Closing one keep-alive connection frees its slot, and the waiting request is answered.
+    drop(c1);
+    c3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut r3_bytes = Vec::new();
     c3.read_to_end(&mut r3_bytes).unwrap();
     let r3 = String::from_utf8_lossy(&r3_bytes);
-    assert!(
-        r3.starts_with("HTTP/1.1 503 Service Unavailable"),
-        "r3={r3:?}"
-    );
-    assert!(r3.contains("Retry-After: 1\r\n"), "r3={r3:?}");
-    assert!(r3.contains("Connection: close\r\n"), "r3={r3:?}");
-    assert!(r3.contains("\"code\":\"connection_limit\""), "r3={r3:?}");
-    assert_eq!(metrics.connections_rejected.load(Ordering::Relaxed), 1);
-
-    // Dropping one keep-alive connection frees a permit for the next client.
-    drop(c1);
-    let mut ok_after = false;
-    for _ in 0..20 {
-        let mut c4 = TcpStream::connect(addr).unwrap();
-        let r4 = send_get(&mut c4);
-        if r4.starts_with("HTTP/1.1 200 OK") {
-            ok_after = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(ok_after, "freed slot must accept new connections");
+    assert!(r3.starts_with("HTTP/1.1 200 OK"), "r3={r3:?}");
 
     drop(c2);
     let _ = shutdown_tx.send(true);
@@ -824,7 +813,7 @@ fn router_middleware_attaches_request_id_and_counts_unmatched_routes() {
     use super::budget::{DecodeBudget, DrainControl, IngressBudget};
     use super::models::ModelSet;
     use super::routes::build_router;
-    use super::transport::{AcceptContext, MAX_CONCURRENT_REJECT_WRITERS, spawn_tcp_accept_loop};
+    use super::transport::{AcceptContext, spawn_tcp_accept_loop};
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::AtomicUsize;
@@ -884,7 +873,6 @@ fn router_middleware_attaches_request_id_and_counts_unmatched_routes() {
         let accept_ctx = AcceptContext {
             app,
             conn_sem: Arc::new(Semaphore::new(8)),
-            reject_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECT_WRITERS)),
             max_connections: 8,
             metrics: metrics.clone(),
             shutdown_rx,

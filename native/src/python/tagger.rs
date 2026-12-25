@@ -120,72 +120,76 @@ impl NativeTagger {
         worker_groups: usize,
         isa: &str,
     ) -> PyResult<Self> {
-        let _ = lock_engine_isa_arg(isa)?;
-        py.detach(|| -> crate::error::Result<Self> {
-            let groups = build_worker_groups(threads, worker_groups)?;
-            let total_threads: usize = groups.iter().map(|g| g.num_threads()).sum();
+        let isa_hold = lock_engine_isa_arg(isa)?;
+        let engine = py
+            .detach(|| -> crate::error::Result<Self> {
+                let groups = build_worker_groups(threads, worker_groups)?;
+                let total_threads: usize = groups.iter().map(|g| g.num_threads()).sum();
 
-            let mut numa_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
-            let mut replicas: Vec<Arc<PixaiTaggerModel>> = Vec::new();
-            let mut replica_for_group: Vec<usize> = Vec::with_capacity(groups.len());
+                let mut numa_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut replicas: Vec<Arc<PixaiTaggerModel>> = Vec::new();
+                let mut replica_for_group: Vec<usize> = Vec::with_capacity(groups.len());
 
-            if ram {
-                for wg in &groups {
-                    let node = wg.numa_node();
-                    let r_idx = if let Some(&idx) = numa_to_idx.get(&node) {
-                        idx
-                    } else {
-                        let path = model_dir.clone();
-                        let model = wg.install(|| -> crate::error::Result<PixaiTaggerModel> {
-                            let dir = ModelDir::load_ram(&path)?;
-                            PixaiTaggerModel::from_dir(&dir)
-                        })?;
-                        let idx = replicas.len();
-                        replicas.push(Arc::new(model));
-                        numa_to_idx.insert(node, idx);
-                        idx
-                    };
-                    replica_for_group.push(r_idx);
+                if ram {
+                    for wg in &groups {
+                        let node = wg.numa_node();
+                        let r_idx = if let Some(&idx) = numa_to_idx.get(&node) {
+                            idx
+                        } else {
+                            let path = model_dir.clone();
+                            let model =
+                                wg.install(|| -> crate::error::Result<PixaiTaggerModel> {
+                                    let dir = ModelDir::load_ram(&path)?;
+                                    PixaiTaggerModel::from_dir(&dir)
+                                })?;
+                            let idx = replicas.len();
+                            replicas.push(Arc::new(model));
+                            numa_to_idx.insert(node, idx);
+                            idx
+                        };
+                        replica_for_group.push(r_idx);
+                    }
+                } else {
+                    let dir = ModelDir::open(&model_dir)?;
+                    let model = Arc::new(PixaiTaggerModel::from_dir(&dir)?);
+                    replicas.push(model);
+                    replica_for_group.resize(groups.len(), 0);
                 }
-            } else {
-                let dir = ModelDir::open(&model_dir)?;
-                let model = Arc::new(PixaiTaggerModel::from_dir(&dir)?);
-                replicas.push(model);
-                replica_for_group.resize(groups.len(), 0);
-            }
 
-            let first = &replicas[0];
-            let meta = first.dir().metadata();
-            let precision = if first.dir().is_w8a8_quantized() {
-                "w8a8".to_owned()
-            } else {
-                meta.precision.clone()
-            };
-            let repo = meta
-                .repo
-                .as_deref()
-                .unwrap_or("pixai-labs/pixai-tagger-v1.0");
-            let rev = meta.revision.as_deref().unwrap_or("main");
-            let model_id = format!("{repo}@{rev}");
-            let config_json = serde_json::to_string(&meta.extra)
-                .map_err(|e| Error::new(format!("serialize tagger config extra: {e}")))?;
-            let image_size = first.config().img_size;
-            let num_classes = first.config().num_classes;
+                let first = &replicas[0];
+                let meta = first.dir().metadata();
+                let precision = if first.dir().is_w8a8_quantized() {
+                    "w8a8".to_owned()
+                } else {
+                    meta.precision.clone()
+                };
+                let repo = meta
+                    .repo
+                    .as_deref()
+                    .unwrap_or("pixai-labs/pixai-tagger-v1.0");
+                let rev = meta.revision.as_deref().unwrap_or("main");
+                let model_id = format!("{repo}@{rev}");
+                let config_json = serde_json::to_string(&meta.extra)
+                    .map_err(|e| Error::new(format!("serialize tagger config extra: {e}")))?;
+                let image_size = first.config().img_size;
+                let num_classes = first.config().num_classes;
 
-            Ok(Self {
-                replicas,
-                groups,
-                replica_for_group,
-                next_group: AtomicUsize::new(0),
-                model_id,
-                precision,
-                config_json,
-                image_size,
-                num_classes,
-                total_threads,
+                Ok(Self {
+                    replicas,
+                    groups,
+                    replica_for_group,
+                    next_group: AtomicUsize::new(0),
+                    model_id,
+                    precision,
+                    config_json,
+                    image_size,
+                    num_classes,
+                    total_threads,
+                })
             })
-        })
-        .map_err(to_py_err)
+            .map_err(to_py_err)?;
+        isa_hold.commit();
+        Ok(engine)
     }
 
     #[getter]

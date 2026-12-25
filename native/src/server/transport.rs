@@ -9,11 +9,10 @@ use axum::Router;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -460,96 +459,34 @@ fn spawn_http1_connection<I>(
     });
 }
 
-const REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
-pub(super) const MAX_CONCURRENT_REJECT_WRITERS: usize = 8;
-
-fn connection_limit_response() -> &'static [u8] {
-    static RESPONSE: OnceLock<Vec<u8>> = OnceLock::new();
-    RESPONSE
-        .get_or_init(|| {
-            let body = r#"{"error":{"message":"server connection limit reached","type":"server_error","param":null,"code":"connection_limit"}}"#;
-            format!(
-                "HTTP/1.1 503 Service Unavailable\r\n\
-                 Content-Type: application/json\r\n\
-                 Retry-After: 1\r\n\
-                 Connection: close\r\n\
-                 Content-Length: {}\r\n\
-                 \r\n\
-                 {body}",
-                body.len()
-            )
-            .into_bytes()
-        })
-        .as_slice()
-}
-
-async fn write_all_and_shutdown<I: AsyncWrite + Unpin>(stream: &mut I, mut bytes: &[u8]) {
-    while !bytes.is_empty() {
-        let res = std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, bytes)).await;
-        match res {
-            Ok(0) | Err(_) => return,
-            Ok(n) => bytes = &bytes[n..],
-        }
-    }
-    let _ = std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await;
-    let _ = std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_shutdown(cx)).await;
-}
-
-async fn drain_until_eof<I: AsyncRead + Unpin>(stream: &mut I, limit: usize) {
-    let mut buf = [0u8; 512];
-    let mut drained = 0usize;
-    while drained < limit {
-        let mut read_buf = ReadBuf::new(&mut buf);
-        let res =
-            std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, &mut read_buf)).await;
-        let n = read_buf.filled().len();
-        if res.is_err() || n == 0 {
-            break;
-        }
-        drained += n;
-    }
-}
-
-fn spawn_connection_limit_reject<I>(
-    mut stream: I,
-    reject_sem: &Arc<Semaphore>,
-    mut hard_close_rx: watch::Receiver<bool>,
-    conn_tasks: &mut tokio::task::JoinSet<()>,
-) where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let Ok(permit): std::result::Result<OwnedSemaphorePermit, _> =
-        reject_sem.clone().try_acquire_owned()
-    else {
-        // Under an active connection flood, drop immediately rather than letting rejection tasks
-        // accumulate file descriptors beyond the small headroom reserved in `compute_max_connections`.
-        drop(stream);
-        return;
-    };
-    conn_tasks.spawn(async move {
-        let _permit = permit;
-        let write_and_close = async {
-            write_all_and_shutdown(&mut stream, connection_limit_response()).await;
-            // Drain unread request bytes briefly so closing the socket delivers the 503 cleanly
-            // instead of sending TCP RST while the client is still reading the response.
-            drain_until_eof(&mut stream, 4096).await;
-        };
-        tokio::select! {
-            _ = tokio::time::timeout(REJECT_WRITE_TIMEOUT, write_and_close) => {}
-            _ = hard_close_rx.wait_for(|&v| v) => {}
-        }
-    });
-}
-
 #[derive(Clone)]
 pub(super) struct AcceptContext {
     pub(super) app: Router,
     pub(super) conn_sem: Arc<Semaphore>,
-    pub(super) reject_sem: Arc<Semaphore>,
     pub(super) max_connections: usize,
     pub(super) metrics: Arc<ServerMetrics>,
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) hard_close_rx: watch::Receiver<bool>,
+}
+
+/// Take a connection permit for a stream that the listener accepted.
+///
+/// At the limit this waits. The accept loop then accepts nothing more, and later connections queue
+/// in the listen backlog until a connection ends. An idle listener holds no permit, so the TCP and
+/// the Unix listener cannot take capacity from each other. Returns `None` if shutdown starts first.
+async fn connection_permit(
+    ctx: &mut AcceptContext,
+    transport: &'static str,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(permit) = ctx.conn_sem.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    ctx.metrics
+        .warn_connection_limit(transport, ctx.max_connections);
+    tokio::select! {
+        _ = ctx.shutdown_rx.wait_for(|&v| v) => None,
+        res = ctx.conn_sem.clone().acquire_owned() => res.ok(),
+    }
 }
 
 pub(super) fn spawn_tcp_accept_loop(
@@ -567,29 +504,18 @@ pub(super) fn spawn_tcp_accept_loop(
             match accepted {
                 Ok((stream, _peer)) => {
                     let _ = stream.set_nodelay(true);
-                    match ctx.conn_sem.clone().try_acquire_owned() {
-                        Ok(permit) => {
-                            let guard = ActiveConnectionGuard::new(permit, ctx.metrics.clone());
-                            spawn_http1_connection(
-                                stream,
-                                ctx.app.clone(),
-                                guard,
-                                ctx.shutdown_rx.clone(),
-                                ctx.hard_close_rx.clone(),
-                                &mut conn_tasks,
-                            );
-                        }
-                        Err(_) => {
-                            ctx.metrics
-                                .record_connection_rejected("tcp", ctx.max_connections);
-                            spawn_connection_limit_reject(
-                                stream,
-                                &ctx.reject_sem,
-                                ctx.hard_close_rx.clone(),
-                                &mut conn_tasks,
-                            );
-                        }
-                    }
+                    let Some(permit) = connection_permit(&mut ctx, "tcp").await else {
+                        break;
+                    };
+                    let guard = ActiveConnectionGuard::new(permit, ctx.metrics.clone());
+                    spawn_http1_connection(
+                        stream,
+                        ctx.app.clone(),
+                        guard,
+                        ctx.shutdown_rx.clone(),
+                        ctx.hard_close_rx.clone(),
+                        &mut conn_tasks,
+                    );
                 }
                 Err(err) => {
                     warn!(event = "accept_error", transport = "tcp", err = %err);
@@ -616,29 +542,20 @@ pub(super) fn spawn_uds_accept_loop(
                 res = listener.accept() => res,
             };
             match accepted {
-                Ok((stream, _peer)) => match ctx.conn_sem.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        let guard = ActiveConnectionGuard::new(permit, ctx.metrics.clone());
-                        spawn_http1_connection(
-                            stream,
-                            ctx.app.clone(),
-                            guard,
-                            ctx.shutdown_rx.clone(),
-                            ctx.hard_close_rx.clone(),
-                            &mut conn_tasks,
-                        );
-                    }
-                    Err(_) => {
-                        ctx.metrics
-                            .record_connection_rejected("unix", ctx.max_connections);
-                        spawn_connection_limit_reject(
-                            stream,
-                            &ctx.reject_sem,
-                            ctx.hard_close_rx.clone(),
-                            &mut conn_tasks,
-                        );
-                    }
-                },
+                Ok((stream, _peer)) => {
+                    let Some(permit) = connection_permit(&mut ctx, "unix").await else {
+                        break;
+                    };
+                    let guard = ActiveConnectionGuard::new(permit, ctx.metrics.clone());
+                    spawn_http1_connection(
+                        stream,
+                        ctx.app.clone(),
+                        guard,
+                        ctx.shutdown_rx.clone(),
+                        ctx.hard_close_rx.clone(),
+                        &mut conn_tasks,
+                    );
+                }
                 Err(err) => {
                     warn!(event = "accept_error", transport = "unix", err = %err);
                     tokio::time::sleep(Duration::from_millis(25)).await;

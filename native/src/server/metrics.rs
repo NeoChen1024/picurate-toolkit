@@ -99,7 +99,6 @@ pub(super) struct ServerMetrics {
     pub(super) decode_bytes: AtomicUsize,
     pub(super) decode_bytes_peak: AtomicUsize,
     pub(super) active_connections: AtomicUsize,
-    pub(super) connections_rejected: AtomicU64,
     last_conn_limit_warn: std::sync::Mutex<Option<Instant>>,
     pub(super) in_flight_requests: AtomicUsize,
     pub(super) active_compute_jobs: AtomicUsize,
@@ -133,7 +132,6 @@ impl Default for ServerMetrics {
             decode_bytes: AtomicUsize::new(0),
             decode_bytes_peak: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
-            connections_rejected: AtomicU64::new(0),
             last_conn_limit_warn: std::sync::Mutex::new(None),
             in_flight_requests: AtomicUsize::new(0),
             active_compute_jobs: AtomicUsize::new(0),
@@ -163,12 +161,9 @@ impl ServerMetrics {
         format!("r{seq:06}")
     }
 
-    pub(super) fn record_connection_rejected(
-        &self,
-        transport: &'static str,
-        max_connections: usize,
-    ) {
-        let rejected_total = self.connections_rejected.fetch_add(1, Ordering::Relaxed) + 1;
+    /// Log that the connection limit is reached, at most one line per 5 s. New connections wait
+    /// for a free slot, so without this line a full server looks like a hung one.
+    pub(super) fn warn_connection_limit(&self, transport: &'static str, max_connections: usize) {
         let should_warn = {
             let mut last = self
                 .last_conn_limit_warn
@@ -187,8 +182,7 @@ impl ServerMetrics {
                 event = "connection_limit",
                 transport,
                 max_connections,
-                rejected_total,
-                "connection limit reached; rejecting connection with HTTP 503"
+                "connection limit reached; new connections wait for a free slot"
             );
         }
     }
@@ -507,8 +501,6 @@ pub(super) fn render_prometheus_text(state: &AppState) -> String {
          picurate_cpu_active_connections {}\n\
          # TYPE picurate_cpu_max_connections gauge\n\
          picurate_cpu_max_connections {}\n\
-         # TYPE picurate_cpu_connections_rejected_total counter\n\
-         picurate_cpu_connections_rejected_total {}\n\
          # TYPE picurate_cpu_in_flight_requests gauge\n\
          picurate_cpu_in_flight_requests {}\n\
          # TYPE picurate_cpu_active_compute_jobs gauge\n\
@@ -539,7 +531,6 @@ pub(super) fn render_prometheus_text(state: &AppState) -> String {
         m.decode_bytes.load(Ordering::Relaxed),
         m.active_connections.load(Ordering::Relaxed),
         state.max_connections,
-        m.connections_rejected.load(Ordering::Relaxed),
         m.in_flight_requests.load(Ordering::Relaxed),
         m.active_compute_jobs.load(Ordering::Relaxed),
         m.images_downscaled.load(Ordering::Relaxed),

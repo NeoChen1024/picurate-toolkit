@@ -216,13 +216,11 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     );
 
     let app = routes::build_router(state.clone());
-    let reject_sem = Arc::new(Semaphore::new(transport::MAX_CONCURRENT_REJECT_WRITERS));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (hard_close_tx, hard_close_rx) = watch::channel(false);
     let accept_ctx = transport::AcceptContext {
         app,
         conn_sem,
-        reject_sem,
         max_connections,
         metrics: state.metrics.clone(),
         shutdown_rx: shutdown_rx.clone(),

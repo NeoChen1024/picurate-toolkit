@@ -400,21 +400,18 @@ class ReviewDB:
                     if old_status == "decided":
                         stats.reopened += 1
                 if not untouched and new_status == "decided":
-                    # A human-decided group whose kept file changed on disk reopens so the decision is reviewed
-                    # against the replacement file rather than keeping losers excluded on stale metadata.
-                    kept_changed = any(
-                        bool(old_member_rows[r.id]["keep"])
-                        and (
-                            r.size != old_member_rows[r.id]["size"]
-                            or r.width != old_member_rows[r.id]["width"]
-                            or r.height != old_member_rows[r.id]["height"]
-                            or r.format != old_member_rows[r.id]["format"]
-                            or abs(r.mtime - old_member_rows[r.id]["mtime"]) > 1e-6
-                        )
+                    # The reviewer compared the files that were on disk then. If any member changed since, kept or
+                    # rejected, the group reopens with its ticks: the decision is made again against the new file.
+                    member_changed = any(
+                        r.size != old_member_rows[r.id]["size"]
+                        or r.width != old_member_rows[r.id]["width"]
+                        or r.height != old_member_rows[r.id]["height"]
+                        or r.format != old_member_rows[r.id]["format"]
+                        or abs(r.mtime - old_member_rows[r.id]["mtime"]) > 1e-6
                         for r in records
                         if r.id in old_member_rows
                     )
-                    if kept_changed:
+                    if member_changed:
                         new_status = "pending"
                         append_history = True
                         if old_status == "decided":

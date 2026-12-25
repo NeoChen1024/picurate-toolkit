@@ -246,6 +246,24 @@ def has_live_kept_copy(
     return False
 
 
+def changed_since_recorded(
+    project: Project,
+    state: dict,
+    path: Path,
+    target_st: os.stat_result,
+    hashes: dict[bytes, tuple[float, bytes]],
+) -> bool:
+    """Whether the file at ``path`` is no longer the file its exclusion was decided on. The file must have the size
+    and mtime that the project records. A duplicate loser was matched from its row in ``embeddings.sqlite``, so it
+    also needs that row, with the mtime of the file. The contents are not read."""
+    item = state["item_id"]
+    if not matches_recorded_stat(project, item, path):
+        return True
+    if state["excluded_by"]["by"] != "dedupe":
+        return False
+    return item not in hashes or abs(target_st.st_mtime - hashes[item][0]) > 1e-3
+
+
 def can_retrash_on_rollback(
     project: Project,
     item: bytes,
@@ -317,6 +335,12 @@ def active_kept_inodes(project: Project, states: Sequence[dict]) -> set[tuple[in
     return inodes
 
 
+_CHANGED_MESSAGE = (
+    "Not trashing %s: the file is not verified as the file that was excluded (its size or mtime differs from the "
+    "project's record or from its embeddings row; run 'picurate project sync' and 'picurate dedupe run')"
+)
+
+
 def trash_candidates(project: Project, move_type: str = "all") -> list[dict]:
     """States of the excluded images ``gc --trash-excluded`` would move."""
     if move_type not in MOVE_TYPES:
@@ -350,6 +374,9 @@ def trash_candidates(project: Project, move_type: str = "all") -> list[dict]:
             continue
         if not orig.is_symlink() and loser_inode in protected_inodes:
             logger.warning("Not trashing %s: an active item in the project shares the same file on disk", orig)
+            continue
+        if changed_since_recorded(project, state, orig, target_st, hashes):
+            logger.warning(_CHANGED_MESSAGE, orig)
             continue
         out.append(state)
     if unverified and not hashes:
@@ -408,7 +435,6 @@ def trash_excluded(
         item = state["item_id"]
         orig = project.original_path(item)
         try:
-            lst = orig.lstat()
             target_st = orig.stat()
         except OSError as error:
             logger.error("Cannot stat %s before moving to the trash: %s", orig, error)
@@ -420,16 +446,13 @@ def trash_excluded(
         if not orig.is_symlink() and loser_inode in protected_inodes:
             logger.warning("Not trashing %s: an active item in the project shares the same file on disk", orig)
             continue
+        if changed_since_recorded(project, state, orig, target_st, hashes):
+            logger.warning(_CHANGED_MESSAGE, orig)
+            continue
         with project._lock:
             project.db.execute("BEGIN")
             try:
                 project._write(item, TRASHED, "true", op)
-                if (lst.st_size, lst.st_mtime_ns) != (project.items[item]["size"], project.items[item]["mtime_ns"]):
-                    project.db.execute(
-                        "UPDATE items SET size = ?, mtime_ns = ? WHERE id = ?",
-                        (lst.st_size, lst.st_mtime_ns, item),
-                    )
-                    project.items[item].update(size=lst.st_size, mtime_ns=lst.st_mtime_ns)
                 project.db.execute("COMMIT")
             except BaseException:
                 project.db.execute("ROLLBACK")
