@@ -1,4 +1,4 @@
-"""``picurate-tag``: Danbooru-tag captions with the PixAI tagger.
+"""``picurate tag``: Danbooru-tag captions with the PixAI tagger.
 
 * ``run``: tag a directory and write captions next to its images in one go (no database).
 * ``update``: tag a project's images into its ``tags.sqlite``; resumable, incremental by mtime.
@@ -185,6 +185,23 @@ def _print_frequency(counts: Counter[str]) -> None:
         click.echo(f"{tag}: {n}")
 
 
+class CaptionFileError(RuntimeError):
+    """A caption file cannot be read or written; the message names the file and the image."""
+
+
+def _refuse_shared_caption_files(owners: dict[str, list[str]]) -> None:
+    """``owners``: caption file -> the images whose caption goes there. Two images with one caption file would
+    overwrite each other's caption, so this refuses before anything is written."""
+    collisions = [(caption, images) for caption, images in owners.items() if len(images) > 1]
+    if collisions:
+        first_caption, first_images = collisions[0]
+        extra = f" (and {len(collisions) - 1} other collision(s))" if len(collisions) > 1 else ""
+        raise click.ClickException(
+            f"Multiple images map to the same caption file {first_caption}: {', '.join(first_images)}{extra}. "
+            "Rename colliding stems or write captions to JSON/JSONL with --output-path."
+        )
+
+
 class CaptionWriter:
     """Writes captions as files next to the images, or collects them for one JSON/JSONL file at the end."""
 
@@ -230,12 +247,17 @@ class CaptionWriter:
                 or txt_norm in self._protected_paths
                 or (os.path.exists(txt) and os.path.exists(path) and os.path.samefile(txt, path))
             ):
-                raise RuntimeError(f"Refusing to overwrite image file {txt} with caption for {path}")
+                raise CaptionFileError(f"Refusing to overwrite image file {txt} with caption for {path}")
             text = caption.text
-            if self.existing == "append" and os.path.exists(txt):
-                with open(txt, encoding="utf-8") as f:
-                    text = append_tags(f.read(), caption.entries, self.separator)
-            write_text_atomic(txt, text + "\n")
+            try:
+                if self.existing == "append" and os.path.exists(txt):
+                    with open(txt, encoding="utf-8") as f:
+                        text = append_tags(f.read(), caption.entries, self.separator)
+                write_text_atomic(txt, text + "\n")
+            except UnicodeDecodeError as exc:
+                raise CaptionFileError(f"Cannot add tags to caption file {txt} of {path}: it is not UTF-8 text ({exc})") from exc
+            except OSError as exc:
+                raise CaptionFileError(f"Cannot write caption file {txt} of {path}: {exc}") from exc
         self.counts.update(caption.entries)
         if self.debug:
             logger.info("%s:", path)
@@ -254,6 +276,13 @@ class CaptionWriter:
 def _interrupted(what: str) -> click.exceptions.Exit:
     logger.warning("Interrupted. %s", what)
     return click.exceptions.Exit(130)
+
+
+def _export_failed(target: Path, error: OSError, written: int) -> click.ClickException:
+    return click.ClickException(
+        f"Cannot read or write caption file {target}: {error}\n"
+        f"{written} caption files written; run the same command again to finish."
+    )
 
 
 def _project(project_dir: str, lock: bool = True) -> Project:
@@ -528,14 +557,7 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
         for item in all_images:
             cap_norm = os.path.normcase(os.path.abspath(_caption_path(image_dir, item.path, writer.extension)))
             by_caption.setdefault(cap_norm, []).append(item.path)
-        collisions = [(cap, owners) for cap, owners in by_caption.items() if len(owners) > 1]
-        if collisions:
-            first_cap, first_owners = collisions[0]
-            extra = f" (and {len(collisions) - 1} other collision(s))" if len(collisions) > 1 else ""
-            raise click.ClickException(
-                f"Multiple images map to the same caption file {first_cap}: {', '.join(first_owners)}{extra}. "
-                "Rename colliding stems or write captions to JSON/JSONL with --output-path."
-            )
+        _refuse_shared_caption_files(by_caption)
     images = [i for i in all_images if not writer.has_caption(i.path)] if writer.existing == "skip" else all_images
     logger.info("%d images to tag", len(images))
     if not images:
@@ -545,11 +567,18 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
     captioner = Captioner(Vocabulary.from_config(tagger.config), options)
     _log_thresholds(captioner)
 
+    caption_failures = 0
+
     def finish(records: list[ImageRecord], pending: PendingProbs) -> None:
+        nonlocal caption_failures
         probs = tagger.collect(pending)
         captions = captioner.caption_batch(probs, [r.width for r in records], [r.height for r in records])
         for rec, cap in zip(records, captions):
-            writer.write(rec, cap)
+            try:
+                writer.write(rec, cap)
+            except CaptionFileError as exc:
+                caption_failures += 1
+                logger.warning("Skipping %s: %s", os.path.join(image_dir, rec.path), exc)
 
     with tqdm.tqdm(total=len(images), desc="Tagging", unit="image") as bar:
         try:
@@ -574,7 +603,11 @@ def run(image_dir: str, recursive: bool, include_hidden: bool, verbose: bool, **
         finally:
             tagger.close()
     writer.close(frequency)
-    logger.info("Tagged %d of %d images", done, len(images))
+    written = max(0, done - caption_failures)
+    if caption_failures:
+        logger.warning("Tagged %d of %d images (%d skipped due to caption file errors)", written, len(images), caption_failures)
+    else:
+        logger.info("Tagged %d of %d images", done, len(images))
 
 
 @cli.command()
@@ -757,7 +790,8 @@ def export(project_dir: str, dry_run: bool, force: bool, output_path: str | None
 
     An existing caption file is replaced only when it holds the caption imported from it or the one the last export
     wrote; anything else was edited outside the project and is skipped and listed, unless --force. Each file is
-    written under a temporary name and renamed into place.
+    written under a temporary name and renamed into place. Two images in one folder that share a caption stem
+    (a.png and a.jpg) are refused unless --output-path collects the captions in one file.
     """
     setup_logging(verbose)
     output_path = _output_path(output_path)
@@ -774,6 +808,13 @@ def export(project_dir: str, dry_run: bool, force: bool, output_path: str | None
     pending: list[tuple[bytes, bytes]] = []
     try:
         states = [s for s in project.states() if not s["excluded"] and not project.items[s["item_id"]]["missing"]]
+        if not output_path:
+            by_caption: dict[str, list[str]] = {}
+            for state in states:
+                if state["caption"].strip():
+                    image = project.original_path(state["item_id"])
+                    by_caption.setdefault(os.path.normcase(os.path.abspath(image.with_suffix(".txt"))), []).append(str(image))
+            _refuse_shared_caption_files(by_caption)
         for state in tqdm.tqdm(states, desc="Exporting", unit="image", disable=dry_run):
             item, caption = state["item_id"], state["caption"]
             if not caption.strip():
@@ -791,7 +832,10 @@ def export(project_dir: str, dry_run: bool, force: bool, output_path: str | None
             text = caption if caption.endswith("\n") else caption + "\n"
             data = text.encode("utf-8")
             if target.exists():
-                existing = target.read_bytes()
+                try:
+                    existing = target.read_bytes()
+                except OSError as exc:
+                    raise _export_failed(target, exc, 0 if dry_run else written) from exc
                 if existing == data:
                     unchanged += 1
                     if recorded.get(item) != blake3(existing).digest():
@@ -808,7 +852,10 @@ def export(project_dir: str, dry_run: bool, force: bool, output_path: str | None
                 click.echo(f"Would {'replace' if target.exists() else 'write'} {target}", err=True)
                 written += 1
                 continue
-            write_text_atomic(target, text)
+            try:
+                write_text_atomic(target, text)
+            except OSError as exc:
+                raise _export_failed(target, exc, 0 if dry_run else written) from exc
             written += 1
             pending.append((item, blake3(data).digest()))
             if len(pending) >= SIDECAR_BATCH:

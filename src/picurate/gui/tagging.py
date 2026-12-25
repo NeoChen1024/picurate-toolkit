@@ -197,7 +197,10 @@ class TaggingWorkspace(QWidget):
         right = QWidget()
         right_box = QVBoxLayout(right)
         right_box.setContentsMargins(12, 10, 14, 10)
+        # Attached before the widgets are added: a widget that is added to a layout without a parent stays owned by
+        # Python, and Qt and Python then both delete it when the workspace goes away.
         right_hdr = QHBoxLayout()
+        right_box.addLayout(right_hdr)
         lbl = QLabel("Live Caption Preview")
         lbl.setObjectName("SectionTitle")
         right_hdr.addWidget(lbl)
@@ -209,7 +212,6 @@ class TaggingWorkspace(QWidget):
         self.resample_btn.clicked.connect(lambda: self._load_samples(random_pick=True))
         right_hdr.addWidget(self.sample_count)
         right_hdr.addWidget(self.resample_btn)
-        right_box.addLayout(right_hdr)
 
         self.preview_scroll = QScrollArea()
         self.preview_scroll.setWidgetResizable(True)
@@ -224,6 +226,9 @@ class TaggingWorkspace(QWidget):
         split.setSizes([380, 900])
 
     def set_project(self, project: Project | None) -> None:
+        # A sample job reads the project of this workspace on a pool thread, and the caller closes that project next:
+        # no job may still run when the project is replaced.
+        self.pool.waitForDone()
         self.project = project
         self.refresh()
 
@@ -386,12 +391,14 @@ class TaggingWorkspace(QWidget):
                     img = thumbnail(src, (112, 112))
                     if img is not None:
                         thumbs[item] = img
-                return samples, thumbs
+                return project, samples, thumbs
 
         self.pool.start(Job(load).connect(self._samples_loaded, lambda err: self._clear_previews(err)))
 
     def _samples_loaded(self, res) -> None:
-        samples, thumbs = res
+        project, samples, thumbs = res
+        if project is not self.project:
+            return  # the samples of a project that was closed in the meantime
         self.sample_items = samples
         self.sample_thumbs = {k: QPixmap.fromImage(v) for k, v in thumbs.items()}
         self._render_previews()
@@ -500,6 +507,9 @@ class TaggingWorkspace(QWidget):
         try:
             with TagDB(str(path)) as store:
                 store.set_caption_options({"options": opts.to_json(), "combine": combine})
+        except TagDBMismatchError as exc:
+            QMessageBox.warning(self, "Tag Database", str(exc))
+            return
         finally:
             self.project.unlock("tags")
         self.validation_label.setStyleSheet(f"color: {SUCCESS};")

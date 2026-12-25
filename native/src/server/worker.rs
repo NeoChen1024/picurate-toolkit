@@ -13,13 +13,12 @@ use super::scheduler::{
     PendingTextRequest, SharedWorkQueue, SteppableJob, TokenizedTextPayload, WorkItem, check_live,
 };
 use crate::engine::{InputPart, InputSample, encode_gemma_samples, encode_siglip_samples};
-use crate::error::Error;
 use crate::image::{GEMMA_PATCH, GEMMA_POOLING, patchify_gemma_downscaled};
 use crate::ops::{l2_normalize_prefix_rows, l2_normalize_rows};
 use crate::runtime::WorkerGroup;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::error;
 
@@ -734,14 +733,20 @@ async fn execute_text_turn(
     let wg = group.clone();
     let worker_models = models.clone();
     let slices_cl = slices.clone();
-    let drain_cut = state.drain.cut.clone();
-    let (returned_batch, step_res) = tokio::task::spawn_blocking(move || {
+    // A batch of one request stops when that request is abandoned. A batch of several requests
+    // has its own flag, which `wait_for_text_batch` sets when the last member is abandoned.
+    let (abort_flag, member_flags) = if batch.len() == 1 {
+        (batch[0].meta.abandoned_flag.clone(), Vec::new())
+    } else {
+        let members = batch
+            .iter()
+            .map(|req| req.meta.abandoned_flag.clone())
+            .collect();
+        (Arc::new(AtomicBool::new(false)), members)
+    };
+    let batch_abort = abort_flag.clone();
+    let task = tokio::task::spawn_blocking(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let abort_flag = if batch.len() == 1 {
-                batch[0].meta.abandoned_flag.clone()
-            } else {
-                drain_cut
-            };
             wg.install_cancellable(abort_flag, || {
                 compute_tokenized_text_subbatch(&worker_models, model_kind, &batch, &slices_cl)
             })
@@ -764,16 +769,18 @@ async fn execute_text_turn(
             }
         };
         (batch, res)
-    })
-    .await
-    .unwrap_or_else(|join_err| {
-        (
-            Vec::new(),
-            Err(ApiError::internal(format!(
-                "inference worker failed: {join_err}"
-            ))),
-        )
     });
+    let (returned_batch, step_res) =
+        wait_for_text_batch(work_queue, task, &member_flags, &batch_abort)
+            .await
+            .unwrap_or_else(|join_err| {
+                (
+                    Vec::new(),
+                    Err(ApiError::internal(format!(
+                        "inference worker failed: {join_err}"
+                    ))),
+                )
+            });
     let elapsed_us = u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     match step_res {
@@ -820,6 +827,35 @@ async fn execute_text_turn(
     }
 }
 
+/// Wait for the blocking task of a text batch. If the batch has several requests, set
+/// `batch_abort` when every one of them is abandoned, so that the batch stops between two
+/// transformer layers as a batch of one request does. `member_flags` is empty for one request.
+async fn wait_for_text_batch<T>(
+    work_queue: &SharedWorkQueue,
+    task: tokio::task::JoinHandle<T>,
+    member_flags: &[Arc<AtomicBool>],
+    batch_abort: &AtomicBool,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    if member_flags.is_empty() {
+        return task.await;
+    }
+    tokio::pin!(task);
+    loop {
+        // Register before the flags are read: a request sets its flag and then notifies.
+        let notified = work_queue.abandon_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if member_flags.iter().all(|flag| flag.load(Ordering::Acquire)) {
+            batch_abort.store(true, Ordering::Release);
+            return task.await;
+        }
+        tokio::select! {
+            joined = &mut task => return joined,
+            _ = notified => {}
+        }
+    }
+}
+
 /// Unified Stage-3 executor for every `SteppableJob` (EmbeddingGemma multimodal, SigLIP2 images, PixAI tagger).
 async fn execute_steppable_turn(
     state: &Arc<AppState>,
@@ -856,7 +892,7 @@ async fn execute_steppable_turn(
             })
         }));
         match outcome {
-            Ok(res) => Ok((job, res)),
+            Ok(res) => (job, res),
             Err(payload) => {
                 let msg = panic_payload_message(payload);
                 error!(
@@ -866,7 +902,15 @@ async fn execute_steppable_turn(
                     req = %req_id_cl,
                     panic = ?msg,
                 );
-                Err(Error::new(format!("inference worker panicked: {msg}")))
+                // The closure above only borrowed the job, so the job is still here and its
+                // client can get the reason. A panic can leave the job state half updated, so
+                // the job ends with this error and never runs again.
+                let worker = match &job.payload {
+                    HeavyPayload::Embeddings(_) => "inference worker",
+                    HeavyPayload::Tag(_) => "tagger worker",
+                };
+                let error = ApiError::internal(format!("{worker} panicked: {msg}"));
+                (job, Err(error))
             }
         }
     })
@@ -875,7 +919,7 @@ async fn execute_steppable_turn(
     let elapsed_us = u64::try_from(compute_started.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     match joined {
-        Ok(Ok((mut job, Ok(done)))) => {
+        Ok((mut job, Ok(done))) => {
             job.meta.add_compute(elapsed_us);
             if done {
                 deliver_steppable_result(models, job, wg_id);
@@ -883,12 +927,8 @@ async fn execute_steppable_turn(
                 work_queue.requeue_steppable_back(live);
             }
         }
-        Ok(Ok((job, Err(api_err)))) => {
+        Ok((job, Err(api_err))) => {
             job.send_error(api_err);
-        }
-        Ok(Err(_panic_err)) => {
-            // `job` was consumed inside the panicking closure; its dropped `oneshot::Sender`
-            // wakes `await_worker_response` immediately with an HTTP 500 internal error.
         }
         Err(join_err) => {
             error!(

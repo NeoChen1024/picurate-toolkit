@@ -20,7 +20,15 @@ import numpy as np
 import PIL.Image
 from blake3 import blake3
 
-from ..common.images import ALPHA_BG_GREY128, ImageRecord, Item, Roots, canonicalize_pil_rgb, exif_oriented_size
+from ..common.images import (
+    ALPHA_BG_GREY128,
+    ImageRecord,
+    Item,
+    Roots,
+    canonicalize_pil_rgb,
+    exif_oriented_size,
+    load_native_module,
+)
 from ..common.native_client import DEFAULT_SIGLIP_SEQ_LEN, SIGLIP_IMAGE_TOWER, NativeDaemonClient, NativeDaemonError
 
 if TYPE_CHECKING:
@@ -44,12 +52,7 @@ Preprocessed = tuple[np.ndarray, np.ndarray]
 
 
 def _load_native_module() -> Any | None:
-    try:
-        import picurate_native
-
-        return picurate_native
-    except ImportError:
-        return None
+    return load_native_module()
 
 
 def _resolve_torch_dtype(dtype: str):
@@ -149,6 +152,7 @@ class CLIPImageEncoder:
         # Embeddings depend on the patch budget, so it is part of the identity a database is bound to.
         self.model_id = f"{name}@{seq_len}"
         self.preprocess = _NaFlexPreprocess(seq_len, self.array_dtype)
+        self._logged_preprocess: str | None = None
         if compile:
             self.model.compile_blocks()
         self._forward = self.model
@@ -219,11 +223,17 @@ class CLIPImageEncoder:
         Returns the number of stored images, or ``None`` if ``picurate_native`` is not installed (letting the caller
         fall back to ``run_pipeline``).
         """
-        native = _load_native_module()
-        if native is None:
-            return None
         if not candidates:
             return 0
+        native = _load_native_module()
+        if native is None:
+            if self._logged_preprocess != "pillow":
+                self._logged_preprocess = "pillow"
+                logger.info("Preprocessing images with Python/Pillow pipeline (picurate_native unavailable)")
+            return None
+        if self._logged_preprocess != "native":
+            self._logged_preprocess = "native"
+            logger.info("Preprocessing images with picurate_native Rust prefetcher")
 
         torch = self._torch
         is_cuda = self.device.startswith("cuda")
@@ -431,8 +441,9 @@ class NativeImageEncoder:
 
     Queries ``/v1/models`` on startup to check that full SigLIP2 image weights are loaded with ``patch_budget == seq_len``
     and binds ``self.model_id`` to the daemon's precision-qualified ``bound_database_model_id``
-    (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or ``...:native-w8a8@<seq_len>``), preventing
-    silent mixing of PyTorch FP16, native FP32 and native W8A8 embeddings in ``embeddings.sqlite``.
+    (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or ``...:native-w8a8+<isa>@<seq_len>``),
+    preventing silent mixing of PyTorch FP16, native FP32 and native W8A8 embeddings of different ISA tiers in
+    ``embeddings.sqlite``.
     """
 
     def __init__(self, endpoint: str, *, seq_len: int = default_seq_len):
@@ -443,7 +454,7 @@ class NativeImageEncoder:
         info = self._client.siglip_info(expected_seq_len=seq_len, require_image=True)
         self.endpoint = info.endpoint
         self.precision = info.precision
-        self.encoder_dtype = f"native-{self.precision}"
+        self.encoder_dtype = info.dtype_name
         self.seq_len = info.patch_budget
         self.model_id = info.bound_database_model_id
         self.preprocess = _NativeImagePreprocess()
@@ -614,7 +625,10 @@ class NativeImageEncoder:
         return stored_total
 
     def close(self) -> None:
-        self._pool.shutdown(wait=True)
+        # Nobody collects results any more (the run ended, failed or was interrupted). Without the cancel, a request
+        # thread would wait for its timeout and retries before the command could exit.
+        self._client.cancel()
+        self._pool.shutdown(wait=True, cancel_futures=True)
         self._client.close()
 
 
@@ -633,9 +647,9 @@ class NativeLocalImageEncoder:
     """In-process native Rust CPU SigLIP2 encoder backed by ``picurate_native.NativeSiglip2``.
 
     Uses 2 MiB THP NUMA-local weight replicas (``ram=True``) for batch ``dedupe`` / ``update-db`` runs and instant
-    file-backed ``mmap`` (``ram=False``) for interactive ``picurate-curate`` queries. Shares the exact database
+    file-backed ``mmap`` (``ram=False``) for interactive ``picurate gui`` Culling queries. Shares the exact database
     ``model_id`` format (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or
-    ``...:native-w8a8@<seq_len>``) with ``picurate-cpu serve``. Nothing here imports PyTorch.
+    ``...:native-w8a8+<isa>@<seq_len>``) with ``picurate-cpu serve``. Nothing here imports PyTorch.
     """
 
     def __init__(
@@ -667,7 +681,7 @@ class NativeLocalImageEncoder:
             raise ValueError(f"SigLIP2 model directory {model_dir!r} is text-only; image encoding needs full weights")
         self.model_dir = self._engine.model_dir
         self.precision = self._engine.precision
-        self.encoder_dtype = f"native-{self.precision}"
+        self.encoder_dtype = self._engine.dtype_name
         self.seq_len = self._engine.seq_len
         self.model_id = self._engine.model_id
         self.preprocess = _NativeRgbPreprocess()

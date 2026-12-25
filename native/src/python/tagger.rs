@@ -1,6 +1,6 @@
 //! PyO3 bindings for `NativeTagger`, `TaggerFileStreamer`, and `NativeCaptioner`.
 
-use super::{failure_to_py, meta_to_py, to_py_err};
+use super::{failure_to_py, lock_engine_isa_arg, meta_to_py, to_py_err};
 use crate::batch_io::{NativeTaggerFileStreamer, RecvPoll};
 use crate::error::Error;
 use crate::image::{
@@ -8,7 +8,7 @@ use crate::image::{
 };
 use crate::model_dir::ModelDir;
 use crate::runtime::{WorkerGroup, build_worker_groups};
-use crate::simd::{IsaChoice, active_isa, init_isa};
+use crate::simd::active_isa;
 use crate::tagger::PixaiTaggerModel;
 use crate::tagger_caption::{
     CATEGORIES as CAPTION_CATEGORIES, CaptionOptions as RustCaptionOptions, CaptionStyle, MetaMode,
@@ -23,7 +23,6 @@ use pyo3::types::{PyList, PyTuple};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -121,9 +120,8 @@ impl NativeTagger {
         worker_groups: usize,
         isa: &str,
     ) -> PyResult<Self> {
-        let choice = IsaChoice::from_str(isa).map_err(PyValueError::new_err)?;
+        let _ = lock_engine_isa_arg(isa)?;
         py.detach(|| -> crate::error::Result<Self> {
-            init_isa(choice)?;
             let groups = build_worker_groups(threads, worker_groups)?;
             let total_threads: usize = groups.iter().map(|g| g.num_threads()).sum();
 

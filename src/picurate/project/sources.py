@@ -18,7 +18,13 @@ logger = logging.getLogger(__name__)
 
 
 def is_source_mounted(project: Project, source_id: bytes) -> bool:
-    """Whether ``project.sources[source_id]`` exists on its recorded filesystem rather than an empty unmounted mountpoint."""
+    """Whether the directory at ``project.sources[source_id]`` is the recorded source folder, and not the empty mount
+    point of an unmounted filesystem or another filesystem mounted at its path.
+
+    The device number recorded at import answers without a look at the images. The kernel assigns it when a
+    filesystem is mounted, so the same filesystem can come back with another number. Then one recorded image at its
+    place with its recorded size and mtime identifies the folder. With another device number and no such image the
+    source is unavailable until it is imported again or relinked, which records the number anew."""
     source_root = project.sources.get(source_id)
     if source_root is None or not source_root.is_dir():
         return False
@@ -27,17 +33,54 @@ def is_source_mounted(project: Project, source_id: bytes) -> bool:
     except OSError:
         return False
     recorded_dev = project.source_modes.get(source_id, {}).get("root_dev")
-    if recorded_dev is not None:
-        return cur_dev == int(recorded_dev)
-    # Legacy projects without recorded `root_dev`: if the source has active non-missing items, at least one must exist.
-    active_paths = [
-        source_root / row["path"]
-        for item, row in project.items.items()
-        if row["source_id"] == source_id and item not in project.trashed and not row["missing"]
-    ]
-    if active_paths:
-        return any(p.exists() for p in active_paths)
-    return True
+    if recorded_dev is not None and cur_dev == int(recorded_dev):
+        return True
+    rows = (row for item, row in project.items.items() if row["source_id"] == source_id and item not in project.trashed)
+    if recorded_dev is None:
+        # A project file without a recorded device number: an image at its place is all there is to go by.
+        active_paths = [source_root / row["path"] for row in rows if not row["missing"]]
+        return not active_paths or any(p.exists() for p in active_paths)
+    for row in rows:
+        try:
+            st = (source_root / row["path"]).stat()
+        except OSError:
+            continue
+        if (st.st_size, st.st_mtime_ns) == (row["size"], row["mtime_ns"]):
+            return True
+    return False
+
+
+class KnownFiles:
+    """The files of the project's images by ``(st_dev, st_ino)``, and the targets of those that are symlinks: what an
+    import compares a new path with, so that a second name of an image (hard link, bind mount, symlink) is not
+    imported as another image. The scan stats every image once. It runs when the first new path asks, so an import
+    that finds nothing new does not pay for it, and a sync shares one scan between its source folders."""
+
+    def __init__(self, project: Project):
+        self.project = project
+        self.inodes: set[tuple[int, int]] | None = None
+        self.symlink_targets: set[Path] = set()
+
+    def scan(self) -> set[tuple[int, int]]:
+        if self.inodes is None:
+            self.inodes = set()
+            project = self.project
+            for item, row in project.items.items():
+                if item in project.trashed or row["missing"]:
+                    continue
+                orig = project.sources[row["source_id"]] / row["path"]
+                try:
+                    ost = orig.stat()
+                    if stat_mod.S_ISREG(ost.st_mode):
+                        self.inodes.add((ost.st_dev, ost.st_ino))
+                except OSError:
+                    pass
+                if orig.is_symlink():
+                    try:
+                        self.symlink_targets.add(orig.resolve(strict=True))
+                    except OSError:
+                        pass
+        return self.inodes
 
 
 def insert_items(project: Project, rows: list[tuple]) -> None:
@@ -66,8 +109,10 @@ def import_images(
     include_hidden: bool = False,
     filters: Sequence[tuple[str, str]] = (),
     progress: Callable[[int, int], None] = lambda done, total: None,
+    known_files: KnownFiles | None = None,
 ) -> tuple[int, int]:
-    """Import images from directories and individual files into ``project``."""
+    """Import images from directories and individual files into ``project``. ``known_files`` lets several imports of
+    one run share the scan of the project's files."""
     known = set(project.items)
     names = {row["output_stem"].casefold() for row in project.items.values()}
     candidates = []
@@ -127,41 +172,25 @@ def import_images(
 
     # Import real files before symlinks so intra-batch symlinks targeting a sibling file resolve to an already-known item.
     candidates.sort(key=lambda entry_tuple: entry_tuple[2].is_symlink())
-    existing_symlink_targets: set[Path] = set()
-    known_inodes: set[tuple[int, int]] = set()
-    if len(project.items) <= 100_000:
-        for item, row in project.items.items():
-            if item in project.trashed or row["missing"]:
-                continue
-            orig = project.sources[row["source_id"]] / row["path"]
-            try:
-                ost = orig.stat()
-                if stat_mod.S_ISREG(ost.st_mode):
-                    known_inodes.add((ost.st_dev, ost.st_ino))
-            except OSError:
-                pass
-            if orig.is_symlink():
-                try:
-                    existing_symlink_targets.add(orig.resolve(strict=True))
-                except OSError:
-                    pass
+    if known_files is None:
+        known_files = KnownFiles(project)
 
-    def present(path: Path, file_inode: tuple[int, int] | None) -> bool:
-        if file_inode is not None and file_inode in known_inodes:
-            return True
+    def present(path: Path, file_inode: tuple[int, int]) -> bool:
         if any(
             path.is_relative_to(root) and item_id(sid, path.relative_to(root).as_posix()) in known
             for sid, root in project.sources.items()
         ):
             return True
-        if path in existing_symlink_targets:
+        if file_inode in known_files.scan():
+            return True
+        if path in known_files.symlink_targets:
             return True
         if path.is_symlink():
             try:
                 target = path.resolve(strict=True)
             except OSError:
                 return False
-            if target in existing_symlink_targets:
+            if target in known_files.symlink_targets:
                 return True
             return any(
                 target.is_relative_to(root.resolve()) and item_id(sid, target.relative_to(root.resolve()).as_posix()) in known
@@ -194,7 +223,7 @@ def import_images(
             continue
         if path.is_symlink():
             try:
-                existing_symlink_targets.add(path.resolve(strict=True))
+                known_files.symlink_targets.add(path.resolve(strict=True))
             except OSError:
                 pass
         identifier = item_id(source_id, relative)
@@ -204,11 +233,14 @@ def import_images(
         while stem.casefold() in names:
             stem += "_"
         caption = caption_path = None
-        if captions and (candidate := path.with_suffix(".txt")).exists():
+        # A directory or a special file with the name of a caption file is not a caption.
+        if captions and (candidate := path.with_suffix(".txt")).is_file():
             try:
                 caption = candidate.read_text(encoding="utf-8-sig")
             except UnicodeDecodeError as error:
                 raise ValueError(f"Caption is not UTF-8: {candidate}") from error
+            except OSError as error:
+                raise ValueError(f"Cannot read caption {candidate}: {error.strerror or error}") from error
             caption_path = candidate.relative_to(root).as_posix()
         if source_id not in project.sources:
             # Publishing a source folder before its items is safe if interrupted.
@@ -223,7 +255,7 @@ def import_images(
         rows.append((identifier, source_id, relative, f_size, f_mtime_ns, caption, caption_path, stem, 0))
         names.add(stem.casefold())
         known.add(identifier)
-        known_inodes.add(file_inode)
+        known_files.scan().add(file_inode)
         imported += 1
         if len(rows) == COMMIT_EVERY:
             insert_items(project, rows)
@@ -302,14 +334,17 @@ def sync_project(project: Project, progress: Callable[[int, int], None] = lambda
             raise
     for size, mtime_ns, missing, key in updates:
         project.items[key].update(size=size, mtime_ns=mtime_ns, missing=missing)
+    known_files = KnownFiles(project)
     for key, mode in list(project.source_modes.items()):
         if mode["directory"] and key not in unavailable:
-            added, _ = project.import_images(
+            added, _ = import_images(
+                project,
                 [project.sources[key]],
                 captions=mode["captions"],
                 recursive=mode["recursive"],
                 include_hidden=mode["include_hidden"],
                 filters=mode["filters"],
+                known_files=known_files,
             )
             counts["added"] += added
     progress(len(project.items), len(project.items))

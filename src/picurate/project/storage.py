@@ -23,12 +23,12 @@ ARTIFACT_DIRS = ("masks", "patches")
 TRASH = "trash"
 TRASHED = "trashed"  # history field of gc --trash-excluded: "true" while the image is in the trash, else no row
 MOVE_TYPES = ("dedupe", "human", "all")
-EMBEDDINGS = "embeddings.sqlite"  # written by picurate-dedupe; only read here, for the content hashes
-REVIEW = "review.sqlite"  # written by picurate-dedupe and the curation GUI; only read here, for the exclusions
+EMBEDDINGS = "embeddings.sqlite"  # written by picurate dedupe; only read here, for the content hashes
+REVIEW = "review.sqlite"  # written by picurate dedupe and the curation GUI; only read here, for the exclusions
 LOCKS = {
     "project": "The project is open in another editor",
-    "review": "The review database is in use (picurate-curate or a dedupe run)",
-    "tags": "The tag database is in use by another picurate-tag command",
+    "review": "The review database is in use (the GUI or a 'picurate dedupe' run)",
+    "tags": "The tag database is in use by another 'picurate tag' command",
 }
 
 SCHEMA = """

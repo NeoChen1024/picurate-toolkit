@@ -1,6 +1,6 @@
 //! PyO3 bindings for `NativeEmbeddingGemma2`.
 
-use super::{apply_isa_arg, load_numa_model_dirs, to_py_err};
+use super::{load_numa_model_dirs, lock_engine_isa_arg, to_py_err};
 use crate::embeddinggemma2::EmbeddingGemma2TextModel;
 use crate::embeddinggemma2_model::EmbeddingGemma2Model;
 use crate::engine::{InputPart, InputSample, encode_gemma_samples};
@@ -278,7 +278,7 @@ impl NativeEmbeddingGemma2 {
         worker_groups: usize,
         isa: &str,
     ) -> PyResult<Self> {
-        let _ = apply_isa_arg(isa)?;
+        let _ = lock_engine_isa_arg(isa)?;
         let req_groups = if !ram && worker_groups == 0 {
             1
         } else {

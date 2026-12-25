@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from ..common.images import load_native_module
+
 default_euclidean_distance_threshold = 0.1  # same images will have distance 0.0 to 1 depending on encoding model, adjust as needed
 
 # Upper bound on the size of one (query_block, N) fp32 distance block. Keeps peak VRAM predictable on small GPUs.
@@ -21,12 +23,7 @@ default_distance_block_bytes = 256 * 2**20
 
 
 def _load_native_module() -> Any | None:
-    try:
-        import picurate_native
-
-        return picurate_native
-    except ImportError:
-        return None
+    return load_native_module()
 
 
 def _triton_usable(device_str: str) -> bool:

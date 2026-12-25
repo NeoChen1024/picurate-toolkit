@@ -460,7 +460,7 @@ fn check_component(
 /// Compare `pairs` of filesystem paths in parallel across `workers` threads with a total
 /// decoded-pixel cache cap of `buffer_bytes`, invoking `on_progress(done_delta)` periodically
 /// (`done_delta == 0` on 50 ms signal-check ticks, `> 0` as chunks finish) and aborting promptly
-/// when `cancel` is set (`RI-03`).
+/// when `cancel` is set.
 pub fn check_pixel_pairs_parallel<F>(
     pairs: &[(String, String)],
     workers: usize,
@@ -623,4 +623,132 @@ where
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIDE: usize = 128;
+
+    /// A flat grey picture and a copy with `delta` added inside `x0..x1` by `y0..y1`.
+    fn flat_pair(x0: usize, x1: usize, y0: usize, y1: usize, delta: u8) -> (RgbImage, RgbImage) {
+        let a = RgbImage {
+            width: SIDE,
+            height: SIDE,
+            rgb: vec![100; SIDE * SIDE * 3],
+        };
+        let mut b = a.clone();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                for c in 0..3 {
+                    b.rgb[(y * SIDE + x) * 3 + c] += delta;
+                }
+            }
+        }
+        (a, b)
+    }
+
+    fn measure(x0: usize, x1: usize, y0: usize, y1: usize, delta: u8) -> (PixelStatus, f64, f64) {
+        let (a, b) = flat_pair(x0, x1, y0, y1, delta);
+        let verdict = compare_rgb_images(&a, &b);
+        (verdict.status, verdict.peak.unwrap(), verdict.mean.unwrap())
+    }
+
+    // The expected peak and mean values are the results of the Pillow reference
+    // (`picurate.dedupe.pixel_check.compare_images`) for the same pictures. Each pair of cases
+    // sits on the two sides of one limit and passes every other limit.
+    #[test]
+    fn verdicts_change_exactly_at_each_limit() {
+        use PixelStatus::{Different, Same};
+        let pixels = (SIDE * SIDE) as f64;
+
+        // Mean limit 3: the whole picture is shifted, so peak and mean are equal.
+        assert_eq!(measure(0, SIDE, 0, SIDE, 3), (Same, 3.0, 3.0));
+        assert_eq!(measure(0, SIDE, 0, SIDE, 4), (Different, 4.0, 4.0));
+
+        // Peak limit 12: a strip keeps the mean below 3 and the peak below 20 times the mean.
+        assert_eq!(measure(0, 28, 0, SIDE, 12), (Same, 12.0, 2.625));
+        assert_eq!(measure(0, 28, 0, SIDE, 13), (Different, 13.0, 2.84375));
+
+        // Peak-to-mean limit 20: the same peak over a smaller area.
+        assert_eq!(measure(0, 40, 0, 40, 10), (Same, 10.0, 16000.0 / pixels));
+        assert_eq!(
+            measure(0, 24, 0, 24, 10),
+            (Different, 10.0, 5760.0 / pixels)
+        );
+
+        // Identical-peak limit 0.5: a dot fails the ratio rule and passes only below this limit.
+        assert_eq!(
+            measure(63, 65, 63, 65, 30),
+            (Same, 108.0 / 256.0, 108.0 / pixels)
+        );
+        assert_eq!(
+            measure(63, 65, 63, 65, 32),
+            (Different, 132.0 / 256.0, 132.0 / pixels)
+        );
+    }
+
+    #[test]
+    fn aspect_ratio_beyond_one_percent_is_not_measured() {
+        let flat = |width: usize, height: usize| RgbImage {
+            width,
+            height,
+            rgb: vec![100; width * height * 3],
+        };
+        // 400x201 against 400x200 differs by 0.5 %, 400x203 by 1.5 %.
+        let within = compare_rgb_images(&flat(400, 200), &flat(400, 201));
+        assert_eq!((within.status, within.peak), (PixelStatus::Same, Some(0.0)));
+        let beyond = compare_rgb_images(&flat(400, 200), &flat(400, 203));
+        assert_eq!((beyond.status, beyond.peak), (PixelStatus::Aspect, None));
+    }
+
+    fn missing_file_pairs(count: usize) -> Vec<(String, String)> {
+        let dir = std::env::temp_dir().join("picurate-pixel-check-missing");
+        (0..count)
+            .map(|i| {
+                let name = |side: &str| {
+                    dir.join(format!("{side}{i}.png"))
+                        .to_str()
+                        .unwrap()
+                        .to_owned()
+                };
+                (name("a"), name("b"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_a_component_after_the_current_chunk() {
+        let pair_count = PROGRESS_FLUSH_PAIRS * 3;
+        let paths: Vec<String> = missing_file_pairs(pair_count + 1)
+            .into_iter()
+            .map(|(a, _)| a)
+            .collect();
+        let pairs: Vec<(usize, usize, usize)> = (0..pair_count).map(|k| (k, k, k + 1)).collect();
+        let cancel = AtomicBool::new(false);
+        let mut emitted = 0usize;
+        check_component(&paths, &pairs, 1 << 20, &cancel, |chunk| {
+            emitted += chunk.len();
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(emitted, PROGRESS_FLUSH_PAIRS);
+    }
+
+    #[test]
+    fn a_cancelled_run_reports_every_pair_as_cancelled() {
+        let pairs = missing_file_pairs(5);
+        for workers in [1, 2] {
+            let cancel = AtomicBool::new(true);
+            let mut done = 0usize;
+            let verdicts =
+                check_pixel_pairs_parallel(&pairs, workers, 1 << 20, &cancel, |n| done += n);
+            assert_eq!(done, 0, "{workers} workers");
+            assert_eq!(verdicts.len(), pairs.len());
+            for verdict in &verdicts {
+                assert_eq!(verdict.status, PixelStatus::Error);
+                assert_eq!(verdict.message, "cancelled", "{workers} workers");
+            }
+        }
+    }
 }

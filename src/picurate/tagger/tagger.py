@@ -17,7 +17,7 @@ import numpy as np
 import PIL.Image
 from blake3 import blake3
 
-from ..common.images import ALPHA_BG_WHITE255, ImageRecord, Item, Roots, canonicalize_pil_rgb
+from ..common.images import ALPHA_BG_WHITE255, ImageRecord, Item, Roots, canonicalize_pil_rgb, load_native_module
 from ..common.native_client import NativeDaemonClient, NativeDaemonError
 
 logger = logging.getLogger(__name__)
@@ -34,12 +34,7 @@ def validate_tagger_batch_size(batch_size: int) -> int:
 
 
 def _load_native_module() -> Any | None:
-    try:
-        import picurate_native
-
-        return picurate_native
-    except ImportError:
-        return None
+    return load_native_module()
 
 
 def _torch_precision(name: str) -> Any:
@@ -117,6 +112,7 @@ class Tagger:
         self.config = loaded.config
         self.image_size = self.model.cfg.img_size
         self._forward = torch.compile(self.model, dynamic=False) if compile else self.model
+        self._logged_preprocess: str | None = None
         # numpy has no bf16: the workers emit fp32 then and the cast happens on the device.
         self.array_dtype = np.dtype(np.float16) if self.tdtype == torch.float16 else np.dtype(np.float32)
 
@@ -162,11 +158,17 @@ class Tagger:
         Returns the number of finished images, or ``None`` when ``picurate_native`` is unavailable.
         """
         validate_tagger_batch_size(batch_size)
-        native = _load_native_module()
-        if native is None:
-            return None
         if not candidates:
             return 0
+        native = _load_native_module()
+        if native is None:
+            if self._logged_preprocess != "pillow":
+                self._logged_preprocess = "pillow"
+                logger.info("Preprocessing images with Python/Pillow pipeline (picurate_native unavailable)")
+            return None
+        if self._logged_preprocess != "native":
+            self._logged_preprocess = "native"
+            logger.info("Preprocessing images with picurate_native Rust prefetcher")
 
         torch = self._torch
         is_cuda = self.device.startswith("cuda")
@@ -576,10 +578,19 @@ class RemoteNativeTagger:
                     rgb = canonicalize_pil_rgb(img, background=ALPHA_BG_WHITE255)
                     w, h = rgb.size
                     bmp_bytes, bmp_mime = _pil_to_white_bmp(rgb)
-                probs, _ = self._client.tag_image_bytes([(bmp_bytes, bmp_mime)])
-                out.append((ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3), probs[0]))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Skipping %s: %s", fpath, exc)
+                continue
+            # Outside the try: only a rejection of this image skips it. A daemon that is down, overloaded past the
+            # retries or cancelled must end the run instead of turning every remaining image into a skipped one.
+            try:
+                probs, _ = self._client.tag_image_bytes([(bmp_bytes, bmp_mime)])
+            except NativeDaemonError as exc:
+                if exc.status not in (400, 413):
+                    raise
+                logger.warning("Skipping %s: %s", fpath, exc)
+                continue
+            out.append((ImageRecord(item.path, mtime, size, w, h, fmt, item.source_id, item.id, b3), probs[0]))
         return out
 
     def encode_candidates(
@@ -663,5 +674,8 @@ class RemoteNativeTagger:
         return done_total
 
     def close(self) -> None:
-        self._pool.shutdown(wait=True)
+        # Nobody collects results any more (the run ended, failed or was interrupted). Without the cancel, the request
+        # threads would run through their timeouts, splits and retries before the command could exit.
+        self._client.cancel()
+        self._pool.shutdown(wait=True, cancel_futures=True)
         self._client.close()

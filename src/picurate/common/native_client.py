@@ -2,7 +2,7 @@
 
 Talks to ``/v1/models`` and ``/v1/embeddings`` over stdlib ``http.client`` (keeping one persistent HTTP/1.1 connection
 per thread), sends binary embeddings in ``encoding_format="base64"`` (little-endian float32) with ``normalize=False`` by
-default so stored vectors match the unnormalized Euclidean geometry ``picurate-dedupe`` and ``picurate-curate`` expect,
+default so stored vectors match the unnormalized Euclidean geometry ``picurate dedupe`` and ``picurate gui`` Culling expect,
 and backs off on ``HTTP 429`` when the daemon's bounded queue is full. Nothing here imports Qt or PyTorch.
 """
 
@@ -114,6 +114,7 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 class SiglipDaemonInfo:
     endpoint: str
     precision: str
+    dtype_name: str
     patch_budget: int
     dimensions: int
     database_model_id: str
@@ -196,6 +197,10 @@ class NativeDaemonClient:
         self._on_slow_daemon = on_slow_daemon
         self._tagger_sample_bytes = 1008 * 1008 * 3
         self._local = threading.local()
+        # The connections of all threads, so that cancel() and close() reach the ones other threads wait on.
+        self._connections: set[http.client.HTTPConnection] = set()
+        self._connections_lock = threading.Lock()
+        self._cancelled = threading.Event()
 
     def _timeout_for_samples(self, n_samples: int) -> float:
         base = float(self.timeout)
@@ -223,19 +228,54 @@ class NativeDaemonClient:
                     conn.sock.settimeout(timeout)
                 except OSError:
                     pass
+        with self._connections_lock:
+            self._connections.add(conn)
         return conn
 
     def _drop_connection(self) -> None:
         conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
         self._local.conn = None
         if conn is not None:
+            with self._connections_lock:
+                self._connections.discard(conn)
             try:
                 conn.close()
             except OSError:
                 pass
 
+    def cancel(self) -> None:
+        """Abandon the requests in flight and refuse new ones, from any thread: each waiting caller gets a
+        :class:`NativeDaemonError` (``code="cancelled"``) at once instead of the end of its timeout and retries. For
+        the shutdown of an owner that no longer wants the results; the client cannot be used afterwards."""
+        # The flag first: a request that connects after this loop checks the flag before it sends (_request_json).
+        self._cancelled.set()
+        with self._connections_lock:
+            connections = list(self._connections)
+        for conn in connections:
+            sock = conn.sock
+            if sock is not None:
+                try:
+                    # Wakes a thread blocked in send or recv on this socket; closing the socket would not.
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def _raise_if_cancelled(self) -> None:
+        if self._cancelled.is_set():
+            raise NativeDaemonError(f"Request to picurate-cpu daemon at {self.endpoint} was cancelled", code="cancelled")
+
     def close(self) -> None:
-        self._drop_connection()
+        """Close the connections of every thread. Call it when no request is in flight (after :meth:`cancel`, once
+        the calling threads have returned)."""
+        with self._connections_lock:
+            connections = list(self._connections)
+            self._connections.clear()
+        self._local.conn = None
+        for conn in connections:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def _request_json(
         self,
@@ -267,7 +307,7 @@ class NativeDaemonClient:
 
         def _sleep_backoff(reason: str, *, explicit_wait: float | None = None, status_code: int | None = None) -> bool:
             nonlocal attempt, last_warn_at
-            if attempt >= self.max_retries:
+            if attempt >= self.max_retries or self._cancelled.is_set():
                 return False
             now = time.monotonic()
             remaining = retry_deadline - now
@@ -292,13 +332,18 @@ class NativeDaemonClient:
                     wait_s,
                     attempt,
                 )
-            time.sleep(wait_s)
-            return True
+            return not self._cancelled.wait(wait_s)
 
         while True:
+            self._raise_if_cancelled()
             was_reused = getattr(self._local, "conn", None) is not None
             conn = self._get_connection(eff_timeout)
             try:
+                if conn.sock is None:
+                    conn.connect()
+                # After the socket exists: cancel() cannot shut down a socket that is still connecting, so this check
+                # is what stops a request that connected while cancel() ran.
+                self._raise_if_cancelled()
                 try:
                     conn.request(method, path, body=body, headers=headers)
                 except (BrokenPipeError, ConnectionResetError) as exc:
@@ -341,13 +386,9 @@ class NativeDaemonClient:
                     status=None,
                     code="client_timeout",
                 ) from exc
-            except (
-                OSError,
-                http.client.RemoteDisconnected,
-                http.client.CannotSendRequest,
-                http.client.ResponseNotReady,
-                http.client.BadStatusLine,
-            ) as exc:
+            except (OSError, http.client.HTTPException) as exc:
+                # HTTPException includes a response cut short (IncompleteRead) or malformed: the connection is of no
+                # use any more, and the request is safe to send again (the daemon keeps no state between requests).
                 self._drop_connection()
                 if was_reused and not reconnected:
                     reconnected = True
@@ -384,7 +425,12 @@ class NativeDaemonClient:
                 except ValueError:
                     explicit_wait = None
 
-            if status in (429, 503):
+            if status == 408:
+                # The daemon cuts slow uploads before reading the rest of the body, so drop the socket before retrying.
+                self._drop_connection()
+                if _sleep_backoff(f"returned HTTP 408 ({code or msg})", explicit_wait=explicit_wait, status_code=408):
+                    continue
+            elif status in (429, 503):
                 if _sleep_backoff(f"returned HTTP {status} ({code or msg})", explicit_wait=explicit_wait, status_code=status):
                     continue
             elif status == 504:
@@ -448,11 +494,19 @@ class NativeDaemonClient:
             )
         precision = str(info.get("precision") or "unknown")
         db_base = str(info.get("database_model_id") or "naflexvit_so400m_patch16_siglip.v2_webli")
-        bound = str(info.get("bound_database_model_id") or f"{db_base}{NATIVE_TAG}{precision}@{patch_budget}")
+        # The binding names the precision and, for W8A8, the ISA tier of the daemon. Only the daemon knows them.
+        dtype_name = info.get("dtype_name")
+        bound = info.get("bound_database_model_id")
+        if not isinstance(dtype_name, str) or not isinstance(bound, str) or not dtype_name or not bound:
+            raise NativeDaemonError(
+                f"Daemon at {self.endpoint} does not report the database binding of {SIGLIP_API_MODEL!r} "
+                "(dtype_name, bound_database_model_id); update picurate-cpu to the version of this package"
+            )
         dims_raw = info.get("default_dimensions") or 1152
         return SiglipDaemonInfo(
             endpoint=self.endpoint,
             precision=precision,
+            dtype_name=dtype_name,
             patch_budget=patch_budget,
             dimensions=int(dims_raw),
             database_model_id=db_base,
@@ -501,11 +555,13 @@ class NativeDaemonClient:
             metas.append((int(item.get("width") or 0), int(item.get("height") or 0), str(item.get("format") or "UNKNOWN")))
         return out, metas
 
-    def _record_timeout_split_cap(self, new_cap: int) -> None:
+    def _record_timeout_split_cap(self, new_cap: int) -> int:
+        """Lower the learned request size to ``new_cap`` (it never grows) and return the size now in force."""
         clamped = max(1, int(new_cap))
         with self._cap_lock:
             if self._adaptive_sample_cap is None or clamped < self._adaptive_sample_cap:
                 self._adaptive_sample_cap = clamped
+            return self._adaptive_sample_cap
 
     def _effective_sample_cap(self, *, per_sample_queue_bytes: int | None = None) -> int:
         cap = min(self.max_request_samples, self.limits.max_samples_per_request)
@@ -528,28 +584,39 @@ class NativeDaemonClient:
         sub: Sequence[_T],
         send_fn: Callable[[Sequence[_T], bool], Any],
     ) -> list[Any]:
-        """Execute ``send_fn`` on ``sub``, splitting multi-sample batches in half on HTTP 504 or client timeout
-        and remembering the reduced cap for subsequent batches (`PG-02`). Single-sample timeouts retry inside ``_request_json``."""
+        """Execute ``send_fn`` on ``sub`` and return the results in the order of ``sub``.
+
+        A request of several samples that ends in HTTP 504 or a client timeout is not repeated: half its size becomes
+        the cap of every later request of this client, and the samples go out again in parts of at most that size.
+        The parts that still wait here are cut to the cap in force before they are sent, so a size that timed out is
+        never sent a second time. A request of one sample retries its timeouts inside ``_request_json``.
+        """
         results: list[Any] = []
         pending_stack: list[Sequence[_T]] = [sub]
+
+        def push_parts(samples: Sequence[_T], cap: int) -> None:
+            # Last in, first out: push the parts in reverse so that the results keep the order of ``sub``.
+            pending_stack.extend(samples[start : start + cap] for start in reversed(range(0, len(samples), cap)))
+
         while pending_stack:
             cur = pending_stack.pop()
+            with self._cap_lock:
+                cap = self._adaptive_sample_cap
+            if cap is not None and len(cur) > cap:
+                push_parts(cur, cap)
+                continue
             try:
                 results.append(send_fn(cur, len(cur) <= 1))
             except NativeDaemonError as exc:
                 if len(cur) > 1 and _is_timeout_error(exc):
-                    mid = len(cur) // 2
-                    self._record_timeout_split_cap(mid)
+                    cap = min(self._record_timeout_split_cap(len(cur) // 2), len(cur) // 2)
                     logger.warning(
-                        "picurate-cpu daemon timed out on batch of %d samples (%s); splitting into %d + %d (future batches capped at %d)",
+                        "picurate-cpu daemon timed out on a request of %d samples (%s); requests are now capped at %d samples",
                         len(cur),
                         exc.code or exc.status,
-                        mid,
-                        len(cur) - mid,
-                        mid,
+                        cap,
                     )
-                    pending_stack.append(cur[mid:])
-                    pending_stack.append(cur[:mid])
+                    push_parts(cur, cap)
                     continue
                 raise
         return results

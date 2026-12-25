@@ -99,10 +99,13 @@ pub(super) struct ServerMetrics {
     pub(super) decode_bytes: AtomicUsize,
     pub(super) decode_bytes_peak: AtomicUsize,
     pub(super) active_connections: AtomicUsize,
+    pub(super) connections_rejected: AtomicU64,
+    last_conn_limit_warn: std::sync::Mutex<Option<Instant>>,
     pub(super) in_flight_requests: AtomicUsize,
     pub(super) active_compute_jobs: AtomicUsize,
     pub(super) requests_ok: AtomicU64,
     pub(super) requests_bad_request: AtomicU64,
+    pub(super) requests_not_found: AtomicU64,
     pub(super) requests_overloaded: AtomicU64,
     pub(super) requests_timed_out: AtomicU64,
     pub(super) requests_cancelled: AtomicU64,
@@ -130,10 +133,13 @@ impl Default for ServerMetrics {
             decode_bytes: AtomicUsize::new(0),
             decode_bytes_peak: AtomicUsize::new(0),
             active_connections: AtomicUsize::new(0),
+            connections_rejected: AtomicU64::new(0),
+            last_conn_limit_warn: std::sync::Mutex::new(None),
             in_flight_requests: AtomicUsize::new(0),
             active_compute_jobs: AtomicUsize::new(0),
             requests_ok: AtomicU64::new(0),
             requests_bad_request: AtomicU64::new(0),
+            requests_not_found: AtomicU64::new(0),
             requests_overloaded: AtomicU64::new(0),
             requests_timed_out: AtomicU64::new(0),
             requests_cancelled: AtomicU64::new(0),
@@ -155,6 +161,36 @@ impl ServerMetrics {
     pub(super) fn next_request_id(&self) -> String {
         let seq = self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
         format!("r{seq:06}")
+    }
+
+    pub(super) fn record_connection_rejected(
+        &self,
+        transport: &'static str,
+        max_connections: usize,
+    ) {
+        let rejected_total = self.connections_rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        let should_warn = {
+            let mut last = self
+                .last_conn_limit_warn
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if last.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(5)) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_warn {
+            warn!(
+                event = "connection_limit",
+                transport,
+                max_connections,
+                rejected_total,
+                "connection limit reached; rejecting connection with HTTP 503"
+            );
+        }
     }
 
     /// Single unified status-to-counter mapping across all endpoints and stages.
@@ -471,6 +507,8 @@ pub(super) fn render_prometheus_text(state: &AppState) -> String {
          picurate_cpu_active_connections {}\n\
          # TYPE picurate_cpu_max_connections gauge\n\
          picurate_cpu_max_connections {}\n\
+         # TYPE picurate_cpu_connections_rejected_total counter\n\
+         picurate_cpu_connections_rejected_total {}\n\
          # TYPE picurate_cpu_in_flight_requests gauge\n\
          picurate_cpu_in_flight_requests {}\n\
          # TYPE picurate_cpu_active_compute_jobs gauge\n\
@@ -482,6 +520,7 @@ pub(super) fn render_prometheus_text(state: &AppState) -> String {
          # TYPE picurate_cpu_requests_total counter\n\
          picurate_cpu_requests_total{{status=\"ok\"}} {}\n\
          picurate_cpu_requests_total{{status=\"bad_request\"}} {}\n\
+         picurate_cpu_requests_total{{status=\"not_found\"}} {}\n\
          picurate_cpu_requests_total{{status=\"overloaded\"}} {}\n\
          picurate_cpu_requests_total{{status=\"timeout\"}} {}\n\
          picurate_cpu_requests_total{{status=\"cancelled\"}} {}\n\
@@ -500,12 +539,14 @@ pub(super) fn render_prometheus_text(state: &AppState) -> String {
         m.decode_bytes.load(Ordering::Relaxed),
         m.active_connections.load(Ordering::Relaxed),
         state.max_connections,
+        m.connections_rejected.load(Ordering::Relaxed),
         m.in_flight_requests.load(Ordering::Relaxed),
         m.active_compute_jobs.load(Ordering::Relaxed),
         m.images_downscaled.load(Ordering::Relaxed),
         m.audios_preprocessed.load(Ordering::Relaxed),
         m.requests_ok.load(Ordering::Relaxed),
         m.requests_bad_request.load(Ordering::Relaxed),
+        m.requests_not_found.load(Ordering::Relaxed),
         m.requests_overloaded.load(Ordering::Relaxed),
         m.requests_timed_out.load(Ordering::Relaxed),
         m.requests_cancelled.load(Ordering::Relaxed),

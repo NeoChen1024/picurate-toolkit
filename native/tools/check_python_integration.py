@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""End-to-end Phase 4 verification: picurate-dedupe & picurate-curate with picurate-cpu serve.
+"""End-to-end Phase 4 verification: picurate dedupe & picurate gui Culling with picurate-cpu serve.
 
 Validates on real photographs:
-1. `picurate-dedupe dedupe` over Unix domain socket (`--native-endpoint unix://...`):
+1. `picurate dedupe run` over Unix domain socket (`--native-endpoint unix://...`):
    - skips corrupt files per-item without failing the batch;
    - writes unnormalized float16 vectors to `embeddings.sqlite` bound to
-     `naflexvit_so400m_patch16_siglip.v2_webli:native-w8a8@1024`;
+     `naflexvit_so400m_patch16_siglip.v2_webli:native-w8a8+<isa>@1024`;
    - auto-decides JPEG compression-only duplicate pairs and holds edited pairs in `pending`.
 2. Strict 3-way `ModelMismatchError` database isolation across:
    - `naflexvit_so400m_patch16_siglip.v2_webli@1024` (PyTorch)
    - `naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@1024` (Rust FP32)
-   - `naflexvit_so400m_patch16_siglip.v2_webli:native-w8a8@1024` (Rust W8A8)
+   - `naflexvit_so400m_patch16_siglip.v2_webli:native-w8a8+<isa>@1024` (Rust W8A8, one ISA tier)
    and clean rebinding under `--force-update`.
-3. `picurate-dedupe calibrate` and `picurate-dedupe encode-test` through `--native-endpoint`.
-4. `picurate-curate` (`CullingTab.text_available()` and `QueryEncoders` text & external
+3. `picurate dedupe calibrate` and `picurate dedupe encode-test` through `--native-endpoint`.
+4. `picurate gui` Culling (`CullingTab.text_available()` and `QueryEncoders` text & external
    image cosine scoring + mismatch refusal).
 """
 
@@ -237,7 +237,11 @@ def main() -> int:
                 meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
                 rows = conn.execute("SELECT path, width, height, format, embedding FROM embeddings ORDER BY path").fetchall()
 
-            expected_w8a8_id = "naflexvit_so400m_patch16_siglip.v2_webli:native-w8a8@1024"
+            # The tier comes from /health, not from /v1/models, so that the expected ID is independent of the binding.
+            from picurate.common.native_client import NativeDaemonClient
+
+            daemon_isa = NativeDaemonClient(w8a8_ep, timeout=5.0)._request_json("GET", "/health")["isa"]
+            expected_w8a8_id = f"naflexvit_so400m_patch16_siglip.v2_webli:native-w8a8+{daemon_isa}@1024"
             check(
                 meta.get("model_id") == expected_w8a8_id and meta.get("dim") == "1152" and len(rows) == 8,
                 f"embeddings.sqlite bound to {meta.get('model_id')!r} with {len(rows)} valid rows (corrupt.jpg skipped)",
@@ -283,7 +287,7 @@ def main() -> int:
             )
             check(
                 res_cal.exit_code == 0 and "jpeg90" in res_cal.output and "nearest-other" in res_cal.output,
-                "picurate-dedupe calibrate synthesized & scored variants against native W8A8 DB",
+                "picurate dedupe calibrate synthesized & scored variants against native W8A8 DB",
             )
 
             res_et = runner.invoke(
@@ -301,7 +305,7 @@ def main() -> int:
             )
             check(
                 res_et.exit_code == 0 and "Feature matrix shape: (3, 1152)" in res_et.output,
-                "picurate-dedupe encode-test printed (3, 1152) Euclidean distance matrix",
+                "picurate dedupe encode-test printed (3, 1152) Euclidean distance matrix",
             )
 
             print("3. Testing CullingTab & QueryEncoders (offscreen Qt) + 3-way ModelMismatchError binding...")
@@ -368,7 +372,7 @@ def main() -> int:
                 )
                 check(
                     res_mismatch.exit_code != 0 and "native-fp32@1024" in res_mismatch.output,
-                    "picurate-dedupe update-db refuses :native-fp32 daemon against :native-w8a8 DB without --force-update",
+                    "picurate dedupe update-db refuses :native-fp32 daemon against :native-w8a8 DB without --force-update",
                 )
 
                 fp32_q_rejected = False

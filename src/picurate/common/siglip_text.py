@@ -1,6 +1,6 @@
 """The SigLIP2 so400m text tower, without transformers.
 
-It embeds text into the space of the image tower picurate-dedupe stores (the ``vision_model`` of
+It embeds text into the space of the image tower ``picurate dedupe`` stores (the ``vision_model`` of
 ``google/siglip2-so400m-patch16-naflex``). The network is a pre-LayerNorm transformer over a learned position
 embedding of 64, without an attention mask: texts are lowercased (the checkpoint's ``tokenizer.json`` does not do it,
 and cased queries rank images badly), tokenized with its Gemma tokenizer, ended with ``<eos>`` and padded with

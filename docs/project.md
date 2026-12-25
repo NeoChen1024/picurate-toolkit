@@ -27,10 +27,12 @@ picurate gui my-dataset
   it. Only PNG files, in every subdirectory: `-r --include '*/' --include '*.png' --exclude '*'`. Single files given
   by name are not filtered.
 * A same-stem UTF-8 `.txt` next to an image becomes its imported caption, unless `--no-captions`. The caption file
-  is never changed, and later changes to it are not picked up.
+  is never changed, and later changes to it are not picked up. A directory with that name is not a caption file. A
+  caption file that is not UTF-8 or cannot be read stops the import with an error.
 * An image already in the project, through any source folder, symlink, hardlink, or bind mount with the same file
-  identity `(st_dev, st_ino)`, is skipped and keeps its edits. Importing a directory again only adds what is new;
-  nothing appears without an import or a sync.
+  identity `(st_dev, st_ino)`, is skipped and keeps its edits. To compare file identities, an import that finds a
+  path not yet in the project stats every image of the project once. Importing a directory again only adds what is
+  new; nothing appears without an import or a sync.
 * Images are only statted (size, mtime), never read, so importing a large library over the network is quick. When
   `picurate_native` is installed, directory walking and sequential metadata statting (`list_image_files`,
   `stat_paths`) run in Rust without holding the GIL. Progress is committed every 1000 images; an interrupted import is
@@ -39,7 +41,8 @@ picurate gui my-dataset
 **Sync** brings a project up to date with its source folders, as they were imported: new images of an imported
 directory are added (recursive, hidden and filtered as the last import of that directory was; a folder from which only single files were imported
 gets nothing new), changed ones get their new size and mtime recorded, and vanished ones are marked missing until they
-come back. A source folder that is not there at all is skipped and listed rather than marked missing. Captions and
+come back. A source folder that is [not available](#sources-and-identity) is skipped and listed rather than marked
+missing. Captions and
 decisions are kept. Images in the [trash](#trash) are not looked for in their source folders; one whose file was
 deleted from the trash is listed for the next GC.
 * Each image gets an output name from its path relative to the imported directory; names that collide (two sources
@@ -56,7 +59,24 @@ a standalone image directory has the all-zero source ID, so its databases use th
 **Relink Sources** in the editor points a source folder somewhere else after checking that every image is there with
 its recorded file size and, for images in the project's `embeddings.sqlite`, the same content hash (images marked
 missing may stay missing, but at least one must be found). Item IDs do not change. Relinking also renames any
-`trash/<source>-<id>` directory to match the new folder name and updates the recorded source filesystem device.
+`trash/<source>-<id>` directory to match the new folder name and records the device number of the new folder.
+
+**Source availability.** A source folder can be on a filesystem that is not mounted. Its path is then an empty mount
+point, or the place of another filesystem. `sync` skips a source folder that is not available and marks none of its
+images missing. `rollback` and an interrupted trash move put no file into it. The tool decides in this order:
+
+* If the path is not a directory, the source folder is not available.
+* If the directory has the device number (`st_dev`) that the last import or relink recorded in `project.json`, the
+  source folder is available.
+* The system assigns device numbers when it mounts a filesystem, so the same filesystem can return with another
+  number. If the number is different, the tool looks for one image of the source folder that is not in the trash and
+  has its recorded size and mtime. If it finds one, the source folder is available. The next `sync` records the new
+  number for an imported directory.
+* If the number is different and no such image is there, the source folder is not available. If it is the correct
+  folder, import it again with `picurate project import`, or relink it in the editor. Both record the new number.
+
+If `project.json` has no recorded device number, the tool uses only the images. The source folder is then available
+if one of its images that is not marked missing exists, or if it has no such image.
 
 The project keeps no content hash of its own; once the images are encoded for deduplication, the BLAKE3 in
 `embeddings.sqlite` is used. Export refuses a source whose contents differ while its mtime is still the one recorded
@@ -71,7 +91,9 @@ What a person decides about an image is stored per field: the caption, the crop,
 an exclusion (none, force keep or force exclude, with a reason). A field without a stored value has its default; for
 the caption that is the derived one: the imported caption, combined with the one rendered from the tag scores as
 [`picurate tag configure`](tagger.md#tagging-a-project) recorded. An unedited caption keeps following both, and saving
-a caption equal to the derived one stores nothing.
+a caption equal to the derived one stores nothing. If the tools refuse the tag database
+([score database](tagger.md#score-database-tagssqlite)), the derived caption has no tags and a warning says so. The
+commands that write caption files stop on such a database.
 
 The other stages write only their own files in the project directory, and reading the project combines them with
 these decisions. An image is **excluded** when a person forced it out, or, with no human exclusion decision, when a
@@ -91,7 +113,8 @@ picurate project gc my-dataset --trash-excluded --move-type dedupe -n
 
 **Rollback** gives every field the operation changed its earlier value back, as a new operation (so a rollback can be
 rolled back). A field changed again since is left alone and listed. Rolling back a trash operation moves its images
-back into their source folders.
+back into their source folders. If a rollback moves an image back into `trash/`, the tool runs the same checks as
+`gc --trash-excluded`. If a check fails, the tool leaves the image in place and lists it as left alone.
 
 **GC** prunes history entries beyond the newest `--keep-revisions` of their field and/or of operations older than
 `--older-than` (with both, an entry must match both), then the operations left without entries, then the LaMa masks
@@ -105,16 +128,21 @@ touched; pruned operations can no longer be rolled back. Nothing is pruned autom
 their caption files (the imported file, or the file [`picurate tag export`](tagger.md#tagging-a-project) wrote if it
 has not changed). `--move-type dedupe` moves only duplicate losers, `human` moves only human-excluded images, and
 `all` (default) moves both. Files move to `trash/<source folder name>-<first 8 hex digits of its ID>/<path>` in one
-operation. `rollback` moves them back when the source filesystem is mounted and the original path is still free.
+operation. `rollback` moves them back when the source folder is [available](#sources-and-identity) and the original
+path is still free.
 Nothing is deleted; a move across filesystems copies to a temporary file, verifies the size, and renames before
 removing the original.
 
 Trash moves enforce file-identity checks before touching source folders:
 
-* A duplicate loser moves only when its specific kept copy exists on disk as a distinct physical file with the
-  recorded size and encoding timestamp.
+* A duplicate loser moves only when its specific kept copy exists on disk as a distinct physical file, with the size
+  and mtime that the project records and the mtime of its row in `embeddings.sqlite`. If `embeddings.sqlite` is
+  absent or has no row for the kept copy, the loser stays. The contents of the kept copy are not read.
 * If a file shares an inode `(st_dev, st_ino)` with an active kept item, the tool leaves the file in place.
 * If another active image in the same folder shares the caption stem, the caption file stays in the source folder.
+
+`picurate project status` and the GUI overview count excluded non-trashed images from the database without statting
+source files. Run `gc --trash-excluded -n` to check kept copies and inodes on disk.
 
 An image in the trash stays in the project and counts as excluded; the editor hides it, while deduplication keeps
 matching its `trash/` copy so duplicate groups do not split or shift. If you delete the file from `trash/` by hand,

@@ -1,4 +1,4 @@
-"""``picurate-project``: create a dataset project and import existing image/caption pairs into it."""
+"""``picurate project``: create a dataset project and import existing image/caption pairs into it."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import tqdm
 
 from ..common.log import setup_logging
 from .project import MOVE_TYPES, Project
+from .trash import source_mounted
 
 AGE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 
@@ -112,7 +113,7 @@ def import_(
     decides, and an excluded directory is not descended into. A pattern without '/' matches the file or directory
     name, one with '/' or '**' the path (a leading '/' anchors it to the directory); a trailing '/' matches
     directories only, '/***' a directory and everything in it. Only PNG files, in every subdirectory:
-      picurate-project import P -r --include '*/' --include '*.png' --exclude '*' SOURCE
+      picurate project import P -r --include '*/' --include '*.png' --exclude '*' SOURCE
     The rules are recorded with the source folder for 'sync'.
     """
     setup_logging(verbose)
@@ -152,9 +153,15 @@ def sync(project_dir: str, verbose: bool) -> None:
             bar.total = total
             bar.update(done - bar.n)
 
-        result = project.sync(progress)
+        try:
+            result = project.sync(progress)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
     for root in result["unavailable"]:
-        click.echo(f"Source folder not found, skipped (relink it in the editor): {root}", err=True)
+        click.echo(
+            f"Source folder not available, skipped (if it is there, import it again or relink it in the editor): {root}",
+            err=True,
+        )
     for path in result["trash_gone"]:
         click.echo(f"Gone from the trash; gc removes it from the project: {path}", err=True)
     click.echo(
@@ -198,6 +205,11 @@ def status(project_dir: str, as_json: bool) -> None:
     emb = info["embeddings"]
     if emb is None:
         click.echo("Embeddings: none (run 'picurate dedupe update-db')")
+    elif emb.get("mismatch") == "decode_policy":
+        click.echo(
+            f"Embeddings: decode policy mismatch ({emb.get('decode_policy') or 'none recorded'}, not "
+            f"{emb['expected_decode_policy']}); re-encode with 'picurate dedupe update-db --force-update'"
+        )
     elif emb.get("schema_mismatch"):
         click.echo(f"Embeddings: schema mismatch ({emb.get('schema_version')})")
     else:
@@ -224,7 +236,7 @@ def status(project_dir: str, as_json: bool) -> None:
     if tags is None:
         click.echo("Tags:       none (run 'picurate tag update')")
     elif tags.get("schema_mismatch"):
-        click.echo(f"Tags:       schema mismatch ({tags.get('error')})")
+        click.echo(f"Tags:       not usable ({tags.get('error')})")
     else:
         click.echo(
             f"Tags:       {tags['model_id']} ({tags['dtype']}, floor={tags['score_floor']}) · "
@@ -265,10 +277,11 @@ def rollback(project_dir: str, op: int) -> None:
         new, skipped, restored, moved = project.rollback(op)
     except ValueError as e:
         raise click.ClickException(str(e)) from e
+    mounted: dict[bytes, bool] = {}
     for item, field in skipped:
         if field == "trashed":
             source_id = project.items[item]["source_id"]
-            if not project._is_source_mounted(source_id):
+            if not source_mounted(project, source_id, mounted):
                 click.echo(
                     f"Cannot move back (source folder is unavailable or unmounted: {project.sources[source_id]}): "
                     f"{project.trash_path(item)}",

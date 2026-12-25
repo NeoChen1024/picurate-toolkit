@@ -4,6 +4,9 @@ services:
       context: .
       dockerfile: Dockerfile
     image: picurate-cpu:local
+    init: true
+    # Must exceed --drain-timeout-ms (default 10000 ms) so drained requests receive their final responses before SIGKILL.
+    stop_grace_period: 30s
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"

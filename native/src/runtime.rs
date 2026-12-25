@@ -64,25 +64,31 @@ impl WorkerGroup {
     ///
     /// Top-level callers from outside this group are serialized so concurrent threads sharing an
     /// engine handle never inject overlapping forwards into the same Rayon pool; nested calls from
-    /// inside this specific group (`uid`) run directly without re-locking. If the caller is a
-    /// worker thread of a *different* Rayon pool, the call hops across a non-Rayon scoped thread
-    /// so waiting on `self.pool` never re-enters the caller pool's work-stealing loop while
-    /// holding `exec_lock` (`RC-04`).
+    /// inside this specific group (`uid`) run directly without re-locking. Nested calls across two
+    /// different `WorkerGroup`s are not supported and panic immediately instead of risking ABBA
+    /// deadlock. If the caller is a worker thread of a *foreign* (non-`WorkerGroup`) Rayon pool,
+    /// the call hops across a non-Rayon scoped thread so waiting on `self.pool` never re-enters the
+    /// caller pool's work-stealing loop while holding `exec_lock`.
     pub fn install<F, R>(&self, f: F) -> R
     where
         F: FnOnce() -> R + Send,
         R: Send,
     {
         let _ = &self.arena_pool;
-        if ACTIVE_GROUP_UID.with(Cell::get) == Some(self.uid) {
-            return self.pool.install(f);
+        match ACTIVE_GROUP_UID.with(Cell::get) {
+            Some(active_uid) if active_uid == self.uid => return self.pool.install(f),
+            Some(active_uid) => panic!(
+                "nested WorkerGroup::install across different worker groups is not supported (active group uid {active_uid}, target group uid {})",
+                self.uid
+            ),
+            None => {}
         }
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.run_locked(f)
     }
 
     /// Execute `f` inside this worker group while installing a cooperative cancellation flag that
-    /// model layer loops test via [`check_aborted`] (`SS-02`).
+    /// model layer loops test via [`check_aborted`].
     pub fn install_cancellable<F, R>(&self, cancel_flag: Arc<AtomicBool>, f: F) -> R
     where
         F: FnOnce() -> R + Send,
@@ -95,8 +101,13 @@ impl WorkerGroup {
             }
         }
 
-        if ACTIVE_GROUP_UID.with(Cell::get) == Some(self.uid) {
-            return self.pool.install(f);
+        match ACTIVE_GROUP_UID.with(Cell::get) {
+            Some(active_uid) if active_uid == self.uid => return self.pool.install(f),
+            Some(active_uid) => panic!(
+                "nested WorkerGroup::install_cancellable across different worker groups is not supported (active group uid {active_uid}, target group uid {})",
+                self.uid
+            ),
+            None => {}
         }
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         *self.cancel_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel_flag);
@@ -126,7 +137,7 @@ pub(crate) fn current_arena_pool() -> Option<Arc<Mutex<ArenaPool>>> {
     ACTIVE_ARENA_POOL.with(|cell| cell.borrow().as_ref().map(Arc::clone))
 }
 
-/// Return `Err(Error::cancelled)` if the active `WorkerGroup` job has been marked abandoned (`SS-02`).
+/// Return `Err(Error::cancelled)` if the active `WorkerGroup` job has been marked abandoned.
 #[inline]
 pub fn check_aborted() -> Result<()> {
     let aborted = ACTIVE_CANCEL_SLOT.with(|cell| {
@@ -676,7 +687,7 @@ mod tests {
     use rayon::prelude::*;
 
     #[test]
-    fn foreign_rayon_pool_and_cross_group_install_do_not_deadlock() {
+    fn foreign_rayon_pool_and_same_group_nested_install_do_not_deadlock() {
         let groups_a = build_worker_groups(2, 1).unwrap();
         let groups_b = build_worker_groups(2, 1).unwrap();
         assert_eq!(groups_a[0].id(), 0);
@@ -699,22 +710,31 @@ mod tests {
         });
         assert_eq!(sum, (0..32usize).map(|i| 4 * i + 6).sum::<usize>());
 
-        // Group A workers calling Group B (`id == 0` on both, distinct `uid`!).
-        let target_b = Arc::clone(&groups_b[0]);
-        let cross_sum: usize = groups_a[0].install(|| {
-            (0..32usize)
-                .into_par_iter()
-                .map(|i| {
-                    target_b.install(|| (0..8usize).into_par_iter().map(|k| i + k).sum::<usize>())
-                })
-                .sum()
+        // Same-group nested install runs directly without re-locking.
+        let nested_sum: usize = groups_a[0]
+            .install(|| groups_a[0].install(|| (0..16usize).into_par_iter().sum::<usize>()));
+        assert_eq!(nested_sum, (0..16usize).sum::<usize>());
+    }
+
+    #[test]
+    #[should_panic(expected = "across different worker groups")]
+    fn cross_group_nested_install_panics() {
+        let groups_a = build_worker_groups(2, 1).unwrap();
+        let groups_b = build_worker_groups(2, 1).unwrap();
+        groups_a[0].install(|| {
+            groups_b[0].install(|| 1usize);
         });
-        assert_eq!(
-            cross_sum,
-            (0..32usize)
-                .map(|i| (0..8usize).map(|k| i + k).sum::<usize>())
-                .sum::<usize>()
-        );
+    }
+
+    #[test]
+    #[should_panic(expected = "across different worker groups")]
+    fn cross_group_nested_install_cancellable_panics() {
+        let groups_a = build_worker_groups(2, 1).unwrap();
+        let groups_b = build_worker_groups(2, 1).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        groups_a[0].install(|| {
+            groups_b[0].install_cancellable(Arc::clone(&flag), || 1usize);
+        });
     }
 
     #[test]

@@ -291,6 +291,40 @@ const fn lanes_of<I: FloatIsa>(_: &I) -> usize {
     I::LANES
 }
 
+/// Widest [`FloatIsa`] vector, in lanes.
+const MAX_LANES: usize = 16;
+
+/// Replace every element of `values` with the lane function `f` of that element.
+///
+/// A result depends only on the element value and not on the element offset: the remainder that
+/// does not fill a vector also runs through `f`, in a zero-padded vector. A caller can therefore
+/// put several rows in one buffer, or split a buffer at any offset, without changing a result.
+///
+/// One loop evaluates `f` for the full vectors and for the padded remainder. The kernel then holds
+/// one copy of `f`, which the compiler must inline into the `#[target_feature]` function.
+#[inline(always)]
+unsafe fn map_in_place<I: FloatIsa>(isa: I, values: &mut [f32], f: impl Fn(I::V) -> I::V) {
+    const { assert!(I::LANES <= MAX_LANES) };
+    unsafe {
+        let lanes = I::LANES;
+        let full = values.len() / lanes;
+        let rest = values.len() - full * lanes;
+        let mut pad = [0.0f32; MAX_LANES];
+        pad[..rest].copy_from_slice(&values[full * lanes..]);
+        let ptr = values.as_mut_ptr();
+        let pad_ptr = pad.as_mut_ptr();
+        for c in 0..full + usize::from(rest > 0) {
+            let at = if c < full {
+                ptr.add(c * lanes)
+            } else {
+                pad_ptr
+            };
+            isa.storeu(at, f(isa.loadu(at)));
+        }
+        values[full * lanes..].copy_from_slice(&pad[..rest]);
+    }
+}
+
 #[inline(always)]
 unsafe fn rms_scale_row<I: FloatIsa>(
     isa: I,
@@ -501,29 +535,12 @@ pub fn rms_norm_add_into(
     rms_norm_add_scaled_into(src, rows, dim, weight, eps, residual, 1.0);
 }
 
-#[inline]
-fn gelu_scalar(x: f32) -> f32 {
-    let inner = 0.797_884_560_802_865_4 * (x + 0.044_715 * x * x * x);
-    0.5 * x * (1.0 + inner.tanh())
-}
-
 /// `F.gelu(..., approximate="tanh")` in place.
 pub fn gelu_tanh_in_place(values: &mut [f32]) {
     let _profile = crate::profile::scope(crate::profile::Phase::Gelu);
     let run_chunk = |chunk: &mut [f32]| {
         dispatch_float_isa!(isa => {
-            unsafe {
-                let lanes = lanes_of(&isa);
-                let ptr = chunk.as_mut_ptr();
-                let mut o = 0usize;
-                while o + lanes <= chunk.len() {
-                    isa.storeu(ptr.add(o), isa.gelu(isa.loadu(ptr.add(o))));
-                    o += lanes;
-                }
-                for v in &mut chunk[o..] {
-                    *v = gelu_scalar(*v);
-                }
-            }
+            unsafe { map_in_place(isa, chunk, |x| isa.gelu(x)) }
         });
     };
     const CHUNK: usize = 8192;
@@ -536,38 +553,12 @@ pub fn gelu_tanh_in_place(values: &mut [f32]) {
     }
 }
 
-#[inline]
-fn gelu_exact_scalar(x: f32) -> f32 {
-    let z = x.abs() * std::f32::consts::FRAC_1_SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z);
-    let poly = t
-        * (0.254_829_6
-            + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152 + t * 1.061_405_4))));
-    let half_erfc = 0.5 * poly * (-z * z).exp();
-    if x >= 0.0 {
-        x * (1.0 - half_erfc)
-    } else {
-        x * half_erfc
-    }
-}
-
 /// Exact `nn.GELU()` (`0.5 * x * (1 + erf(x / sqrt(2)))`) in place.
 pub fn gelu_exact_in_place(values: &mut [f32]) {
     let _profile = crate::profile::scope(crate::profile::Phase::Gelu);
     let run_chunk = |chunk: &mut [f32]| {
         dispatch_float_isa!(isa => {
-            unsafe {
-                let lanes = lanes_of(&isa);
-                let ptr = chunk.as_mut_ptr();
-                let mut o = 0usize;
-                while o + lanes <= chunk.len() {
-                    isa.storeu(ptr.add(o), isa.gelu_exact(isa.loadu(ptr.add(o))));
-                    o += lanes;
-                }
-                for v in &mut chunk[o..] {
-                    *v = gelu_exact_scalar(*v);
-                }
-            }
+            unsafe { map_in_place(isa, chunk, |x| isa.gelu_exact(x)) }
         });
     };
     const CHUNK: usize = 8192;
@@ -584,20 +575,11 @@ pub fn gelu_exact_in_place(values: &mut [f32]) {
 pub fn sigmoid_in_place(values: &mut [f32]) {
     dispatch_float_isa!(isa => {
         unsafe {
-            let lanes = lanes_of(&isa);
             let zero = isa.zero();
             let one = isa.splat(1.0);
-            let ptr = values.as_mut_ptr();
-            let mut o = 0usize;
-            while o + lanes <= values.len() {
-                let x = isa.loadu(ptr.add(o));
-                let denom = isa.add(one, isa.fast_exp(isa.sub(zero, x)));
-                isa.storeu(ptr.add(o), isa.div(one, denom));
-                o += lanes;
-            }
-            for v in &mut values[o..] {
-                *v = 1.0 / (1.0 + (-*v).exp());
-            }
+            map_in_place(isa, values, |x| {
+                isa.div(one, isa.add(one, isa.fast_exp(isa.sub(zero, x))))
+            });
         }
     });
 }
@@ -609,18 +591,26 @@ pub fn gelu_mul_in_place(gate: &mut [f32], up: &[f32]) {
     let run_chunk = |g_chunk: &mut [f32], u_chunk: &[f32]| {
         dispatch_float_isa!(isa => {
             unsafe {
+                // Same rule as `map_in_place`: the remainder runs in zero-padded vectors, in the
+                // loop that also runs the full vectors.
                 let lanes = lanes_of(&isa);
+                let full = g_chunk.len() / lanes;
+                let rest = g_chunk.len() - full * lanes;
+                let mut g_pad = [0.0f32; MAX_LANES];
+                let mut u_pad = [0.0f32; MAX_LANES];
+                g_pad[..rest].copy_from_slice(&g_chunk[full * lanes..]);
+                u_pad[..rest].copy_from_slice(&u_chunk[full * lanes..]);
                 let gp = g_chunk.as_mut_ptr();
                 let up_ptr = u_chunk.as_ptr();
-                let mut o = 0usize;
-                while o + lanes <= g_chunk.len() {
-                    let res = isa.mul(isa.gelu(isa.loadu(gp.add(o))), isa.loadu(up_ptr.add(o)));
-                    isa.storeu(gp.add(o), res);
-                    o += lanes;
+                for c in 0..full + usize::from(rest > 0) {
+                    let (g_at, u_at) = if c < full {
+                        (gp.add(c * lanes), up_ptr.add(c * lanes))
+                    } else {
+                        (g_pad.as_mut_ptr(), u_pad.as_ptr())
+                    };
+                    isa.storeu(g_at, isa.mul(isa.gelu(isa.loadu(g_at)), isa.loadu(u_at)));
                 }
-                for i in o..g_chunk.len() {
-                    g_chunk[i] = gelu_scalar(g_chunk[i]) * u_chunk[i];
-                }
+                g_chunk[full * lanes..].copy_from_slice(&g_pad[..rest]);
             }
         });
     };
@@ -860,20 +850,11 @@ pub fn silu_in_place(values: &mut [f32]) {
     let run_chunk = |chunk: &mut [f32]| {
         dispatch_float_isa!(isa => {
             unsafe {
-                let lanes = lanes_of(&isa);
                 let zero = isa.zero();
                 let one = isa.splat(1.0);
-                let ptr = chunk.as_mut_ptr();
-                let mut o = 0usize;
-                while o + lanes <= chunk.len() {
-                    let x = isa.loadu(ptr.add(o));
-                    let denom = isa.add(one, isa.fast_exp(isa.sub(zero, x)));
-                    isa.storeu(ptr.add(o), isa.div(x, denom));
-                    o += lanes;
-                }
-                for v in &mut chunk[o..] {
-                    *v = *v / (1.0 + (-*v).exp());
-                }
+                map_in_place(isa, chunk, |x| {
+                    isa.div(x, isa.add(one, isa.fast_exp(isa.sub(zero, x))))
+                });
             }
         });
     };
@@ -998,5 +979,65 @@ pub fn layer_norm_no_bias_relu_in_place(
         });
     } else {
         run_rows(x);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Kernel = fn(&mut [f32]);
+
+    /// A row must get the same bits alone and at any place in a batch buffer, also for a row
+    /// width that is not a multiple of a vector width (the tagger has 30,877 classes).
+    #[test]
+    fn activation_results_do_not_depend_on_the_element_offset() {
+        let width = 13usize;
+        // Deterministic values in [-12, 12).
+        let mut state = 0x2545_f491u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 * 24.0 - 12.0
+        };
+        let rows: Vec<Vec<f32>> = (0..256)
+            .map(|_| (0..width).map(|_| next()).collect())
+            .collect();
+        let gelu_mul: Kernel = |values| {
+            let up: Vec<f32> = values.iter().map(|x| 0.5 * x - 1.25).collect();
+            gelu_mul_in_place(values, &up);
+        };
+        let kernels: [(&str, Kernel); 5] = [
+            ("sigmoid", sigmoid_in_place),
+            ("silu", silu_in_place),
+            ("gelu_tanh", gelu_tanh_in_place),
+            ("gelu_exact", gelu_exact_in_place),
+            ("gelu_mul", gelu_mul),
+        ];
+        crate::simd::for_each_host_isa(|isa| {
+            let mut dependent = Vec::new();
+            for (name, kernel) in kernels {
+                let same = rows.iter().all(|row| {
+                    let mut alone = row.clone();
+                    kernel(&mut alone);
+                    [2usize, 3, 5].iter().all(|&count| {
+                        let mut batch = row.repeat(count);
+                        kernel(&mut batch);
+                        batch.chunks_exact(width).all(|got| {
+                            got.iter()
+                                .zip(&alone)
+                                .all(|(a, b)| a.to_bits() == b.to_bits())
+                        })
+                    })
+                });
+                if !same {
+                    dependent.push(name);
+                }
+            }
+            assert!(
+                dependent.is_empty(),
+                "isa={}: results of {dependent:?} depend on the element offset",
+                isa.as_str()
+            );
+        });
     }
 }

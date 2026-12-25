@@ -42,7 +42,7 @@ def trash_path(project: Project, item: bytes) -> Path:
 
 def caption_paths(project: Project, item: bytes, sidecars: dict[bytes, bytes]) -> tuple[Path, Path] | None:
     """The image's caption file in the source folder and its place in the trash, which it follows the image to:
-    the imported one, or else the same-stem .txt ``picurate-tag export`` wrote (``sidecars``: their digests)."""
+    the imported one, or else the same-stem .txt ``picurate tag export`` wrote (``sidecars``: their digests)."""
     row = project.items[item]
     if row["caption_path"] is not None:
         relative = safe_relative(row["caption_path"])
@@ -117,6 +117,13 @@ def in_trash_directory(project: Project) -> set[bytes]:
     return found
 
 
+def source_mounted(project: Project, source_id: bytes, cache: dict[bytes, bool]) -> bool:
+    """:meth:`Project._is_source_mounted`, asked once per source folder for the run that owns ``cache``."""
+    if source_id not in cache:
+        cache[source_id] = project._is_source_mounted(source_id)
+    return cache[source_id]
+
+
 def reconcile_trash(project: Project) -> int:
     """Move every image (and its caption file) to where its ``trashed`` field says it is, when it is only at the other
     place: finishes the moves of an interrupted trash run or rollback. Returns the number of images moved."""
@@ -125,6 +132,7 @@ def reconcile_trash(project: Project) -> int:
     active_users = active_caption_users(project, sidecars)
     hashes: dict[bytes, tuple[float, bytes]] | None = None
     refused_modified: list[tuple[bytes, Path]] = []
+    mounted: dict[bytes, bool] = {}
     candidates = set(project.trashed) | in_trash_directory(project)
     for item in candidates:
         if item not in project.items:
@@ -154,7 +162,7 @@ def reconcile_trash(project: Project) -> int:
                     )
                     refused_modified.append((item, source))
                     continue
-            elif not project._is_source_mounted(row["source_id"]):
+            elif not source_mounted(project, row["source_id"], mounted):
                 logger.warning(
                     "Source folder %s is unavailable or unmounted; deferring restore of %s from trash",
                     project.sources[row["source_id"]],
@@ -230,13 +238,67 @@ def has_live_kept_copy(
         row = project.items[k]
         if (kst.st_size, kst.st_mtime_ns) != (row["size"], row["mtime_ns"]):
             continue
-        if hashes:
-            if k not in hashes:
-                continue
-            if abs(kst.st_mtime - hashes[k][0]) > 1e-3:
-                continue
+        # The group was matched from the embedding of this file. Without that row, or once the file is newer than
+        # it, nothing ties the file on disk to the picture the group kept.
+        if k not in hashes or abs(kst.st_mtime - hashes[k][0]) > 1e-3:
+            continue
         return True
     return False
+
+
+def can_retrash_on_rollback(
+    project: Project,
+    item: bytes,
+    state: dict | None,
+    *,
+    hashes: dict[bytes, tuple[float, bytes]],
+    protected_inodes: set[tuple[int, int]],
+) -> bool:
+    """Whether a rollback that sets ``trashed`` back on ``item`` passes the same safety guards as
+    :func:`trash_excluded` (still excluded, verified kept copy, not sharing an inode with an active item)."""
+    if state is None or not state["excluded"] or (state.get("excluded_by") or {}).get("by") not in ("dedupe", "human"):
+        logger.warning(
+            "Not moving %s back to trash on rollback: item is no longer excluded",
+            project.original_path(item),
+        )
+        return False
+    orig = project.original_path(item)
+    tp = project.trash_path(item)
+    if tp.exists() and not orig.exists():
+        return True
+    if not orig.is_file():
+        return False
+    if not matches_recorded_stat(project, item, orig):
+        logger.warning(
+            "Not moving %s back to trash on rollback: source file changed since import or the last sync",
+            orig,
+        )
+        return False
+    try:
+        target_st = orig.stat()
+    except OSError:
+        return False
+    loser_inode = (target_st.st_dev, target_st.st_ino)
+    if not has_live_kept_copy(project, state, hashes=hashes, loser_inode=loser_inode):
+        logger.warning(
+            "Not moving duplicate %s back to trash on rollback: no kept copy on disk is verified as the file that was encoded "
+            "(run 'picurate project sync' and 'picurate dedupe run')",
+            orig,
+        )
+        return False
+    if not orig.is_symlink() and loser_inode in protected_inodes:
+        logger.warning(
+            "Not moving %s back to trash on rollback: an active item in the project shares the same file on disk",
+            orig,
+        )
+        return False
+    if item in hashes and not orig.is_symlink() and file_digest(orig) != hashes[item][1]:
+        logger.warning(
+            "Not moving %s back to trash on rollback: source contents differ from encoded digest",
+            orig,
+        )
+        return False
+    return True
 
 
 def active_kept_inodes(project: Project, states: Sequence[dict]) -> set[tuple[int, int]]:
@@ -264,6 +326,7 @@ def trash_candidates(project: Project, move_type: str = "all") -> list[dict]:
     protected_inodes = active_kept_inodes(project, all_states)
     hashes = project.content_hashes()
     out: list[dict] = []
+    unverified = 0
     for state in all_states:
         if not state["excluded"] or state["excluded_by"]["by"] not in wanted:
             continue
@@ -277,15 +340,23 @@ def trash_candidates(project: Project, move_type: str = "all") -> list[dict]:
             continue
         loser_inode = (target_st.st_dev, target_st.st_ino)
         if not has_live_kept_copy(project, state, hashes=hashes, loser_inode=loser_inode):
-            logger.warning(
-                "Not trashing duplicate %s: no intact distinct kept copy exists on disk (run 'picurate project sync' and 'picurate dedupe run')",
-                orig,
-            )
+            unverified += 1
+            if hashes:
+                logger.warning(
+                    "Not trashing duplicate %s: no kept copy on disk is verified as the file that was encoded "
+                    "(run 'picurate project sync' and 'picurate dedupe run')",
+                    orig,
+                )
             continue
         if not orig.is_symlink() and loser_inode in protected_inodes:
             logger.warning("Not trashing %s: an active item in the project shares the same file on disk", orig)
             continue
         out.append(state)
+    if unverified and not hashes:
+        logger.warning(
+            "Not trashing %d duplicates: the project has no embeddings to verify their kept copies with (run 'picurate dedupe run')",
+            unverified,
+        )
     return out
 
 
@@ -344,7 +415,7 @@ def trash_excluded(
             continue
         loser_inode = (target_st.st_dev, target_st.st_ino)
         if not has_live_kept_copy(project, state, hashes=hashes, loser_inode=loser_inode):
-            logger.warning("Not trashing duplicate %s: no intact distinct kept copy exists on disk", orig)
+            logger.warning("Not trashing duplicate %s: no kept copy on disk is verified as the file that was encoded", orig)
             continue
         if not orig.is_symlink() and loser_inode in protected_inodes:
             logger.warning("Not trashing %s: an active item in the project shares the same file on disk", orig)
@@ -390,11 +461,12 @@ def trash_excluded(
 def trash_gone(project: Project) -> list[bytes]:
     """Trashed items whose file was removed from the trash by hand (and has no file left at its original path in
     its available mounted source folder)."""
+    mounted: dict[bytes, bool] = {}
     return [
         item
         for item in project.trashed
         if not project.trash_path(item).exists()
-        and project._is_source_mounted(project.items[item]["source_id"])
+        and source_mounted(project, project.items[item]["source_id"], mounted)
         and not project.original_path(item).exists()
     ]
 

@@ -183,7 +183,7 @@ class ReviewDBTests(unittest.TestCase):
         self.db.upsert_groups(bigger, LARGEST, 0.1)
         self.assertEqual(self.db.group(new.id).status, "pending")
 
-    def test_untouched_policy_change_updates_keeps_and_trashed_loser_keeps_group_open(self):
+    def test_untouched_policy_change_updates_keeps_and_unmatched_group_with_trashed_loser_goes_stale(self):
         policies = builtin_policies()
         r_hi = ImageRecord("hi.png", 10.0, 100, 1000, 1000, "PNG")
         r_lo = ImageRecord("lo.jpg", 20.0, 300, 500, 500, "JPEG")
@@ -197,12 +197,45 @@ class ReviewDBTests(unittest.TestCase):
         self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"hi.png": True, "lo.jpg": False})
         self.assertFalse(self.db.undo(gid))
 
-        # Once decided and lo.jpg is moved to project trash (absent from next matching scope), group stays `decided`
+        # lo.jpg is in the trash and the run does not find the pair again (hi.png is another picture now). The
+        # member in the trash must not keep the group decided: after a rollback lo.jpg would be moved again.
         self.db.decide(gid, status="decided")
-        stats = self.db.upsert_groups([], policies["highest-quality"], 0.1, preserved_absent={r_lo.id})
-        self.assertEqual(stats.stale, 0)
-        self.assertEqual(self.db.group(gid).status, "decided")
         self.assertEqual(self.db.losers(), {r_lo.id: (gid, [r_hi.id])})
+        stats = self.db.upsert_groups([], policies["highest-quality"], 0.1, trashed_items={r_lo.id})
+        self.assertEqual(stats.stale, 1)
+        self.assertEqual(self.db.group(gid).status, "stale")
+        self.assertEqual(self.db.losers(), {})
+
+    def test_group_with_trashed_member_reopens_when_the_pixels_no_longer_match(self):
+        same, different = PixelVerdict.measured(1.0, 0.5), PixelVerdict.measured(40.0, 0.5)
+        spec = self.groups((["a.png", "b.png"], [("a.png", "b.png", 0.3)]))
+        edge = (I("a.png"), I("b.png"))
+        self.db.upsert_groups(spec, LARGEST, 0.1, {edge: same})
+        gid = self.db.groups()[0].id
+        self.assertEqual(self.db.losers(), {I("a.png"): (gid, [I("b.png")])})
+        # a.png went to the trash on the strength of this group; then the kept b.png was edited.
+        stats = self.db.upsert_groups(spec, LARGEST, 0.1, {edge: different}, trashed_items={I("a.png")})
+        self.assertEqual(stats.reopened, 1)
+        self.assertEqual(self.db.group(gid).status, "pending")
+        self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"a.png": False, "b.png": True})
+        self.assertEqual(self.db.losers(), {})
+        self.assertFalse(self.db.undo(gid))  # no step back into the decision the old files supported
+
+    def test_pixel_verdicts_of_another_decode_policy_are_never_reused(self):
+        same = PixelVerdict.measured(1.0, 0.5)
+        ab = self.groups((["a.png", "b.png"], [("a.png", "b.png", 0.3)]))
+        cd = self.groups((["c.png", "d.png"], [("c.png", "d.png", 0.3)]))
+        self.db.upsert_groups(ab, LARGEST, 0.1, {(I("a.png"), I("b.png")): same})
+        self.assertIn((I("a.png"), I("b.png")), self.db.pixel_cache())
+        # The verdict above was measured under another decode policy.
+        self.db.set_meta("pixel_verdict_policy", "another-policy")
+        self.db.conn.execute("DELETE FROM meta WHERE key = 'pixel_decode_policy'")
+        self.db.conn.commit()
+        self.assertEqual(self.db.pixel_cache(), {})
+        # A run that does not find a, b again measures c, d under the active policy. The old verdict of a, b must not
+        # come back as a cached one when a later run finds the pair again.
+        self.db.upsert_groups(cd, LARGEST, 0.1, {(I("c.png"), I("d.png")): same})
+        self.assertEqual(set(self.db.pixel_cache()), {(I("c.png"), I("d.png"))})
 
     def test_resized_pixel_same_pair_starts_pending_while_same_size_auto_decides(self):
         same = PixelVerdict.measured(0.5, 0.2)
@@ -263,6 +296,37 @@ class ReviewDBTests(unittest.TestCase):
         stats2 = self.db.upsert_groups([([r_hi, r_lo], edge)], policies["highest-quality"], 0.1)
         self.assertEqual(stats2.keeps_changed, 1)
         self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"hi.png": True, "lo.jpg": False})
+
+    def test_touched_decided_group_reopens_when_kept_file_changes(self):
+        spec = self.groups((["a.png", "b.png"], [("a.png", "b.png", 0.3)]))
+        self.db.upsert_groups(spec, LARGEST, 0.1)
+        gid = self.db.groups()[0].id
+        self.db.keep_only(gid, I("b.png"))
+        self.assertEqual((self.db.group(gid).status, self.db.group(gid).touched), ("decided", True))
+        self.assertEqual(self.db.losers(), {I("a.png"): (gid, [I("b.png")])})
+
+        # Unchanged kept file keeps the human decision.
+        stats = self.db.upsert_groups(spec, LARGEST, 0.1)
+        self.assertEqual(stats.reopened, 0)
+        self.assertEqual(self.db.group(gid).status, "decided")
+
+        # Replacing the kept file (changed mtime/size) reopens the touched group to pending while preserving keeps.
+        self.recs["b.png"] = rec("b.png", size=25, mtime=50.0)
+        changed_spec = self.groups((["a.png", "b.png"], [("a.png", "b.png", 0.05)]))
+        stats2 = self.db.upsert_groups(changed_spec, LARGEST, 0.1)
+        self.assertEqual(stats2.reopened, 1)
+        self.assertEqual(self.db.group(gid).status, "pending")
+        self.assertEqual(self.db.losers(), {})
+        self.assertEqual({m.path: m.keep for m in self.db.members(gid)}, {"a.png": False, "b.png": True})
+
+        # A follow-up run does not auto-redecide the touched group, and a stale->return cycle remembers pending.
+        stats3 = self.db.upsert_groups(changed_spec, LARGEST, 0.1)
+        self.assertEqual(stats3.redecided, 0)
+        self.assertEqual(self.db.group(gid).status, "pending")
+        self.db.upsert_groups([], LARGEST, 0.1)
+        self.assertEqual(self.db.group(gid).status, "stale")
+        self.db.upsert_groups(changed_spec, LARGEST, 0.1)
+        self.assertEqual(self.db.group(gid).status, "pending")
 
 
 class CliReviewTests(unittest.TestCase):
@@ -337,6 +401,35 @@ class CliReviewTests(unittest.TestCase):
         with rv.ReviewDB(str(self.project.directory / REVIEW)) as review:
             self.assertEqual(review.get_meta("policy"), "largest")
             self.assertEqual({m.path: m.keep for m in review.members(gid)}, {"a.png": False, "b.png": False, "c.png": True})
+
+    def test_dtype_flag_passes_to_pytorch_encoder_in_run_and_update_db(self):
+        seen_dtypes: list[str | None] = []
+
+        class FakeEncoder:
+            model_id = "m"
+            encoder_dtype = "fp32"
+
+            def __init__(self, *args, dtype=None, **kwargs):
+                seen_dtypes.append(dtype)
+
+            def close(self):
+                pass
+
+        for subcmd in ("update-db", "run"):
+            with (
+                mock.patch.object(cli_mod, "_clip_encoder_cls", return_value=FakeEncoder),
+                mock.patch.object(cli_mod, "update_database"),
+                mock.patch.object(cli_mod, "load_database", return_value=(self.records, self.emb)),
+                mock.patch.object(cli_mod, "EmbeddingDB") as store,
+            ):
+                store.return_value.__enter__.return_value.model_id = "m"
+                res = CliRunner().invoke(
+                    cli,
+                    [subcmd, str(self.project.directory), "-c", "cpu", "--dtype", "fp32"]
+                    + (["--no-pixel-check"] if subcmd == "run" else []),
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+        self.assertEqual(seen_dtypes, ["fp32", "fp32"])
 
 
 if __name__ == "__main__":

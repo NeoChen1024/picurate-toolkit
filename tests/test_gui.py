@@ -1,5 +1,7 @@
-"""Offscreen checks of the curation GUI's Duplicates tab. Skipped when PySide6 is not installed."""
+"""Offscreen checks of the curation GUI's Duplicates tab and of application start. Skipped when PySide6 is not
+installed."""
 
+import importlib
 import os
 import tempfile
 import unittest
@@ -9,14 +11,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import PIL.Image
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QEvent, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
-
-    from picurate.curate.canvas import CompareCanvas
-    from picurate.curate.window import CurateWindow
 except ImportError:  # pragma: no cover
     QApplication = None  # type: ignore[assignment]
+else:
+    # Outside the guard: a broken import inside picurate must fail the suite, not skip these tests.
+    from picurate.curate.canvas import CompareCanvas
+    from picurate.curate.window import CurateWindow
 
 from picurate.common.images import ImageRecord
 from picurate.dedupe.keeping import builtin_policies
@@ -31,6 +34,14 @@ def wait_idle(tab) -> None:
         tab.prefetch_pool.waitForDone()
         QApplication.processEvents()
         QApplication.processEvents()
+
+
+def delete_widget(widget) -> None:
+    """Close a top-level widget and let Qt delete it now, with its thread pool. A widget without a parent that Python
+    deletes later, or at interpreter exit, can crash the process."""
+    widget.close()
+    widget.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
 
 
 @unittest.skipIf(QApplication is None, "PySide6 not installed")
@@ -240,3 +251,46 @@ class CanvasTests(unittest.TestCase):
             self.assertAlmostEqual(view.transform().m11(), expected(view), places=4)
         self.assertEqual(canvas.zoom_state, "fit")
         canvas.close()
+
+
+@unittest.skipIf(QApplication is None, "PySide6 not installed")
+class ApplicationStartTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_both_applications_import_their_modules(self):
+        """``picurate gui`` and the stand-alone dataset editor start by importing these modules. A name that a refactor
+        moved to another module fails here, not when the user starts the application."""
+        for module, window in (("picurate.gui.window", "PicurateWindow"), ("picurate.dataset_editor.window", "Window")):
+            with self.subTest(module=module):
+                self.assertTrue(hasattr(importlib.import_module(module), window))
+
+    def test_tagging_form_keeps_the_recorded_caption_options(self):
+        """The Tagging form shows the recorded options and saves what it shows. A value it cannot show back unchanged
+        would change every derived caption of the project on the next save."""
+        from picurate.gui.tagging import TaggingWorkspace
+        from picurate.tagger.captions import CaptionOptions, parse_replacements
+
+        workspace = TaggingWorkspace()
+        self.addCleanup(delete_widget, workspace)
+        for options in (
+            CaptionOptions(),
+            CaptionOptions(style="sdxl", always_first=[]),
+            CaptionOptions(thresholds={"general": 0.175, "artist": 2.0}, separator="\n"),
+            CaptionOptions(replacements=parse_replacements(r"long_hair,very long hair\, flowing;a\;b,c\\d")),
+            CaptionOptions(
+                style="sdxl",
+                rating=False,
+                meta="all",
+                resolution="predicted",
+                prefix=["p1", "p2"],
+                always_first=["2girls"],
+                override_artists=["nnn_yryr"],
+                undesired=frozenset({"simple_background"}),
+            ),
+        ):
+            for combine in ("skip", "merge"):
+                workspace._apply_options_to_ui(options, combine)
+                rebuilt, mode = workspace._build_options()
+                self.assertEqual((rebuilt.to_json(), mode), (options.to_json(), combine))

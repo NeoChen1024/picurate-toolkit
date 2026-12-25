@@ -481,9 +481,7 @@ fn split_interleaved_text(
     }
 
     let rem_imgs = img_iter.count();
-    let total_imgs =
-        (img_placeholders - usize::from(rem_imgs > 0) * 0).min(img_placeholders) + rem_imgs;
-    if img_placeholders != total_imgs || rem_imgs > 0 {
+    if rem_imgs > 0 {
         return Err(Error::new(format!(
             "record text has {img_placeholders} `<|image|>` placeholder(s) but supplied image count did not match"
         )));

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import functools
 import io
 import os
 import struct
 import tempfile
 import unittest
+import warnings
 import zlib
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import PIL.Image
 
+from picurate.common import images
 from picurate.common.images import (
     ALPHA_BG_GREY128,
     ALPHA_BG_WHITE255,
@@ -29,48 +34,133 @@ try:
 except ImportError:
     picurate_native = None
 
+BACKGROUNDS = ((ALPHA_BG_GREY128, "grey128"), (ALPHA_BG_WHITE255, "white255"))
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-def _png_chunk(ctype: bytes, data: bytes) -> bytes:
-    crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+
+@functools.cache
+def _stale_extension_note() -> str:
+    """Text for a failure message if the loaded extension is older than the Rust sources next to these tests.
+
+    A Rust result that differs from the expectation is then most probably a build that predates the sources. The
+    extension has no build identifier, so the file times are the only evidence, and the test still fails.
+    """
+    try:
+        module_dir = Path(picurate_native.__file__).parent
+        built = max(lib.stat().st_mtime for lib in module_dir.glob("*.so"))
+        newest_source = max(src.stat().st_mtime for src in (Path(__file__).parents[1] / "native" / "src").rglob("*.rs"))
+    except (OSError, ValueError):
+        return ""
+    return f" (the picurate_native in {module_dir} is older than native/src: build it again)" if built < newest_source else ""
+
+
+def _png_chunk(ctype: bytes, data: bytes, *, bad_crc: bool = False) -> bytes:
+    crc = zlib.crc32(ctype + data) ^ (0xFFFFFFFF if bad_crc else 0)
     return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
 
 
-def _make_exif_bytes(orient: int, *, big_endian: bool = False) -> bytes:
-    endian = ">" if big_endian else "<"
-    hdr = b"MM\x00\x2a" if big_endian else b"II\x2a\x00"
-    val_bytes = struct.pack(endian + "HH", orient, 0)
-    ifd = struct.pack(endian + "H", 1) + struct.pack(endian + "HHI", 0x0112, 3, 1) + val_bytes + struct.pack(endian + "I", 0)
-    return b"Exif\0\0" + hdr + struct.pack(endian + "I", 8) + ifd
+def _png(width: int, height: int, bit_depth: int, color_type: int, scanlines: bytes, *extra: bytes) -> bytes:
+    """A PNG whose chunks between ``IHDR`` and ``IDAT`` are ``extra``. ``scanlines`` has the filter bytes."""
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
+    return (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + b"".join(extra)
+        + _png_chunk(b"IDAT", zlib.compress(scanlines))
+        + _png_chunk(b"IEND", b"")
+    )
 
 
-def _make_manual_rgb_tiff(arr: np.ndarray, orient: int) -> bytes:
-    h, w, c = arr.shape
-    assert c == 3 and arr.dtype == np.uint8
-    pixels = np.ascontiguousarray(arr).tobytes()
-    n_entries = 10
-    ifd_size = 2 + n_entries * 12 + 4
-    bps_off = 8 + ifd_size
-    data_off = bps_off + 6
-    entries = [
-        (256, 3, 1, w),
-        (257, 3, 1, h),
-        (258, 3, 3, bps_off),
-        (259, 3, 1, 1),
-        (262, 3, 1, 2),
-        (273, 4, 1, data_off),
-        (274, 3, 1, orient),
-        (277, 3, 1, 3),
-        (278, 3, 1, h),
-        (279, 4, 1, len(pixels)),
-    ]
-    buf = bytearray(b"II\x2a\x00" + struct.pack("<I", 8) + struct.pack("<H", n_entries))
-    for tag, typ, cnt, val in entries:
-        if typ == 3 and cnt == 1:
-            buf += struct.pack("<HHIHH", tag, typ, cnt, val, 0)
+def _rgb8_png(arr: np.ndarray, *, before_idat: bytes = b"", after_idat: bytes = b"") -> bytes:
+    scanlines = b"".join(b"\x00" + row.tobytes() for row in arr)
+    png = _png(arr.shape[1], arr.shape[0], 8, 2, scanlines, before_idat)
+    return png[:-12] + after_idat + png[-12:]
+
+
+def _bad_idat_crc(png: bytes) -> bytes:
+    bad = bytearray(png)
+    bad[-13] ^= 0xFF  # last CRC byte of the IDAT chunk, in front of the 12-byte IEND chunk
+    return bytes(bad)
+
+
+def _tiff_structure(fields: list[tuple[int, int, list[int]]], strip: bytes = b"", *, big_endian: bool = False) -> bytes:
+    """A TIFF header and IFD0 from ``(tag, type, values)`` fields, followed by ``strip``. A field with tag 273
+    (StripOffsets) gets the offset of ``strip``."""
+    e = ">" if big_endian else "<"
+    data_off = 8 + 2 + 12 * len(fields) + 4
+    packed = [(tag, typ, len(vals), struct.pack(e + {1: "B", 3: "H", 4: "I"}[typ] * len(vals), *vals)) for tag, typ, vals in fields]
+    strip_off = data_off + sum(len(value) + (len(value) & 1) for *_, value in packed if len(value) > 4)
+    ifd = struct.pack(e + "H", len(fields))
+    overflow = b""
+    for tag, typ, count, value in packed:
+        if tag == 273:
+            value = struct.pack(e + "I", strip_off)
+        if len(value) > 4:
+            ifd += struct.pack(e + "HHII", tag, typ, count, data_off + len(overflow))
+            overflow += value + b"\0" * (len(value) & 1)
         else:
-            buf += struct.pack("<HHII", tag, typ, cnt, val)
-    buf += struct.pack("<I", 0) + struct.pack("<HHH", 8, 8, 8) + pixels
-    return bytes(buf)
+            ifd += struct.pack(e + "HHI", tag, typ, count) + value.ljust(4, b"\0")
+    return (b"MM\x00\x2a" if big_endian else b"II\x2a\x00") + struct.pack(e + "I", 8) + ifd + bytes(4) + overflow + strip
+
+
+def _exif(orient: int, *, big_endian: bool = False, field: tuple[int, int] = (3, 1)) -> bytes:
+    """An EXIF block whose orientation field has type and count ``field``, with the ``Exif\\0\\0`` prefix."""
+    return b"Exif\0\0" + _tiff_structure([(0x0112, field[0], [orient] * field[1])], big_endian=big_endian)
+
+
+def _tiff(
+    width: int,
+    height: int,
+    bits: int,
+    samples: int,
+    strip: bytes,
+    *,
+    big_endian: bool = False,
+    compression: int = 1,
+    photometric: int = 2,
+    orientation: tuple[int, list[int]] | None = None,
+    extra_samples: int | None = None,
+    describe_samples: bool = True,
+) -> bytes:
+    """A single-strip TIFF. ``orientation`` is ``(type, values)`` of tag 274."""
+    fields = [(256, 3, [width]), (257, 3, [height])]
+    if describe_samples:
+        fields.append((258, 3, [bits] * samples))
+    fields += [(259, 3, [compression]), (262, 3, [photometric]), (273, 4, [0])]
+    if orientation is not None:
+        fields.append((274, *orientation))
+    if describe_samples:
+        fields.append((277, 3, [samples]))
+    fields += [(278, 3, [height]), (279, 4, [len(strip)])]
+    if extra_samples is not None:
+        fields.append((338, 3, [extra_samples]))
+    return _tiff_structure(fields, strip, big_endian=big_endian)
+
+
+def _riff_chunks(webp: bytes) -> list[tuple[bytes, bytes]]:
+    chunks, pos = [], 12
+    while pos + 8 <= len(webp):
+        size = struct.unpack_from("<I", webp, pos + 4)[0]
+        chunks.append((webp[pos : pos + 4], webp[pos + 8 : pos + 8 + size]))
+        pos += 8 + size + (size & 1)
+    return chunks
+
+
+def _webp(chunks: list[tuple[bytes, bytes]]) -> bytes:
+    body = b"".join(cid + struct.pack("<I", len(data)) + data + b"\0" * (len(data) & 1) for cid, data in chunks)
+    return b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
+
+
+def _lossless_webp(arr: np.ndarray, **save_args) -> bytes:
+    buf = io.BytesIO()
+    PIL.Image.fromarray(arr).save(buf, format="WEBP", lossless=True, **save_args)
+    return buf.getvalue()
+
+
+def _jpeg(arr: np.ndarray, **save_args) -> bytes:
+    buf = io.BytesIO()
+    PIL.Image.fromarray(arr).save(buf, format="JPEG", quality=100, subsampling=0, **save_args)
+    return buf.getvalue()
 
 
 def _inverse_exif_transform(arr: np.ndarray, orient: int) -> np.ndarray:
@@ -105,130 +195,213 @@ def _asymmetric_pattern(w: int = 24, h: int = 16) -> np.ndarray:
     return np.stack([r, g, b], axis=2)
 
 
+def _quadrants() -> np.ndarray:
+    """24x16 picture of four flat 12x8 quadrants: a JPEG without chroma subsampling keeps it within a few levels."""
+    quad = np.zeros((16, 24, 3), dtype=np.uint8)
+    quad[:8, :12] = [220, 30, 30]
+    quad[:8, 12:] = [30, 210, 40]
+    quad[8:, :12] = [30, 60, 220]
+    quad[8:, 12:] = [230, 210, 30]
+    return quad
+
+
+# The decode policy, written out independently of both decoders.
+def _round16(v: int) -> int:
+    return (v * 255 + 32767) // 65535
+
+
+def _blend(colour: int, alpha: int, bg: int) -> int:
+    return (colour * alpha + bg * (255 - alpha) + 127) // 255
+
+
+def _unpremultiply(colour: int, alpha: int) -> int:
+    return min(255, colour * 255 // alpha) if alpha else 0
+
+
+def _round16_array(samples: np.ndarray) -> np.ndarray:
+    return ((samples.astype(np.uint32) * 255 + 32767) // 65535).astype(np.uint8)
+
+
+def _row(*pixels) -> np.ndarray:
+    """One image row from RGB tuples or grey levels."""
+    return np.array([[p if isinstance(p, tuple) else (p, p, p) for p in pixels]], dtype=np.uint8)
+
+
 class CanonicalDecodeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def assert_decodes_to(self, blob: bytes, expected: np.ndarray, *, background: int = ALPHA_BG_GREY128, tolerance: int = 0):
+        """Every decoder and every entry point gives ``expected`` for ``blob``.
+
+        The Pillow reference code runs with the native decoder switched off: that is what a host without the
+        extension computes, and what every file the Rust decoder refuses gets. It is compared with the expectation
+        and not with the Rust result, so a shared mistake cannot hide.
+        """
+
+        def check(label: str, got) -> None:
+            got = np.asarray(got)
+            self.assertEqual(got.shape, expected.shape, label)
+            if tolerance:
+                self.assertLessEqual(int(np.abs(got.astype(np.int16) - expected.astype(np.int16)).max()), tolerance, label)
+            else:
+                np.testing.assert_array_equal(got, expected, err_msg=label)
+
+        path = os.path.join(self.tmp, "image")
+        with open(path, "wb") as f:
+            f.write(blob)
+        with mock.patch.object(images, "_try_native_decode_rgb", return_value=None):
+            check("Pillow path, from bytes", load_canonical_rgb(io.BytesIO(blob), background=background))
+            with PIL.Image.open(path) as img:
+                self.assertEqual(exif_oriented_size(img), expected.shape[1::-1], "header size, Pillow path")
+                check("Pillow path, image opened by path", canonicalize_pil_rgb(img, background=background))
+        check("from bytes", load_canonical_rgb(io.BytesIO(blob), background=background))
+        check("from path", load_canonical_rgb(path, background=background))
+        with PIL.Image.open(path) as img:
+            check("image opened by path", canonicalize_pil_rgb(img, background=background))
+        with PIL.Image.open(io.BytesIO(blob)) as img:
+            self.assertEqual(exif_oriented_size(img), expected.shape[1::-1], "header size")
+            check("image opened from bytes", canonicalize_pil_rgb(img, background=background))
+        if picurate_native is not None:
+            alpha = dict(BACKGROUNDS)[background]
+            rust = f"Rust{_stale_extension_note()}"
+            try:
+                width, height, _fmt, arr = picurate_native.decode_rgb_u8(blob, alpha=alpha)
+            except Exception as error:  # noqa: BLE001 - whatever the error type, the file has an expected result
+                self.fail(f"{rust}: {error}")
+            self.assertEqual((width, height), expected.shape[1::-1], f"{rust} size")
+            check(rust, arr)
+
     def test_exif_orientations_1_to_8_across_png_webp_tiff_and_jpeg(self):
         target = _asymmetric_pattern(24, 16)
         for orient in range(1, 9):
             stored = _inverse_exif_transform(target, orient)
-            stored_img = PIL.Image.fromarray(stored)
+            blobs = {
+                "PNG": _rgb8_png(stored, before_idat=_png_chunk(b"eXIf", _exif(orient)[6:])),
+                "PNG big-endian": _rgb8_png(stored, before_idat=_png_chunk(b"eXIf", _exif(orient, big_endian=True)[6:])),
+                "WEBP": _lossless_webp(stored, exif=_exif(orient)),
+                "TIFF": _tiff(*stored.shape[1::-1], 8, 3, stored.tobytes(), orientation=(3, [orient])),
+                "TIFF big-endian": _tiff(*stored.shape[1::-1], 8, 3, stored.tobytes(), orientation=(3, [orient]), big_endian=True),
+            }
+            for name, blob in blobs.items():
+                with self.subTest(format=name, orientation=orient):
+                    self.assert_decodes_to(blob, target)
+            with self.subTest(format="JPEG", orientation=orient):
+                stored_quadrants = _inverse_exif_transform(_quadrants(), orient)
+                self.assert_decodes_to(_jpeg(stored_quadrants, exif=_exif(orient)), _quadrants(), tolerance=3)
 
-            for fmt, big_endian in (("PNG", False), ("PNG", True), ("WEBP", False), ("TIFF", False)):
-                if fmt == "TIFF":
-                    raw = _make_manual_rgb_tiff(stored, orient)
-                else:
-                    buf = io.BytesIO()
-                    kwargs = {"lossless": True} if fmt == "WEBP" else {}
-                    stored_img.save(buf, format=fmt, exif=_make_exif_bytes(orient, big_endian=big_endian), **kwargs)
-                    raw = buf.getvalue()
+    def test_orientation_comes_from_the_same_exif_source_in_both_decoders(self):
+        target = _asymmetric_pattern(24, 16)
+        stored = _inverse_exif_transform(target, 6)  # what a decoder shows if it does not apply orientation 6
+        upside_down = _inverse_exif_transform(target, 3)
+        exif6, exif3 = _exif(6)[6:], _exif(3)[6:]
+        size = stored.shape[1::-1]
 
-                with PIL.Image.open(io.BytesIO(raw)) as im:
-                    self.assertEqual(exif_oriented_size(im), (24, 16), (fmt, orient))
-                py_rgb = load_canonical_rgb(io.BytesIO(raw), background=ALPHA_BG_GREY128)
-                self.assertEqual(py_rgb.size, (24, 16), (fmt, orient))
-                np.testing.assert_array_equal(np.asarray(py_rgb), target)
+        vp8l = _riff_chunks(_lossless_webp(stored))
+        self.assertEqual([cid for cid, _ in vp8l], [b"VP8L"])
+        vp8x = _riff_chunks(_lossless_webp(stored, exif=_exif(6)))
+        self.assertEqual([cid for cid, _ in vp8x], [b"VP8X", b"VP8L", b"EXIF"])
+        unflagged = [(b"VP8X", bytes([vp8x[0][1][0] & ~0x08]) + vp8x[0][1][1:]), *vp8x[1:]]
 
-                if picurate_native is not None:
-                    rw, rh, rfmt, rarr = picurate_native.decode_rgb_u8(raw, alpha="grey128")
-                    self.assertEqual((rw, rh, rfmt), (24, 16, fmt))
-                    np.testing.assert_array_equal(rarr, target)
+        jpeg3 = _jpeg(_inverse_exif_transform(_quadrants(), 3), exif=_exif(3))
+        app1 = jpeg3.index(b"\xff\xe1")
+        self.assertEqual(jpeg3[app1 + 4 : app1 + 10], b"Exif\0\0")
+        first_app1_end = app1 + 2 + struct.unpack_from(">H", jpeg3, app1 + 2)[0]
+        second_app1 = b"\xff\xe1" + struct.pack(">H", 2 + len(_exif(6))) + _exif(6)
+        xmp_app1 = b'http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><rdf:Description tiff:Orientation="6"/></x:xmpmeta>'
+        jpeg_xmp_first = jpeg3[:2] + b"\xff\xe1" + struct.pack(">H", 2 + len(xmp_app1)) + xmp_app1 + jpeg3[2:]
 
-            # JPEG (8x8 uniform color quadrants so 4:4:4 subsampling preserves exact orientation alignment).
-            quad = np.zeros((16, 24, 3), dtype=np.uint8)
-            quad[:8, :12] = [220, 30, 30]
-            quad[:8, 12:] = [30, 210, 40]
-            quad[8:, :12] = [30, 60, 220]
-            quad[8:, 12:] = [230, 210, 30]
-            jbuf = io.BytesIO()
-            PIL.Image.fromarray(_inverse_exif_transform(quad, orient)).save(
-                jbuf, format="JPEG", quality=100, subsampling=0, exif=_make_exif_bytes(orient)
-            )
-            jraw = jbuf.getvalue()
-            py_j = load_canonical_rgb(io.BytesIO(jraw), background=ALPHA_BG_GREY128)
-            self.assertEqual(py_j.size, (24, 16))
-            self.assertLessEqual(int(np.max(np.abs(np.asarray(py_j, dtype=np.int16) - quad.astype(np.int16)))), 3)
-            if picurate_native is not None:
-                rw, rh, rfmt, rarr = picurate_native.decode_rgb_u8(jraw, alpha="grey128")
-                self.assertEqual((rw, rh, rfmt), (24, 16, "JPEG"))
-                np.testing.assert_array_equal(rarr, np.asarray(py_j))
+        cases: dict[str, tuple[bytes, np.ndarray]] = {
+            # PNG: the last eXIf chunk with a valid checksum counts, also behind the image data.
+            "png eXIf after IDAT": (_rgb8_png(stored, after_idat=_png_chunk(b"eXIf", exif6)), target),
+            "png eXIf data with Exif prefix": (_rgb8_png(stored, before_idat=_png_chunk(b"eXIf", _exif(6))), target),
+            "png eXIf with a bad checksum": (_rgb8_png(stored, before_idat=_png_chunk(b"eXIf", exif6, bad_crc=True)), stored),
+            "png two eXIf chunks": (
+                _rgb8_png(upside_down, before_idat=_png_chunk(b"eXIf", exif6), after_idat=_png_chunk(b"eXIf", exif3)),
+                target,
+            ),
+            "png valid eXIf then one with a bad checksum": (
+                _rgb8_png(stored, before_idat=_png_chunk(b"eXIf", exif6) + _png_chunk(b"eXIf", exif3, bad_crc=True)),
+                target,
+            ),
+            "png XMP text chunk": (
+                _rgb8_png(
+                    stored,
+                    before_idat=_png_chunk(
+                        b"tEXt", b'XML:com.adobe.xmp\x00<x:xmpmeta><rdf:Description tiff:Orientation="6"/></x:xmpmeta>'
+                    ),
+                ),
+                stored,
+            ),
+            # The orientation field counts only as one SHORT.
+            "png LONG field": (_rgb8_png(stored, before_idat=_png_chunk(b"eXIf", _exif(6, field=(4, 1))[6:])), stored),
+            "png BYTE field": (_rgb8_png(stored, before_idat=_png_chunk(b"eXIf", _exif(6, field=(1, 1))[6:])), stored),
+            "png SHORT field with count 2": (
+                _rgb8_png(stored, before_idat=_png_chunk(b"eXIf", _exif(6, field=(3, 2))[6:])),
+                stored,
+            ),
+            # WebP: the first readable EXIF chunk counts, unless the VP8X header says the file has none.
+            "webp EXIF chunk without VP8X": (_webp([*vp8l, (b"EXIF", exif6)]), target),
+            "webp unreadable EXIF chunk first": (_webp([*vp8x[:2], (b"EXIF", b"garbage!"), vp8x[2]]), target),
+            "webp two EXIF chunks": (_webp([*vp8x, (b"EXIF", exif3)]), target),
+            "webp EXIF flag cleared": (_webp(unflagged), stored),
+            # TIFF: IFD0 tag 274 as one SHORT or one LONG.
+            "tiff LONG field": (_tiff(*size, 8, 3, stored.tobytes(), orientation=(4, [6])), target),
+            "tiff BYTE field": (_tiff(*size, 8, 3, stored.tobytes(), orientation=(1, [6])), stored),
+            "tiff SHORT field with count 2": (_tiff(*size, 8, 3, stored.tobytes(), orientation=(3, [6, 6])), stored),
+        }
+        for name, (blob, expected) in cases.items():
+            # Pillow warns about the orientation field with count 2 each time it opens that file.
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                self.assert_decodes_to(blob, expected)
 
-    def test_16bit_grayscale_rounding_and_trns_parity_including_bad_crc(self):
-        samples = [0, 128, 129, 257, 0x1234, 0x1235, 32767, 32768, 65406, 65535]
-        ihdr = struct.pack(">IIBBBBB", len(samples), 1, 16, 0, 0, 0, 0)
-        trns = struct.pack(">H", 0x1234)
+        # JPEG: only the first Exif APP1 segment counts; an XMP APP1 segment in front of it does not.
+        jpeg_cases = {
+            "jpeg second Exif APP1": jpeg3[:first_app1_end] + second_app1 + jpeg3[first_app1_end:],
+            "jpeg XMP APP1 first": jpeg_xmp_first,
+            "jpeg LONG field": _jpeg(_quadrants(), exif=_exif(6, field=(4, 1))),
+            "jpeg SHORT field with count 2": _jpeg(_quadrants(), exif=_exif(6, field=(3, 2))),
+        }
+        for name, blob in jpeg_cases.items():
+            with self.subTest(name):
+                self.assert_decodes_to(blob, _quadrants(), tolerance=3)
+
+    def test_16bit_grayscale_rounding_and_trns_including_bad_crc(self):
+        samples = [0, 128, 129, 255, 257, 511, 0x1234, 0x1235, 32767, 32768, 65406, 65535]
         scan = b"\x00" + struct.pack(f">{len(samples)}H", *samples)
-        valid_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr)
-            + _png_chunk(b"tRNS", trns)
-            + _png_chunk(b"IDAT", zlib.compress(scan))
-            + _png_chunk(b"IEND", b"")
-        )
-        bad_crc_png = bytearray(valid_png)
-        bad_crc_png[-13] ^= 0xFF
-        bad_crc_bytes = bytes(bad_crc_png)
+        valid_png = _png(len(samples), 1, 16, 0, scan, _png_chunk(b"tRNS", struct.pack(">H", 0x1234)))
+        for bg, _ in BACKGROUNDS:
+            expected = _row(*(bg if v == 0x1234 else _round16(v) for v in samples))
+            for blob in (valid_png, _bad_idat_crc(valid_png)):
+                self.assert_decodes_to(blob, expected, background=bg)
 
-        for bg, name in ((ALPHA_BG_GREY128, "grey128"), (ALPHA_BG_WHITE255, "white255")):
-            expected_row = [bg if v == 0x1234 else (v * 255 + 32767) // 65535 for v in samples]
-            expected = np.repeat(np.array([expected_row], dtype=np.uint8)[:, :, None], 3, axis=2)
-
-            for blob in (valid_png, bad_crc_bytes):
-                py_arr = np.asarray(load_canonical_rgb(io.BytesIO(blob), background=bg))
-                np.testing.assert_array_equal(py_arr, expected)
-                if picurate_native is not None:
-                    rw, rh, rfmt, rarr = picurate_native.decode_rgb_u8(blob, alpha=name)
-                    self.assertEqual((rw, rh, rfmt), (len(samples), 1, "PNG"))
-                    np.testing.assert_array_equal(rarr, expected)
-
-    def test_alpha_and_trns_modes_composite_identically_in_python_and_rust(self):
-        # 1) RGBA with hidden garbage colors under alpha=0 and semi-transparent alpha
-        rgba = np.array(
-            [
-                [[250, 10, 20, 0], [10, 240, 30, 0], [200, 100, 50, 85], [40, 120, 220, 255]],
-            ],
-            dtype=np.uint8,
-        )
+    def test_8bit_alpha_and_trns_modes_composite_onto_the_stage_background(self):
+        rgba = np.array([[[250, 10, 20, 0], [10, 240, 30, 0], [200, 100, 50, 85], [40, 120, 220, 255]]], dtype=np.uint8)
         rgba_buf = io.BytesIO()
         PIL.Image.fromarray(rgba).save(rgba_buf, format="PNG")
-        rgba_png = rgba_buf.getvalue()
 
-        # 2) 8-bit RGB + tRNS=(10, 20, 30)
-        ihdr_rgb = struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)
-        trns_rgb = struct.pack(">HHH", 10, 20, 30)
-        scan_rgb = b"\x00" + bytes([10, 20, 30, 100, 150, 200])
-        rgb_trns_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_rgb)
-            + _png_chunk(b"tRNS", trns_rgb)
-            + _png_chunk(b"IDAT", zlib.compress(scan_rgb))
-            + _png_chunk(b"IEND", b"")
+        rgb_key = _png(
+            2, 1, 8, 2, b"\x00" + bytes([10, 20, 30, 100, 150, 200]), _png_chunk(b"tRNS", struct.pack(">HHH", 10, 20, 30))
         )
+        grey_key = _png(2, 1, 8, 0, b"\x00" + bytes([42, 200]), _png_chunk(b"tRNS", struct.pack(">H", 42)))
 
-        # 3) 8-bit L + tRNS=42
-        ihdr_l = struct.pack(">IIBBBBB", 2, 1, 8, 0, 0, 0, 0)
-        trns_l = struct.pack(">H", 42)
-        scan_l = b"\x00" + bytes([42, 200])
-        l_trns_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_l)
-            + _png_chunk(b"tRNS", trns_l)
-            + _png_chunk(b"IDAT", zlib.compress(scan_l))
-            + _png_chunk(b"IEND", b"")
-        )
-
-        # 4) 8-bit Indexed Palette P + multi-entry semi-transparent tRNS
+        palette = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (200, 200, 50)]
+        palette_alpha = [0, 85, 170, 255]
         p_img = PIL.Image.fromarray(np.array([[0, 1, 2, 3]], dtype=np.uint8), mode="P")
-        p_img.putpalette([255, 0, 0, 0, 255, 0, 0, 0, 255, 200, 200, 50] + [0] * (252 * 3))
+        p_img.putpalette([c for colour in palette for c in colour] + [0] * (252 * 3))
         p_buf = io.BytesIO()
-        p_img.save(p_buf, format="PNG", transparency=bytes([0, 85, 170, 255]))
-        p_trns_png = p_buf.getvalue()
+        p_img.save(p_buf, format="PNG", transparency=bytes(palette_alpha))
 
-        for blob in (rgba_png, rgb_trns_png, l_trns_png, p_trns_png):
-            for bg, name in ((ALPHA_BG_GREY128, "grey128"), (ALPHA_BG_WHITE255, "white255")):
-                py_arr = np.asarray(load_canonical_rgb(io.BytesIO(blob), background=bg))
-                self.assertEqual(tuple(py_arr[0, 0]), (bg, bg, bg))
-                if picurate_native is not None:
-                    _, _, _, rarr = picurate_native.decode_rgb_u8(blob, alpha=name)
-                    np.testing.assert_array_equal(rarr, py_arr)
+        for bg, _ in BACKGROUNDS:
+            blended = tuple(_blend(c, 85, bg) for c in (200, 100, 50))
+            self.assert_decodes_to(rgba_buf.getvalue(), _row(bg, bg, blended, (40, 120, 220)), background=bg)
+            self.assert_decodes_to(rgb_key, _row(bg, (100, 150, 200)), background=bg)
+            self.assert_decodes_to(grey_key, _row(bg, 200), background=bg)
+            palette_row = _row(*(tuple(_blend(c, a, bg) for c in colour) for colour, a in zip(palette, palette_alpha)))
+            self.assert_decodes_to(p_buf.getvalue(), palette_row, background=bg)
 
     def test_stage_backgrounds_and_pipeline_exif_dimensions(self):
         # 24x16 RGBA image saved with EXIF Orientation 6 -> visual 16x24
@@ -243,7 +416,7 @@ class CanonicalDecodeTests(unittest.TestCase):
 
             # Rotate pixels 90 CCW and tag with EXIF Orientation 6 (90 CW) so visual image matches `rgba`!
             rot_ccw = np.rot90(rgba, k=1)
-            PIL.Image.fromarray(rot_ccw).save(oriented_path, format="PNG", exif=_make_exif_bytes(6))
+            PIL.Image.fromarray(rot_ccw).save(oriented_path, format="PNG", exif=_exif(6))
 
             # 1) pixel_check sees identical oriented pixels (peak == 0.0, status == SAME, never ASPECT).
             self.assertEqual(pc.compare_files(unoriented_path, oriented_path).peak, 0.0)
@@ -293,144 +466,126 @@ class CanonicalDecodeTests(unittest.TestCase):
             self.assertEqual(pc_img.size, (24, 16))
             self.assertEqual(pc_img.getpixel((0, 0)), (128, 128, 128))
 
-    def test_16bit_rgb_rgba_la_and_sub8_trns_parity(self):
-        # 1) 16-bit RGB + tRNS=(0x1234, 0x5678, 0x9ABC)
-        ihdr_rgb16 = struct.pack(">IIBBBBB", 2, 1, 16, 2, 0, 0, 0)
-        trns_rgb16 = struct.pack(">HHH", 0x1234, 0x5678, 0x9ABC)
-        scan_rgb16 = b"\x00" + struct.pack(">6H", 0x1234, 0x5678, 0x9ABC, 65535, 32768, 257)
-        rgb16_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_rgb16)
-            + _png_chunk(b"tRNS", trns_rgb16)
-            + _png_chunk(b"IDAT", zlib.compress(scan_rgb16))
-            + _png_chunk(b"IEND", b"")
+    def test_16bit_colour_and_alpha_png_samples_round_and_keep_the_16bit_key(self):
+        # Low bytes above 0x7F round up: a decoder that keeps only the high byte is one level low on them.
+        key = (0x1234, 0x5678, 0x9ABC)
+        rgb = [key, (0x1235, 0x5678, 0x9ABC), (0x00FF, 0x01FF, 0xFE80), (65535, 32768, 257)]
+        rgb16 = _png(len(rgb), 1, 16, 2, b"\x00" + struct.pack(f">{3 * len(rgb)}H", *sum(rgb, ())))
+        rgb16_key = _png(
+            len(rgb),
+            1,
+            16,
+            2,
+            b"\x00" + struct.pack(f">{3 * len(rgb)}H", *sum(rgb, ())),
+            _png_chunk(b"tRNS", struct.pack(">3H", *key)),
         )
+        rgba = [
+            (50000, 10000, 5000, 0),
+            (60000, 30000, 15000, 21845),
+            (0x00FF, 0x01FF, 0xFE80, 0x7FFF),
+            (10000, 40000, 65535, 65535),
+        ]
+        rgba16 = _png(len(rgba), 1, 16, 6, b"\x00" + struct.pack(f">{4 * len(rgba)}H", *sum(rgba, ())))
+        grey_alpha = [(45000, 0), (50000, 32768), (0x01FF, 0x80FF), (20000, 65535)]
+        la16 = _png(len(grey_alpha), 1, 16, 4, b"\x00" + struct.pack(f">{2 * len(grey_alpha)}H", *sum(grey_alpha, ())))
 
-        # 2) 16-bit RGBA (color_type=6) with transparent, semi-transparent, and opaque pixels
-        ihdr_rgba16 = struct.pack(">IIBBBBB", 3, 1, 16, 6, 0, 0, 0)
-        scan_rgba16 = b"\x00" + struct.pack(
-            ">12H",
-            50000,
-            10000,
-            5000,
-            0,
-            60000,
-            30000,
-            15000,
-            21845,
-            10000,
-            40000,
-            65535,
-            65535,
+        for bg, _ in BACKGROUNDS:
+            rounded = [tuple(_round16(v) for v in px) for px in rgb]
+            expected = {
+                rgb16: _row(*rounded),
+                # The second pixel is not the key, although it has the same high bytes and rounds to the same colour.
+                rgb16_key: _row(bg, *rounded[1:]),
+                rgba16: _row(*(tuple(_blend(_round16(c), _round16(px[3]), bg) for c in px[:3]) for px in rgba)),
+                la16: _row(*(_blend(_round16(grey), _round16(a), bg) for grey, a in grey_alpha)),
+            }
+            for blob, want in expected.items():
+                self.assert_decodes_to(blob, want, background=bg)
+                self.assert_decodes_to(_bad_idat_crc(blob), want, background=bg)
+
+        # Orientation applies to these samples as to any other image.
+        target = np.arange(2 * 3 * 3, dtype=np.uint16).reshape(2, 3, 3) * 3001 + 255
+        stored = _inverse_exif_transform(target, 6)
+        scanlines = b"".join(b"\x00" + row.astype(">u2").tobytes() for row in stored)
+        oriented = _png(stored.shape[1], stored.shape[0], 16, 2, scanlines, _png_chunk(b"eXIf", _exif(6)[6:]))
+        self.assert_decodes_to(oriented, _round16_array(target))
+
+    def test_16bit_tiff_samples_round_in_every_byte_order_and_compression(self):
+        rgb = np.array(
+            [[(0x00FF, 0x01FF, 0xFE80), (65535, 32768, 257)], [(0x1234, 0x56F8, 0x9ABC), (0, 0x7FFF, 0x8000)]], dtype=np.uint16
         )
-        rgba16_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_rgba16)
-            + _png_chunk(b"IDAT", zlib.compress(scan_rgba16))
-            + _png_chunk(b"IEND", b"")
+        rgb_expected = _round16_array(rgb)
+        rgba = np.array(
+            [[(60000, 30000, 15000, 21845), (0x00FF, 0x01FF, 0xFE80, 0x7FFF), (5, 6, 7, 0), (10000, 40000, 65535, 65535)]],
+            dtype=np.uint16,
         )
+        premultiplied = np.array([[(20000, 10000, 5000, 32896), (0, 0, 0, 0), (40000, 20000, 10000, 65535)]], dtype=np.uint16)
 
-        # 3) 16-bit LA (color_type=4)
-        ihdr_la16 = struct.pack(">IIBBBBB", 3, 1, 16, 4, 0, 0, 0)
-        scan_la16 = b"\x00" + struct.pack(">6H", 45000, 0, 50000, 32768, 20000, 65535)
-        la16_png = (
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_la16)
-            + _png_chunk(b"IDAT", zlib.compress(scan_la16))
-            + _png_chunk(b"IEND", b"")
-        )
+        for big_endian in (False, True):
+            order = ">u2" if big_endian else "<u2"
+            raw_strip = rgb.astype(order).tobytes()
+            with self.subTest("RGB", big_endian=big_endian):
+                self.assert_decodes_to(_tiff(2, 2, 16, 3, raw_strip, big_endian=big_endian), rgb_expected)
+            with self.subTest("RGB, deflate", big_endian=big_endian):
+                deflated = _tiff(2, 2, 16, 3, zlib.compress(raw_strip), big_endian=big_endian, compression=8)
+                self.assert_decodes_to(deflated, rgb_expected)
+            with self.subTest("RGB, orientation 6", big_endian=big_endian):
+                stored = _inverse_exif_transform(rgb, 6)
+                turned = _tiff(
+                    *stored.shape[1::-1], 16, 3, stored.astype(order).tobytes(), big_endian=big_endian, orientation=(3, [6])
+                )
+                self.assert_decodes_to(turned, rgb_expected)
+            with self.subTest("RGB, orientation field that only Pillow applies", big_endian=big_endian):
+                ignored = _tiff(2, 2, 16, 3, raw_strip, big_endian=big_endian, orientation=(3, [6, 6]))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)  # Pillow reports the count of the field
+                    self.assert_decodes_to(ignored, rgb_expected)
+            for bg, _ in BACKGROUNDS:
+                with self.subTest("RGBA", big_endian=big_endian, background=bg):
+                    straight = _tiff(4, 1, 16, 4, rgba.astype(order).tobytes(), big_endian=big_endian, extra_samples=2)
+                    want = _row(*(tuple(_blend(_round16(int(c)), _round16(int(px[3])), bg) for c in px[:3]) for px in rgba[0]))
+                    self.assert_decodes_to(straight, want, background=bg)
+                with self.subTest("RGBA, premultiplied", big_endian=big_endian, background=bg):
+                    associated = _tiff(3, 1, 16, 4, premultiplied.astype(order).tobytes(), big_endian=big_endian, extra_samples=1)
+                    want = _row(
+                        *(
+                            tuple(
+                                _blend(_unpremultiply(_round16(int(c)), _round16(int(px[3]))), _round16(int(px[3])), bg)
+                                for c in px[:3]
+                            )
+                            for px in premultiplied[0]
+                        )
+                    )
+                    self.assert_decodes_to(associated, want, background=bg)
 
-        # 4) Sub-8-bit grayscale (1-bit, 2-bit, 4-bit) with raw unscaled tRNS sample keys (`RI-06`)
-        sub8_blobs: list[bytes] = []
-        # 4-bit grayscale: samples [0, 5, 10, 15], tRNS key = 10 (raw 4-bit value, NOT 0xAA)
-        ihdr_g4 = struct.pack(">IIBBBBB", 4, 1, 4, 0, 0, 0, 0)
-        scan_g4 = b"\x00" + bytes([(0 << 4) | 5, (10 << 4) | 15])
-        sub8_blobs.append(
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_g4)
-            + _png_chunk(b"tRNS", struct.pack(">H", 10))
-            + _png_chunk(b"IDAT", zlib.compress(scan_g4))
-            + _png_chunk(b"IEND", b"")
-        )
-        # 2-bit grayscale: samples [0, 1, 2, 3], tRNS key = 2
-        ihdr_g2 = struct.pack(">IIBBBBB", 4, 1, 2, 0, 0, 0, 0)
-        scan_g2 = b"\x00" + bytes([(0 << 6) | (1 << 4) | (2 << 2) | 3])
-        sub8_blobs.append(
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_g2)
-            + _png_chunk(b"tRNS", struct.pack(">H", 2))
-            + _png_chunk(b"IDAT", zlib.compress(scan_g2))
-            + _png_chunk(b"IEND", b"")
-        )
-        # 1-bit grayscale: samples [0, 1], tRNS key = 1
-        ihdr_g1 = struct.pack(">IIBBBBB", 2, 1, 1, 0, 0, 0, 0)
-        scan_g1 = b"\x00" + bytes([(0 << 7) | (1 << 6)])
-        sub8_blobs.append(
-            b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", ihdr_g1)
-            + _png_chunk(b"tRNS", struct.pack(">H", 1))
-            + _png_chunk(b"IDAT", zlib.compress(scan_g1))
-            + _png_chunk(b"IEND", b"")
-        )
+    def test_path_and_bytes_entry_points_hand_the_same_file_to_the_native_decoder(self):
+        samples = (0x00FF, 0x01FF, 0xFE80)
+        blobs = {
+            "16-bit PNG": _png(1, 1, 16, 2, b"\x00" + struct.pack(">3H", *samples)),
+            "TIFF": _tiff(1, 1, 16, 3, struct.pack("<3H", *samples)),
+        }
+        for name, blob in blobs.items():
+            path = os.path.join(self.tmp, "deep")
+            with open(path, "wb") as f:
+                f.write(blob)
+            with open(path, "rb") as stream:
+                for source in (path, io.BytesIO(blob), stream):
+                    sentinel = PIL.Image.new("RGB", (1, 1))
+                    with mock.patch.object(images, "_try_native_decode_rgb", return_value=sentinel) as native:
+                        with PIL.Image.open(source) as img:
+                            self.assertIs(canonicalize_pil_rgb(img, background=ALPHA_BG_GREY128), sentinel, name)
+                    native.assert_called_once_with(blob, ALPHA_BG_GREY128)
 
-        all_pngs: list[bytes] = []
-        for base_png in [rgb16_png, rgba16_png, la16_png, *sub8_blobs]:
-            all_pngs.append(base_png)
-            bad = bytearray(base_png)
-            bad[-13] ^= 0xFF  # corrupt IDAT CRC to exercise lenient fallback (`RI-05`, `RI-06`)
-            all_pngs.append(bytes(bad))
-
-        for blob in all_pngs:
-            for bg, name in ((ALPHA_BG_GREY128, "grey128"), (ALPHA_BG_WHITE255, "white255")):
-                py_arr = np.asarray(load_canonical_rgb(io.BytesIO(blob), background=bg))
-                if picurate_native is not None:
-                    _, _, rfmt, rarr = picurate_native.decode_rgb_u8(blob, alpha=name)
-                    self.assertEqual(rfmt, "PNG")
-                    np.testing.assert_array_equal(rarr, py_arr)
-
-        # Verify sub-8-bit tRNS actually became the background color on the keyed pixel
-        g4_grey = np.asarray(load_canonical_rgb(io.BytesIO(sub8_blobs[0]), background=ALPHA_BG_GREY128))
-        self.assertEqual(tuple(g4_grey[0, 2]), (128, 128, 128))
-        g4_white = np.asarray(load_canonical_rgb(io.BytesIO(sub8_blobs[0]), background=ALPHA_BG_WHITE255))
-        self.assertEqual(tuple(g4_white[0, 2]), (255, 255, 255))
-
-    def test_exif_source_filtering_and_webp_unflagged_exif_chunk(self):
-        # 1) PNG without eXIf chunk carrying XMP / Raw profile type exif text chunks must NOT rotate (`RI-07`)
-        arr = _asymmetric_pattern(24, 16)
-        buf = io.BytesIO()
-        PIL.Image.fromarray(arr).save(buf, format="PNG")
-        plain_png = buf.getvalue()
-        xmp_chunk = _png_chunk(
-            b"tEXt",
-            b'XML:com.adobe.xmp\x00<x:xmpmeta><rdf:Description tiff:Orientation="6"/></x:xmpmeta>',
-        )
-        png_with_xmp = plain_png[:-12] + xmp_chunk + plain_png[-12:]
-        py_xmp = load_canonical_rgb(io.BytesIO(png_with_xmp), background=ALPHA_BG_GREY128)
-        self.assertEqual(py_xmp.size, (24, 16))
-        np.testing.assert_array_equal(np.asarray(py_xmp), arr)
-        if picurate_native is not None:
-            rw, rh, _, rarr = picurate_native.decode_rgb_u8(png_with_xmp, alpha="grey128")
-            self.assertEqual((rw, rh), (24, 16))
-            np.testing.assert_array_equal(rarr, arr)
-
-        # 2) WebP with EXIF chunk when VP8X flag bit 0x08 is cleared: both Pillow and Rust ignore EXIF (`RI-07`)
-        stored = _inverse_exif_transform(arr, 6)
-        wbuf = io.BytesIO()
-        PIL.Image.fromarray(stored).save(wbuf, format="WEBP", lossless=True, exif=_make_exif_bytes(6))
-        webp_raw = bytearray(wbuf.getvalue())
-        self.assertEqual(webp_raw[12:16], b"VP8X")
-        webp_raw[20] &= ~0x08  # clear EXIF flag bit while keeping EXIF chunk
-        webp_bytes = bytes(webp_raw)
-        py_w = load_canonical_rgb(io.BytesIO(webp_bytes), background=ALPHA_BG_GREY128)
-        self.assertEqual(py_w.size, (16, 24))
-        np.testing.assert_array_equal(np.asarray(py_w), stored)
-        if picurate_native is not None:
-            rw, rh, _, rarr = picurate_native.decode_rgb_u8(webp_bytes, alpha="grey128")
-            self.assertEqual((rw, rh), (16, 24))
-            np.testing.assert_array_equal(rarr, np.asarray(py_w))
+    def test_sub_8bit_grey_trns_keys_are_scaled_with_the_samples(self):
+        four_bit = _png(4, 1, 4, 0, b"\x00" + bytes([(0 << 4) | 5, (10 << 4) | 15]), _png_chunk(b"tRNS", struct.pack(">H", 10)))
+        two_bit = _png(4, 1, 2, 0, b"\x00" + bytes([(0 << 6) | (1 << 4) | (2 << 2) | 3]), _png_chunk(b"tRNS", struct.pack(">H", 2)))
+        one_bit = _png(2, 1, 1, 0, b"\x00" + bytes([(0 << 7) | (1 << 6)]), _png_chunk(b"tRNS", struct.pack(">H", 1)))
+        for bg, _ in BACKGROUNDS:
+            for blob, want in ((four_bit, _row(0, 85, bg, 255)), (two_bit, _row(0, 85, bg, 255)), (one_bit, _row(0, bg))):
+                self.assert_decodes_to(blob, want, background=bg)
+                self.assert_decodes_to(_bad_idat_crc(blob), want, background=bg)
 
     def test_partial_canvas_gif_associated_alpha_tiff_and_truncated_jpeg(self):
-        # 1) Partial-canvas first-frame GIF: 8x6 logical screen, frame 0 at (2, 1) size 4x3 solid red (`RI-11`)
+        # 1) Partial-canvas first-frame GIF: 8x6 logical screen, frame 0 at (2, 1) size 4x3 solid red
         gbuf = io.BytesIO()
         PIL.Image.new("P", (4, 3), 0).save(gbuf, format="GIF", palette=bytes([255, 0, 0, 0, 255, 0] + [0] * (254 * 3)))
         gif_mut = bytearray(gbuf.getvalue())
@@ -438,55 +593,19 @@ class CanonicalDecodeTests(unittest.TestCase):
         gif_mut[6:10] = struct.pack("<HH", 8, 6)
         img_sep = gif_mut.index(b"\x2c", 13)
         gif_mut[img_sep + 1 : img_sep + 5] = struct.pack("<HH", 2, 1)
-        gif_bytes = bytes(gif_mut)
-        for bg, name in ((ALPHA_BG_GREY128, "grey128"), (ALPHA_BG_WHITE255, "white255")):
-            py_gif = np.asarray(load_canonical_rgb(io.BytesIO(gif_bytes), background=bg))
-            self.assertEqual(py_gif.shape, (6, 8, 3))
-            self.assertEqual(tuple(py_gif[0, 0]), (bg, bg, bg))  # outside partial frame -> transparent canvas
-            self.assertEqual(tuple(py_gif[2, 3]), (255, 0, 0))  # inside partial frame -> red
-            if picurate_native is not None:
-                rw, rh, rfmt, rarr = picurate_native.decode_rgb_u8(gif_bytes, alpha=name)
-                self.assertEqual((rw, rh, rfmt), (8, 6, "GIF"))
-                np.testing.assert_array_equal(rarr, py_gif)
+        for bg, _ in BACKGROUNDS:
+            canvas = np.full((6, 8, 3), bg, dtype=np.uint8)  # outside the frame nothing was painted
+            canvas[1:4, 2:6] = (255, 0, 0)
+            self.assert_decodes_to(bytes(gif_mut), canvas, background=bg)
 
-        # 2) TIFF ExtraSamples=1 associated (premultiplied) RGBA (`RI-11`)
-        # Pixels: (100, 50, 25, 128) premultiplied, (0, 0, 0, 0) transparent, (200, 100, 50, 255) opaque
-        assoc_pixels = bytes([100, 50, 25, 128, 0, 0, 0, 0, 200, 100, 50, 255])
-        n_entries = 11
-        ifd_size = 2 + n_entries * 12 + 4
-        bps_off = 8 + ifd_size
-        data_off = bps_off + 8
-        entries = [
-            (256, 3, 1, 3),  # width
-            (257, 3, 1, 1),  # height
-            (258, 3, 4, bps_off),  # BitsPerSample = 8,8,8,8
-            (259, 3, 1, 1),  # Compression = None
-            (262, 3, 1, 2),  # Photometric = RGB
-            (273, 4, 1, data_off),  # StripOffsets
-            (274, 3, 1, 1),  # Orientation = 1
-            (277, 3, 1, 4),  # SamplesPerPixel = 4
-            (278, 3, 1, 1),  # RowsPerStrip = 1
-            (279, 4, 1, len(assoc_pixels)),  # StripByteCounts
-            (338, 3, 1, 1),  # ExtraSamples = 1 (associated / premultiplied alpha)
-        ]
-        tbuf = bytearray(b"II\x2a\x00" + struct.pack("<I", 8) + struct.pack("<H", n_entries))
-        for tag, typ, cnt, val in entries:
-            if typ == 3 and cnt == 1:
-                tbuf += struct.pack("<HHIHH", tag, typ, cnt, val, 0)
-            else:
-                tbuf += struct.pack("<HHII", tag, typ, cnt, val)
-        tbuf += struct.pack("<I", 0) + struct.pack("<HHHH", 8, 8, 8, 8) + assoc_pixels
-        assoc_tiff = bytes(tbuf)
-        for bg, name in ((ALPHA_BG_GREY128, "grey128"), (ALPHA_BG_WHITE255, "white255")):
-            py_tiff = np.asarray(load_canonical_rgb(io.BytesIO(assoc_tiff), background=bg))
-            self.assertEqual(tuple(py_tiff[0, 1]), (bg, bg, bg))
-            self.assertEqual(tuple(py_tiff[0, 2]), (200, 100, 50))
-            if picurate_native is not None:
-                _, _, rfmt, rarr = picurate_native.decode_rgb_u8(assoc_tiff, alpha=name)
-                self.assertEqual(rfmt, "TIFF")
-                np.testing.assert_array_equal(rarr, py_tiff)
+        # 2) TIFF ExtraSamples=1 associated (premultiplied) RGBA
+        premultiplied = [(100, 50, 25, 128), (0, 0, 0, 0), (200, 100, 50, 255)]
+        assoc_tiff = _tiff(3, 1, 8, 4, bytes(sum(premultiplied, ())), orientation=(3, [1]), extra_samples=1)
+        for bg, _ in BACKGROUNDS:
+            want = _row(*(tuple(_blend(_unpremultiply(c, px[3]), px[3], bg) for c in px[:3]) for px in premultiplied))
+            self.assert_decodes_to(assoc_tiff, want, background=bg)
 
-        # 3) Truncated JPEG missing trailing EOI marker (`FF D9`) (`RI-12`):
+        # 3) Truncated JPEG missing trailing EOI marker (`FF D9`):
         # Rust rejects missing-EOI streams so Python pipelines cleanly fall back to Pillow (`LOAD_TRUNCATED_IMAGES`).
         jbuf = io.BytesIO()
         PIL.Image.fromarray(_asymmetric_pattern(16, 16)).save(jbuf, format="JPEG", quality=92)
@@ -498,8 +617,25 @@ class CanonicalDecodeTests(unittest.TestCase):
                 picurate_native.decode_rgb_u8(no_eoi_jpeg, alpha="grey128")
         py_j = np.asarray(load_canonical_rgb(io.BytesIO(no_eoi_jpeg), background=ALPHA_BG_GREY128))
         self.assertEqual(py_j.shape, (16, 16, 3))
-        full_py = np.asarray(load_canonical_rgb(io.BytesIO(full_jpeg), background=ALPHA_BG_GREY128))
+        with mock.patch.object(images, "_try_native_decode_rgb", return_value=None):
+            full_py = np.asarray(load_canonical_rgb(io.BytesIO(full_jpeg), background=ALPHA_BG_GREY128))
         np.testing.assert_array_equal(py_j, full_py)
+
+    def test_valid_files_with_a_high_compression_ratio_decode_in_both_decoders(self):
+        # A bilevel TIFF that leaves BitsPerSample and SamplesPerPixel at their defaults of 1.
+        bits = np.zeros((8, 16), dtype=np.uint8)
+        bits[2:5, 3:11] = 1
+        bilevel = _tiff(16, 8, 1, 1, np.packbits(bits, axis=1).tobytes(), photometric=1, describe_samples=False)
+        self.assert_decodes_to(bilevel, np.repeat((bits * 255)[:, :, None], 3, axis=2))
+
+        # A first GIF frame that does not span the logical screen: the decoder needs the canvas and the frame.
+        gbuf = io.BytesIO()
+        PIL.Image.new("P", (2000, 1500), 1).save(gbuf, format="GIF", palette=bytes([255, 0, 0, 0, 255, 0] + [0] * (254 * 3)))
+        gif = bytearray(gbuf.getvalue())
+        gif[6:8] = struct.pack("<H", 2001)
+        canvas = np.full((1500, 2001, 3), ALPHA_BG_GREY128, dtype=np.uint8)
+        canvas[:, :2000] = (0, 255, 0)
+        self.assert_decodes_to(bytes(gif), canvas)
 
     def test_fifo_skipped_and_leading_dot_stem_parity(self):
         from picurate.common.images import list_directory_relative, standalone_items
@@ -511,6 +647,7 @@ class CanonicalDecodeTests(unittest.TestCase):
             os.mkfifo(fifo_path)
 
             self.assertEqual(sorted(list_directory_relative(tmp, recursive=True, include_hidden=False)), ["normal.png"])
+            self.assertEqual(sorted(list_directory_relative(tmp, recursive=False, include_hidden=False)), ["normal.png"])
             self.assertEqual(
                 sorted(list_directory_relative(tmp, recursive=True, include_hidden=True)),
                 [".hidden.png", "normal.png"],

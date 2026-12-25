@@ -41,6 +41,18 @@ from .tasks import TaskSpec
 from .theme import ACCENT, DANGER, SUCCESS, TEXT_SECONDARY, WARNING, icon
 
 
+def _embeddings_text(emb: dict | None) -> tuple[str, bool]:
+    """The embedding database line of the project status, and whether the stored embeddings need a forced re-encode."""
+    if emb is None:
+        return "no embeddings yet", False
+    if emb.get("mismatch") == "decode_policy":
+        have = emb.get("decode_policy") or "none recorded"
+        return f"embeddings have image decode policy {have}, not {emb.get('expected_decode_policy')}: force a re-encode", True
+    if emb.get("schema_mismatch"):
+        return f"embeddings have schema version {emb.get('schema_version')}: force a re-encode", True
+    return f"{emb['active_encoded']:,} embedded", False
+
+
 def _stat_card(title: str) -> tuple[QFrame, QLabel, QLabel]:
     card = QFrame()
     card.setObjectName("StatCard")
@@ -284,6 +296,9 @@ class OverviewWorkspace(QWidget):
         layout.addStretch(1)
 
     def set_project(self, project: Project | None) -> None:
+        # A status job reads the project of this workspace on a pool thread, and the caller closes that project next:
+        # no job may still run when the project is replaced.
+        self.pool.waitForDone()
         self.project = project
         if project is None:
             self.title_label.setText("No Project Loaded")
@@ -299,12 +314,14 @@ class OverviewWorkspace(QWidget):
         project = self.project
 
         def load(_signals):
-            return project.status_summary(), project.ops(30)
+            return project, project.status_summary(), project.ops(30)
 
         self.pool.start(Job(load).connect(self._apply_summary, lambda _err: None))
 
-    def _apply_summary(self, payload: tuple[dict, list[dict]]) -> None:
-        info, ops = payload
+    def _apply_summary(self, payload: tuple[Project, dict, list[dict]]) -> None:
+        project, info, ops = payload
+        if project is not self.project:
+            return  # the answer for a project that was closed in the meantime
         img = info["images"]
         self.val_images.setText(f"{img['active']:,}")
         self.sub_images.setText(f"{img['total']:,} total · {img['missing']:,} missing · {img['trashed']:,} trashed")
@@ -340,16 +357,23 @@ class OverviewWorkspace(QWidget):
         emb = info["embeddings"]
         backend = info["backend"]
         mode = backend.get("mode", "auto")
+        emb_txt, emb_unusable = _embeddings_text(emb)
         if backend.get("native_endpoint"):
             self.val_backend.setText("Daemon")
-            self.sub_backend.setText(str(backend["native_endpoint"]))
+            backend_txt = str(backend["native_endpoint"])
         elif backend.get("siglip2_model_dir") or backend.get("tagger_model_dir"):
             self.val_backend.setText("Native CPU")
-            self.sub_backend.setText(f"mode={mode}, isa={backend.get('native_isa', 'auto')}")
+            backend_txt = f"mode={mode}, isa={backend.get('native_isa', 'auto')}"
         else:
             self.val_backend.setText("PyTorch")
-            emb_txt = f"{emb['active_encoded']:,} embedded" if (emb and not emb.get("schema_mismatch")) else "no embeddings yet"
-            self.sub_backend.setText(emb_txt)
+            backend_txt = ""
+        # The card has no room for the embedding count next to an endpoint, but embeddings that cannot be used are
+        # shown with every backend.
+        if not backend_txt:
+            backend_txt = emb_txt
+        elif emb_unusable:
+            backend_txt = f"{backend_txt} · {emb_txt}"
+        self.sub_backend.setText(backend_txt)
 
         # Populate sources table
         sources = info["sources"]

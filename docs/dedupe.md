@@ -68,17 +68,23 @@ A looser `--review-threshold` answers "worth a human look", not "safe to merge";
 
 **Re-running.** Groups are identified by their members. A re-run (after adding images, or with another threshold)
 keeps the decisions of groups whose membership did not change and marks the others stale; a stale group excludes
-nothing. If `-k` is not passed on the command line and `review.sqlite` already records a policy, `dedupe run` uses
-the recorded policy. If `-k` names another policy, untouched non-trashed groups re-derive their keeps and status, and
-pixel results are reused for unchanged files. A new group that shares members with a group the reviewer changed
-starts pending with that group's keeps, and is never re-derived: a human decision is only replaced by another one.
+nothing. A group that a run does not find again goes stale, also when some of its members are in the trash. If `-k`
+is not passed on the command line and `review.sqlite` already records a policy, `dedupe run` uses the recorded
+policy. Every run derives the keeps and the status of an untouched group again, with the policy of that run. It
+reuses pixel results for unchanged files. An untouched group with a member in the trash keeps its keeps. It goes
+back to pending if it no longer meets the rule that decided it. A human-decided group whose kept file changed on disk
+(size, dimensions, format, or mtime) reopens to pending while keeping the reviewer's ticks. A new group that shares
+members with a group the reviewer changed starts pending with that group's keeps, and is never re-derived: a human
+decision is only replaced by another one.
 
 ## Options worth knowing
 
 * `-t, --threshold` (default `0.1`): Euclidean distance at or below which two images are duplicates. With the default
-  model, bit-identical re-encodes are well under 0.1; a JPEG q90 re-save or a 50% downscale of the same picture lands
-  around 0.2-0.5, a 25% downscale up to about 2.4, and different pictures at 5.5 and above. The default is
-  deliberately far below the lossy copies: raise it if you want those caught too, or send them to the review GUI.
+  model, two encodings of the same file are at most 0.008 apart with the batch sizes 4, 8, 16 and 32; another batch
+  size can move a file by more than 0.1 (the measurement follows this list). A JPEG q90 re-save or a 50% downscale
+  of the same picture lands around 0.2-0.5, a 25% downscale up to about 2.4, and different pictures at 5.5 and
+  above. The default is deliberately far below the lossy copies: raise it if you want those caught too, or send
+  them to the review GUI.
   `calibrate` measures these distributions on your own collection and model, `encode-test` does the same for a
   handful of files by hand.
 * `calibrate`: `-s, --samples` (default 200) images are drawn with `--seed` (default 0), so an unchanged directory
@@ -94,8 +100,10 @@ starts pending with that group's keeps, and is never re-derived: a human decisio
 * `-k, --keeping-logic` (default `highest-quality`) and `--keeping-config`: see [keeping policies](#keeping-policies).
 * `picurate dedupe import`: `--trash-dir` (omit it to only report) and `-n, --dry-run`. Images of the project that are
   excluded do not count as already present. `--import-db` keeps the import side's embeddings for the next run or for
-  `update-db --reuse-from`; without it they go to a temporary file. Duplicates within the import directory are not
-  looked for.
+  `update-db --reuse-from`; without it they go to a temporary file. `-f` also rebuilds the `--import-db` database.
+  Duplicates within the import directory are not looked for. An incoming file that is the same file on disk as an
+  image of the project (a hard link, or a bind mount of a source folder) is never moved. With `--no-pixel-check`, an
+  image of the project counts only while its file has the size and mtime recorded when it was encoded.
 * `-m, --model-id`: the image tower, by default the SigLIP2 so400m NaFlex checkpoint
   (`naflexvit_so400m_patch16_siglip.v2_webli`); or the path of a `clip-train export` file, whose name then
   identifies the model. A database is bound to the model it was encoded with; switching models on an existing
@@ -106,14 +114,21 @@ starts pending with that group's keeps, and is never re-derived: a human decisio
   encode images in-process with the optional [`picurate_native`](cpu-engine.md#in-process-python-extension-picurate_native)
   Rust extension using a packed SigLIP2 directory, without importing PyTorch. Binds `embeddings.sqlite` to the same
   precision-qualified ID as `--native-endpoint` (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
-  `...:native-w8a8@<seq_len>`), so databases are interchangeable between in-process and daemon runs.
+  `...:native-w8a8+<isa>@<seq_len>`), so databases are interchangeable between in-process and daemon runs.
+  A W8A8 ID names the ISA tier of the engine (`avx2`, `avx_vnni`, `avx512f` or `avx512_vnni`). W8A8 vectors of one
+  image differ between tiers: 0.21 to 0.43 between `avx2` and `avx512_vnni` for 9 encodings of 6 pictures, which is
+  above the default threshold. A W8A8 database of another tier is therefore refused like another precision. FP32
+  vectors of the same encodings differ by less than 0.00004, so an FP32 ID has no tier.
 * `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`): encode images through a running
   [`picurate-cpu serve`](cpu-engine.md) daemon over HTTP (`http://127.0.0.1:8000`) or a Unix domain socket
   (`unix:///path/to.sock`). The client requests raw unnormalized vectors (`normalize=false`) and binds
   `embeddings.sqlite` to the daemon's precision (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
-  `...:native-w8a8@<seq_len>`), so PyTorch FP16, native FP32, and native W8A8 vectors never mix without
+  `...:native-w8a8+<isa>@<seq_len>`), so PyTorch FP16, native FP32, and native W8A8 vectors never mix without
   `--force-update`.
-* `-b, --batch-size`: images per forward pass (default: `16` on CUDA, `4` on CPU or native).
+* `-b, --batch-size`: images per forward pass (default: `16` on CUDA, `4` on CPU or native). On CUDA in FP16 the
+  batch size changes the embeddings; the measurement follows this list.
+* `--dtype`: PyTorch model precision (`fp32`, `fp16`, or `bf16`; default `fp16` on CUDA, `fp32` on CPU). Pass
+  `--dtype fp32` on CUDA to avoid the FP16 batch-size drift below.
 * `-j, --workers`: image decoder threads or processes (default: one per CPU). When `picurate_native` is installed, GPU
   encoding prefetches files sequentially in Rust, decodes and resizes on Rayon threads, and streams `uint8` patches
   into a double-buffered pinned host ring with on-GPU normalization.
@@ -121,8 +136,43 @@ starts pending with that group's keeps, and is never re-derived: a human decisio
   without `flash-attn`, inference automatically packs valid patches and calls PyTorch's built-in variable-length flash
   attention kernel (`aten._flash_attention_forward`).
 
-FP16 inference is not batch-invariant: the same image encoded in a different batch comes out up to ~0.04 away. That
-is far below the default threshold, but it is why near-identical files are not exactly zero apart.
+On CUDA in FP16, the embedding of a file depends on the size of the batch that encodes it. This is why
+near-identical files are not exactly zero apart. A run that is repeated with the same files, file order and batch size
+gives the same embeddings. The numbers below are distances between two encodings of one file. They come from an RTX
+4080-class GPU with PyTorch's built-in flash attention and `picurate_native` preprocessing.
+
+The first sample has 420 files: 300 large pictures, and a 64 px copy and a wide crop of 60 of them. Eleven runs
+encoded the sample with the batch sizes 1, 2, 3, 4, 5, 8, 16 and 32 and with three shuffled file orders:
+
+* The batch sizes 4, 8, 16 and 32 agree. Two of them are at most 0.0080 apart, and the batch sizes 4 and 8 give equal
+  embeddings.
+* Batch size 16 in three file orders is at most 0.0056 apart.
+* The batch sizes 1, 2 and 3 are up to 0.082 from batch size 16 (median 0.015).
+* Batch size 5 is up to 0.119 from batch size 16 (median 0.020).
+* Over all pairs of the eleven runs, the median is 0.024, the 99th percentile is 0.091 and the maximum is 0.120. Two
+  files are above the default threshold of 0.1.
+
+The second sample has 660 files: 66 drawings, their copies scaled down to between 32 and 512 px, and one wide and one
+tall crop of each. The same eleven runs give the same structure:
+
+* The batch sizes 4, 8, 16 and 32 are at most 0.0073 apart.
+* Batch size 1 is up to 0.229 from batch size 16 (one 44x64 px picture).
+* Batch size 5 is up to 0.141 from batch size 16 (1280x180 px crops).
+* 13 files are above 0.1 in at least one pair of runs: one 44x64 px picture and five 1280x180 px crops, each more
+  than once in the sample. In these crops, 62% to 78% of the 16x16 px tiles are flat colour.
+* With batch size 5, the other files of a batch also have an effect. Another file order moved 66 files by more than
+  0.008, and the 44x64 px picture by 0.228.
+
+A file meets a batch size that is not the usual one in these situations:
+
+* The last batch of a run holds the files that remain.
+* A later update encodes fewer files than one batch.
+* `-b` has another value than in the earlier run.
+
+An identical copy can therefore be outside the default threshold if the two files were encoded in batches of different
+sizes. In FP32 on the same GPU, the 420 files are at most 0.0040 apart over the same eleven runs. The FP32 runs took
+about 3 times the wall time and 2 times the peak GPU memory of the FP16 runs. The cause of the FP16 difference is an
+[open item](TODO.md#deduplication).
 
 Which files a project has is decided by its [import](project.md#importing); `picurate dedupe import` skips hidden (dot) files
 and directories of the import directory unless `--include-hidden` is given. Files whose extension Pillow does not
@@ -175,7 +225,10 @@ reads anyway), and the raw little-endian float16 embedding. Decoders apply EXIF 
 `tRNS` transparency onto mid-grey `(128, 128, 128)` across every Python and Rust path
 ([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Table `meta` binds `model_id`, `dim`, `dtype`,
 `encoder_dtype`, `decode_policy` (`rgb8-exif-grey128-v1`), and `schema_version`; a database with another model,
-precision, decode policy, or schema version is refused unless `--force-update` rebuilds it. FP16 storage is lossless on CUDA FP16 runs, where every emitted value is already an FP16 number. On update, stored mtimes are compared with the files on disk; changed
+precision, decode policy, or schema version is refused unless `--force-update` rebuilds it. With `--skip-update`,
+`dedupe run` and `update-db` open no encoder: they check the schema version and the decode policy, and use the model
+and precision that the database records. FP16 storage is lossless on CUDA FP16 runs, where every emitted value is
+already an FP16 number. On update, stored mtimes are compared with the files on disk; changed
 or new images are (re)encoded. Writes are committed per batch, so an interrupted run keeps its progress. `update-db --reuse-from OTHER.sqlite` first hashes the images that need encoding and copies
 the embedding of every one whose contents another database of the same model, precision, and decode policy already
 holds; this is how images deduplicated with `picurate dedupe import --import-db` and then moved into the library avoid

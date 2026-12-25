@@ -24,6 +24,8 @@ pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 10_000;
 pub(super) const BYTE_PERMIT_UNIT: usize = 4096;
 /// Maximum time allowed to receive a complete HTTP/1.1 request head (and idle keep-alive gap).
 pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shortest time that the shutdown gives the connections to deliver their last responses.
+pub(super) const RESPONSE_FLUSH_GRACE: Duration = Duration::from_millis(500);
 /// Maximum idle gap between HTTP request body frames before aborting a stalled upload.
 pub(super) const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Grace window before enforcing `BODY_UPLOAD_MIN_BYTES_PER_SEC` on streaming uploads.

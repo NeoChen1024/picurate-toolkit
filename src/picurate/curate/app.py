@@ -1,4 +1,4 @@
-"""``picurate-curate``: decide about a project's images in the GUI."""
+"""The curation GUI: decide about a project's images."""
 
 from __future__ import annotations
 

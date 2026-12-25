@@ -41,7 +41,7 @@ pub trait FloatIsa: Copy + Send + Sync + 'static {
         unsafe {
             let x = self.min(x, self.splat(88.0));
             let x = self.max(x, self.splat(-87.0));
-            let n = self.cvt_nearest_i32(self.mul(x, self.splat(1.442_695_040_888_963_4)));
+            let n = self.cvt_nearest_i32(self.mul(x, self.splat(std::f32::consts::LOG2_E)));
             let n_f = self.cvt_i32_f32(n);
             let r = self.sub(
                 self.sub(x, self.mul(n_f, self.splat(0.693_359_375))),

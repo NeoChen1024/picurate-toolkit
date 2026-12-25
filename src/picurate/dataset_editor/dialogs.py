@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..common.images import PathFilter
-from .inference import MODEL_DEFAULTS
+from .repair import MODEL_DEFAULTS
 
 HELP_HTML = """
 <h2>Keyboard Shortcuts</h2>

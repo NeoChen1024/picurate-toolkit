@@ -23,13 +23,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-/// Tokenize and validate a text-only request before Stage-2 queueing:
-/// checks context limits and rejects literal `<|image|>` / `<|audio|>` placeholders with HTTP 400.
-pub(super) fn tokenize_and_validate_text_request(
+/// A blocking tokenizer job takes whole samples until their text bytes add up to this size. A
+/// small request is one job. A large text is a job of its own, so that requests take turns at the
+/// tokenizer permits and a request that is gone stops after its current job.
+const TOKENIZE_JOB_BYTES: usize = 64 * 1024;
+
+/// Run one tokenizer job on the blocking pool. At most `--decode-threads` such jobs run at the
+/// same time. The wait for a permit and the wait for the job both end at the deadline and at a
+/// drain cut; the job itself then still runs to its end and holds its permit until then.
+async fn run_tokenizer_job<R, F>(
+    state: &Arc<AppState>,
+    deadline: Option<Instant>,
+    job: F,
+) -> std::result::Result<R, ApiError>
+where
+    R: Send + 'static,
+    F: FnOnce() -> std::result::Result<R, ApiError> + Send + 'static,
+{
+    let permit = tokio::select! {
+        _ = state.drain.wait_for_cut() => return Err(ApiError::drain_timeout()),
+        _ = sleep_until_deadline(deadline) => return Err(ApiError::gateway_timeout("request timed out")),
+        permit = state.tokenizer_permits.clone().acquire_owned() => {
+            permit.map_err(|_| ApiError::drain_timeout())?
+        }
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            Ok(result) => result,
+            Err(payload) => Err(ApiError::internal(format!(
+                "tokenizer worker panicked: {}",
+                panic_payload_message(payload)
+            ))),
+        }
+    });
+    tokio::select! {
+        _ = state.drain.wait_for_cut() => Err(ApiError::drain_timeout()),
+        _ = sleep_until_deadline(deadline) => Err(ApiError::gateway_timeout("request timed out")),
+        joined = task => {
+            joined.map_err(|e| ApiError::internal(format!("tokenizer worker failed: {e}")))?
+        }
+    }
+}
+
+/// Tokenize and validate consecutive texts of a text-only request. `first_index` is the sample
+/// index of the first text.
+fn tokenize_text_job(
     models: &ModelSet,
     model_kind: ModelKind,
     texts: Vec<String>,
     prompt: Option<&str>,
+    first_index: usize,
 ) -> std::result::Result<TokenizedTextPayload, ApiError> {
     match model_kind {
         ModelKind::EmbeddingGemma2 => {
@@ -41,7 +85,8 @@ pub(super) fn tokenize_and_validate_text_request(
             };
             let max_length = gemma.text.config().max_length;
             let mut sample_ids = Vec::with_capacity(texts.len());
-            for (idx, text) in texts.into_iter().enumerate() {
+            for (offset, text) in texts.into_iter().enumerate() {
+                let idx = first_index + offset;
                 let formatted = match prompt {
                     Some(prefix) => format!("{prefix}{text}"),
                     None => text,
@@ -109,15 +154,84 @@ pub(super) fn tokenize_and_validate_text_request(
     }
 }
 
-/// Validate and compute exact expanded token counts for every sample in a multimodal/mixed request
+/// Stage 1 of a text-only request: tokenize and validate every text before Stage-2 queueing.
+/// Checks context limits and rejects literal `<|image|>` / `<|audio|>` placeholders with HTTP 400.
+///
+/// `ingress_guard` covers the text bytes until the last job of the request has ended or the
+/// request stops waiting.
+pub(super) async fn tokenize_text_request(
+    state: &Arc<AppState>,
+    model_kind: ModelKind,
+    texts: Vec<String>,
+    prompt: Option<String>,
+    ingress_guard: IngressGuard,
+    deadline: Option<Instant>,
+) -> std::result::Result<TokenizedTextPayload, ApiError> {
+    let _ingress_guard = ingress_guard;
+    let prompt: Option<Arc<str>> = prompt.map(Arc::from);
+    let mut payload: Option<TokenizedTextPayload> = None;
+    let mut first_index = 0usize;
+    let mut texts = texts.into_iter().peekable();
+    while texts.peek().is_some() {
+        let mut job_texts = Vec::new();
+        let mut job_bytes = 0usize;
+        while let Some(text) = texts.next_if(|text| {
+            job_texts.is_empty() || job_bytes.saturating_add(text.len()) <= TOKENIZE_JOB_BYTES
+        }) {
+            job_bytes = job_bytes.saturating_add(text.len());
+            job_texts.push(text);
+        }
+        let job_len = job_texts.len();
+        let models = state.models.clone();
+        let job_prompt = prompt.clone();
+        let part = run_tokenizer_job(state, deadline, move || {
+            tokenize_text_job(
+                &models,
+                model_kind,
+                job_texts,
+                job_prompt.as_deref(),
+                first_index,
+            )
+        })
+        .await?;
+        first_index += job_len;
+        match (&mut payload, part) {
+            (None, part) => payload = Some(part),
+            (
+                Some(TokenizedTextPayload::Gemma { sample_ids }),
+                TokenizedTextPayload::Gemma { sample_ids: more },
+            ) => sample_ids.extend(more),
+            (
+                Some(TokenizedTextPayload::Siglip {
+                    token_ids,
+                    non_pad_counts,
+                    ..
+                }),
+                TokenizedTextPayload::Siglip {
+                    token_ids: more_ids,
+                    non_pad_counts: more_counts,
+                    ..
+                },
+            ) => {
+                token_ids.extend(more_ids);
+                non_pad_counts.extend(more_counts);
+            }
+            _ => return Err(ApiError::internal("mismatched tokenized payload kind")),
+        }
+    }
+    payload.ok_or_else(|| ApiError::internal("text request has no samples"))
+}
+
+/// Validate one sample of a multimodal/mixed request and compute its exact expanded token count
 /// during Stage 1 without cloning media buffers.
-fn validate_and_count_heavy_samples(
+fn count_heavy_sample_tokens(
     models: &ModelSet,
     model_kind: ModelKind,
-    samples: &[InputSample],
+    sample: &InputSample,
+    sample_index: usize,
     prompt: Option<&str>,
     siglip_seq_len: usize,
-) -> std::result::Result<Vec<usize>, ApiError> {
+) -> std::result::Result<usize, ApiError> {
     match model_kind {
         ModelKind::EmbeddingGemma2 => {
             let Some(gemma) = &models.gemma else {
@@ -127,103 +241,99 @@ fn validate_and_count_heavy_samples(
                 ));
             };
             let max_length = gemma.text.config().max_length;
-            let mut counts = Vec::with_capacity(samples.len());
-            for (sample_index, sample) in samples.iter().enumerate() {
-                if sample.parts.is_empty() {
-                    return Err(ApiError::bad_request(
-                        format!("sample {sample_index} has no content parts"),
-                        Some("input"),
-                    ));
-                }
-                let only_media = sample
-                    .parts
-                    .iter()
-                    .all(|part| !matches!(part, InputPart::Text(_)));
-                let mut text = String::new();
-                let mut img_soft_counts = Vec::new();
-                let mut aud_soft_counts = Vec::new();
-                for (part_index, part) in sample.parts.iter().enumerate() {
-                    match part {
-                        InputPart::Text(segment) => text.push_str(segment),
-                        InputPart::DownscaledImage(resized) => {
-                            if only_media && part_index > 0 {
-                                text.push(' ');
-                            }
-                            let valid_patches =
-                                (resized.height / GEMMA_PATCH) * (resized.width / GEMMA_PATCH);
-                            img_soft_counts.push(valid_patches / (GEMMA_POOLING * GEMMA_POOLING));
-                            text.push_str("<|image|>");
+            if sample.parts.is_empty() {
+                return Err(ApiError::bad_request(
+                    format!("sample {sample_index} has no content parts"),
+                    Some("input"),
+                ));
+            }
+            let only_media = sample
+                .parts
+                .iter()
+                .all(|part| !matches!(part, InputPart::Text(_)));
+            let mut text = String::new();
+            let mut img_soft_counts = Vec::new();
+            let mut aud_soft_counts = Vec::new();
+            for (part_index, part) in sample.parts.iter().enumerate() {
+                match part {
+                    InputPart::Text(segment) => text.push_str(segment),
+                    InputPart::DownscaledImage(resized) => {
+                        if only_media && part_index > 0 {
+                            text.push(' ');
                         }
-                        InputPart::PreprocessedAudio(prep) => {
-                            if only_media && part_index > 0 {
-                                text.push(' ');
-                            }
-                            aud_soft_counts.push(prep.num_soft_tokens);
-                            text.push_str("<|audio|>");
+                        let valid_patches =
+                            (resized.height / GEMMA_PATCH) * (resized.width / GEMMA_PATCH);
+                        img_soft_counts.push(valid_patches / (GEMMA_POOLING * GEMMA_POOLING));
+                        text.push_str("<|image|>");
+                    }
+                    InputPart::PreprocessedAudio(prep) => {
+                        if only_media && part_index > 0 {
+                            text.push(' ');
                         }
-                        InputPart::Image(_) | InputPart::Audio { .. } => {
-                            return Err(ApiError::internal(
-                                "unpreprocessed media reached Stage-1 token validator",
-                            ));
-                        }
+                        aud_soft_counts.push(prep.num_soft_tokens);
+                        text.push_str("<|audio|>");
+                    }
+                    InputPart::Image(_) | InputPart::Audio { .. } => {
+                        return Err(ApiError::internal(
+                            "unpreprocessed media reached Stage-1 token validator",
+                        ));
                     }
                 }
-                if let Some(prefix) = prompt {
-                    text = format!("{prefix}{text}");
-                }
-                let raw_tokens = gemma
-                    .tokenizer
-                    .encode_text_ids(&text)
-                    .map_err(map_engine_error)?;
-                let img_placeholder_count = raw_tokens
-                    .iter()
-                    .filter(|&&t| t == gemma.tokenizer.image_token_id())
-                    .count();
-                if img_placeholder_count != img_soft_counts.len() {
-                    return Err(ApiError::bad_request(
-                        format!(
-                            "sample {sample_index}: found {img_placeholder_count} `<|image|>` token(s) but {} image part(s) were supplied",
-                            img_soft_counts.len()
-                        ),
-                        Some("input"),
-                    ));
-                }
-                let aud_placeholder_count = raw_tokens
-                    .iter()
-                    .filter(|&&t| t == gemma.tokenizer.audio_token_id())
-                    .count();
-                if aud_placeholder_count != aud_soft_counts.len() {
-                    return Err(ApiError::bad_request(
-                        format!(
-                            "sample {sample_index}: found {aud_placeholder_count} `<|audio|>` token(s) but {} audio part(s) were supplied",
-                            aud_soft_counts.len()
-                        ),
-                        Some("input"),
-                    ));
-                }
-                let extra_img_tokens: usize = img_soft_counts.iter().map(|&n| n + 1).sum();
-                let extra_aud_tokens: usize = aud_soft_counts.iter().map(|&n| n + 1).sum();
-                let expanded_len = raw_tokens
-                    .len()
-                    .saturating_add(extra_img_tokens)
-                    .saturating_add(extra_aud_tokens);
-                if expanded_len == 0 {
-                    return Err(ApiError::bad_request(
-                        format!("sample {sample_index} tokenized to an empty sequence"),
-                        Some("input"),
-                    ));
-                }
-                if expanded_len > max_length {
-                    return Err(ApiError::bad_request(
-                        format!(
-                            "input has {expanded_len} tokens; EmbeddingGemma 2 context limit is {max_length}"
-                        ),
-                        Some("input"),
-                    ));
-                }
-                counts.push(expanded_len);
             }
-            Ok(counts)
+            if let Some(prefix) = prompt {
+                text = format!("{prefix}{text}");
+            }
+            let raw_tokens = gemma
+                .tokenizer
+                .encode_text_ids(&text)
+                .map_err(map_engine_error)?;
+            let img_placeholder_count = raw_tokens
+                .iter()
+                .filter(|&&t| t == gemma.tokenizer.image_token_id())
+                .count();
+            if img_placeholder_count != img_soft_counts.len() {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "sample {sample_index}: found {img_placeholder_count} `<|image|>` token(s) but {} image part(s) were supplied",
+                        img_soft_counts.len()
+                    ),
+                    Some("input"),
+                ));
+            }
+            let aud_placeholder_count = raw_tokens
+                .iter()
+                .filter(|&&t| t == gemma.tokenizer.audio_token_id())
+                .count();
+            if aud_placeholder_count != aud_soft_counts.len() {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "sample {sample_index}: found {aud_placeholder_count} `<|audio|>` token(s) but {} audio part(s) were supplied",
+                        aud_soft_counts.len()
+                    ),
+                    Some("input"),
+                ));
+            }
+            let extra_img_tokens: usize = img_soft_counts.iter().map(|&n| n + 1).sum();
+            let extra_aud_tokens: usize = aud_soft_counts.iter().map(|&n| n + 1).sum();
+            let expanded_len = raw_tokens
+                .len()
+                .saturating_add(extra_img_tokens)
+                .saturating_add(extra_aud_tokens);
+            if expanded_len == 0 {
+                return Err(ApiError::bad_request(
+                    format!("sample {sample_index} tokenized to an empty sequence"),
+                    Some("input"),
+                ));
+            }
+            if expanded_len > max_length {
+                return Err(ApiError::bad_request(
+                    format!(
+                        "input has {expanded_len} tokens; EmbeddingGemma 2 context limit is {max_length}"
+                    ),
+                    Some("input"),
+                ));
+            }
+            Ok(expanded_len)
         }
         ModelKind::Siglip2 => {
             let Some(siglip) = &models.siglip else {
@@ -232,35 +342,40 @@ fn validate_and_count_heavy_samples(
                     &models.loaded_model_ids(),
                 ));
             };
-            let context = siglip.tokenizer.context();
-            let mut counts = Vec::with_capacity(samples.len());
-            for sample in samples {
-                if sample
-                    .parts
-                    .iter()
-                    .any(|p| matches!(p, InputPart::DownscaledImage(_) | InputPart::Image(_)))
-                {
-                    counts.push(siglip_seq_len);
-                } else {
-                    let mut joined = String::new();
-                    for p in &sample.parts {
-                        if let InputPart::Text(s) = p {
-                            joined.push_str(s);
-                        }
-                    }
-                    let _ = siglip
-                        .tokenizer
-                        .encode_batch(&[joined])
-                        .map_err(map_engine_error)?;
-                    counts.push(context);
+            if sample
+                .parts
+                .iter()
+                .any(|p| matches!(p, InputPart::DownscaledImage(_) | InputPart::Image(_)))
+            {
+                return Ok(siglip_seq_len);
+            }
+            let mut joined = String::new();
+            for p in &sample.parts {
+                if let InputPart::Text(s) = p {
+                    joined.push_str(s);
                 }
             }
-            Ok(counts)
+            let _ = siglip
+                .tokenizer
+                .encode_batch(&[joined])
+                .map_err(map_engine_error)?;
+            Ok(siglip.tokenizer.context())
         }
         ModelKind::PixaiTagger => Err(ApiError::internal(
             "tagger requests do not use embeddings token validation",
         )),
     }
+}
+
+fn sample_text_bytes(sample: &InputSample) -> usize {
+    sample
+        .parts
+        .iter()
+        .map(|part| match part {
+            InputPart::Text(text) => text.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Stage 1 (`/v1/embeddings`): decode, downscale, and extract Log-Mel features across `decode_pool`
@@ -419,6 +534,9 @@ pub(super) async fn decode_and_preprocess_embeddings_media(
             }
         }
     }
+    // The texts stay in memory until the request is queued, so their bytes stay charged until
+    // the token validation below has ended.
+    let _text_ingress = ingress_guard.split_for_bytes(request.text_bytes());
     drop(ingress_guard);
 
     let decoded_items =
@@ -612,38 +730,46 @@ pub(super) async fn decode_and_preprocess_embeddings_media(
         }
     }
 
-    let models_cl = state.models.clone();
-    let prompt_cl = request.prompt.clone();
-    let samples_taken = std::mem::take(&mut request.samples);
-    let tok_fut = tokio::task::spawn_blocking(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            validate_and_count_heavy_samples(
-                &models_cl,
-                model_kind,
-                &samples_taken,
-                prompt_cl.as_deref(),
-                siglip_seq_len,
-            )
-        }));
-        let res = match outcome {
-            Ok(r) => r,
-            Err(payload) => Err(ApiError::internal(format!(
-                "tokenizer worker panicked: {}",
-                panic_payload_message(payload)
-            ))),
-        };
-        (samples_taken, res)
-    });
-
-    let (restored_samples, counts_res) = tokio::select! {
-        _ = state.drain.wait_for_cut() => return Err(ApiError::drain_timeout()),
-        _ = sleep_until_deadline(deadline) => return Err(ApiError::gateway_timeout("request timed out")),
-        joined = tok_fut => {
-            joined.map_err(|e| ApiError::internal(format!("tokenizer task failed: {e}")))?
+    // The tokenizer jobs share the samples and never copy the media buffers. A job drops its
+    // reference before its result arrives, so the samples are unshared again after the last job.
+    let samples = Arc::new(std::mem::take(&mut request.samples));
+    let prompt: Option<Arc<str>> = request.prompt.as_deref().map(Arc::from);
+    let mut counts = Vec::with_capacity(samples.len());
+    let mut start = 0usize;
+    while start < samples.len() {
+        let mut end = start + 1;
+        let mut job_bytes = sample_text_bytes(&samples[start]);
+        while end < samples.len() {
+            job_bytes = job_bytes.saturating_add(sample_text_bytes(&samples[end]));
+            if job_bytes > TOKENIZE_JOB_BYTES {
+                break;
+            }
+            end += 1;
         }
-    };
-    request.samples = restored_samples;
-    request.sample_token_counts = counts_res?;
+        let models = state.models.clone();
+        let job_samples = samples.clone();
+        let job_prompt = prompt.clone();
+        let part = run_tokenizer_job(state, deadline, move || {
+            (start..end)
+                .map(|index| {
+                    count_heavy_sample_tokens(
+                        &models,
+                        model_kind,
+                        &job_samples[index],
+                        index,
+                        job_prompt.as_deref(),
+                        siglip_seq_len,
+                    )
+                })
+                .collect::<std::result::Result<Vec<usize>, ApiError>>()
+        })
+        .await?;
+        counts.extend(part);
+        start = end;
+    }
+    request.samples = Arc::try_unwrap(samples)
+        .map_err(|_| ApiError::internal("tokenizer job kept the request samples"))?;
+    request.sample_token_counts = counts;
     Ok(())
 }
 

@@ -8,7 +8,13 @@ import numpy as np
 import PIL.Image
 import PIL.ImageDraw
 
+from picurate.common import images
 from picurate.dedupe import pixel_check as pc
+
+try:
+    import picurate_native
+except ImportError:
+    picurate_native = None
 
 
 def picture(w=640, h=480, seed=0) -> PIL.Image.Image:
@@ -29,6 +35,83 @@ def jpeg(img: PIL.Image.Image, q: int) -> PIL.Image.Image:
     img.save(buf, "JPEG", quality=q)
     buf.seek(0)
     return PIL.Image.open(buf).convert("RGB")
+
+
+def flat_pair(box: tuple[int, int, int, int], delta: int, side: int = 128) -> tuple[PIL.Image.Image, PIL.Image.Image]:
+    """A flat grey picture and a copy with ``delta`` added inside ``box`` (x0, x1, y0, y1)."""
+    a = np.full((side, side, 3), 100, dtype=np.uint8)
+    b = a.copy()
+    x0, x1, y0, y1 = box
+    b[y0:y1, x0:x1] += delta
+    return PIL.Image.fromarray(a), PIL.Image.fromarray(b)
+
+
+# name: (box, delta, verdict, peak, sum of the difference over the 128x128 picture). The blur keeps a flat region
+# flat and keeps the sum, so the values follow from the geometry: the peak is the delta wherever a 16x16 window fits
+# inside the box, and the mean is delta * area / 16384. Each pair of cases is on the two sides of one limit and
+# passes every other limit; the two dots are too small for a window, so their peak is the blurred sum over 256.
+LIMIT_CASES: dict[str, tuple[tuple[int, int, int, int], int, str, float, int]] = {
+    "mean at 3": ((0, 128, 0, 128), 3, pc.SAME, 3.0, 3 * 16384),
+    "mean above 3": ((0, 128, 0, 128), 4, pc.DIFFERENT, 4.0, 4 * 16384),
+    "peak at 12": ((0, 28, 0, 128), 12, pc.SAME, 12.0, 12 * 28 * 128),
+    "peak above 12": ((0, 28, 0, 128), 13, pc.DIFFERENT, 13.0, 13 * 28 * 128),
+    "peak within 20 times the mean": ((0, 40, 0, 40), 10, pc.SAME, 10.0, 10 * 40 * 40),
+    "peak above 20 times the mean": ((0, 24, 0, 24), 10, pc.DIFFERENT, 10.0, 10 * 24 * 24),
+    "dot with a peak below 0.5": ((63, 65, 63, 65), 30, pc.SAME, 108 / 256, 108),
+    "dot with a peak above 0.5": ((63, 65, 63, 65), 32, pc.DIFFERENT, 132 / 256, 132),
+}
+
+
+class LimitTests(unittest.TestCase):
+    """The verdict limits, on pictures whose peak and mean are known without running either implementation."""
+
+    def test_reference_verdicts_change_exactly_at_each_limit(self):
+        for name, (box, delta, status, peak, total) in LIMIT_CASES.items():
+            v = pc.compare_images(*flat_pair(box, delta))
+            self.assertEqual((v.status, v.peak), (status, peak), name)
+            self.assertAlmostEqual(v.mean, total / 16384, places=6, msg=name)
+
+    def test_reference_refuses_an_aspect_ratio_beyond_one_percent(self):
+        flat = PIL.Image.new("RGB", (400, 200), (100, 100, 100))
+        within = pc.compare_images(flat, flat.resize((400, 201)))  # 0.5 % apart
+        self.assertEqual((within.status, within.peak), (pc.SAME, 0.0))
+        beyond = pc.compare_images(flat, flat.resize((400, 203)))  # 1.5 % apart: nothing else differs
+        self.assertEqual((beyond.status, beyond.peak), (pc.ASPECT, None))
+
+    @unittest.skipIf(picurate_native is None, "picurate_native is not installed")
+    def test_native_verdicts_match_the_reference_and_the_expected_values(self):
+        base = picture()
+        edited = base.copy()
+        PIL.ImageDraw.Draw(edited).text((500, 440), "@artist", fill=(255, 255, 255), font_size=14)
+        flat = PIL.Image.new("RGB", (400, 200), (100, 100, 100))
+        pictures = {name: flat_pair(box, delta) for name, (box, delta, *_) in LIMIT_CASES.items()}
+        pictures["aspect within 1 %"] = (flat, flat.resize((400, 201)))
+        pictures["aspect beyond 1 %"] = (flat, flat.resize((400, 203)))
+        pictures["local edit"] = (base, edited)
+        pictures["half size"] = (base, jpeg(base.resize((320, 240), PIL.Image.Resampling.LANCZOS), 85))
+        for q in (95, 80, 60, 40, 20, 5):
+            pictures[f"jpeg quality {q}"] = (base, jpeg(base, q))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs = []
+            for k, (a, b) in enumerate(pictures.values()):
+                pairs.append((os.path.join(tmp, f"{k}a.png"), os.path.join(tmp, f"{k}b.png")))
+                a.save(pairs[-1][0])
+                b.save(pairs[-1][1])
+            native = picurate_native.check_pixel_pairs(pairs, workers=1, buffer_bytes=64 << 20, progress=None)
+            # The reference decodes with Pillow here, so the two sides share no code.
+            with mock.patch.object(images, "_try_native_decode_rgb", return_value=None):
+                reference = [pc.compare_files(a, b) for a, b in pairs]
+
+        statuses = set()
+        for name, (status, peak, mean, _message), ref in zip(pictures, native, reference):
+            statuses.add(status)
+            self.assertEqual((status, peak), (ref.status, ref.peak), name)
+            if ref.mean is not None:
+                self.assertAlmostEqual(mean, ref.mean, places=4, msg=name)
+            if name in LIMIT_CASES:
+                self.assertEqual((status, peak), LIMIT_CASES[name][2:4], name)
+        self.assertEqual(statuses, {pc.SAME, pc.DIFFERENT, pc.ASPECT})
 
 
 class CompareTests(unittest.TestCase):

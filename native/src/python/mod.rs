@@ -14,7 +14,7 @@ use crate::batch_io::{DecodedFileMeta, FileFailure};
 use crate::error::{Error, ErrorKind};
 use crate::model_dir::ModelDir;
 use crate::runtime::WorkerGroup;
-use crate::simd::{IsaChoice, active_isa, init_isa};
+use crate::simd::{IsaChoice, active_isa, configure_isa_keep_auto, lock_isa};
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -46,14 +46,25 @@ pub(super) fn to_py_err(err: Error) -> PyErr {
     }
 }
 
-pub(super) fn apply_isa_arg(isa: &str) -> PyResult<String> {
+fn parse_isa_arg(isa: &str) -> PyResult<IsaChoice> {
     let trimmed = isa.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        let _ = active_isa();
-        return Ok(active_isa().as_str().to_owned());
+        Ok(IsaChoice::Auto)
+    } else {
+        IsaChoice::from_str(trimmed).map_err(PyValueError::new_err)
     }
-    let choice = IsaChoice::from_str(trimmed).map_err(PyValueError::new_err)?;
-    let resolved = init_isa(choice).map_err(|e| PyValueError::new_err(e.to_string()))?;
+}
+
+pub(super) fn apply_isa_arg(isa: &str) -> PyResult<String> {
+    let choice = parse_isa_arg(isa)?;
+    let resolved =
+        configure_isa_keep_auto(choice).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(resolved.as_str().to_owned())
+}
+
+pub(super) fn lock_engine_isa_arg(isa: &str) -> PyResult<String> {
+    let choice = parse_isa_arg(isa)?;
+    let resolved = lock_isa(choice).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(resolved.as_str().to_owned())
 }
 
@@ -140,7 +151,7 @@ fn get_active_isa() -> &'static str {
 
 #[pymodule]
 fn picurate_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // Eagerly initialize the `numpy` C-API capsule at module import time (`RI-04`) so a pending
+    // Eagerly initialize the `numpy` C-API capsule at module import time so a pending
     // `SIGINT` before the first array return never trips `rust-numpy`'s lazy `.expect(...)`.
     let _ = PyArray1::<f32>::zeros(m.py(), [0], false);
     m.add("__version__", crate::VERSION)?;

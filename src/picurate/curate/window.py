@@ -43,7 +43,7 @@ class CurateWindow(QMainWindow):
             self.duplicates = DuplicatesTab(self.project, self.review, policies=policies, prefetch=prefetch)
             self.tabs.addTab(self.duplicates, "Duplicates")
         else:
-            label = QLabel(f"No duplicate groups yet: run  picurate-dedupe dedupe {self.project.directory}")
+            label = QLabel(f"No duplicate groups yet: run  picurate dedupe run {self.project.directory}")
             label.setMargin(24)
             self.tabs.addTab(label, "Duplicates")
         self.culling = CullingTab(

@@ -393,7 +393,7 @@ pub(super) fn list_image_files(
                         } else {
                             format!("{prefix}/{name}")
                         };
-                        // Match `os.walk(..., followlinks=False)` (`IO-09`): recurse only into real
+                        // Match `os.walk(..., followlinks=False)`: recurse only into real
                         // directories, never symlinked directories; follow symlinks only for files.
                         if ft.is_dir() {
                             if recursive {
@@ -415,7 +415,7 @@ pub(super) fn list_image_files(
                             continue;
                         };
                         if !ext_set.is_empty() {
-                            // Match Python `os.path.splitext(name)[1]` (`RI-13`): leading dots
+                            // Match Python `os.path.splitext(name)[1]`: leading dots
                             // belong to the stem, so `..png` and `.png` have no extension.
                             let trimmed = name.trim_start_matches('.');
                             let matched = trimmed.rsplit_once('.').is_some_and(|(_, e)| {

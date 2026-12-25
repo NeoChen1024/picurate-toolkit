@@ -19,6 +19,14 @@ without it, ``decided`` when every edge is within the auto threshold.
 A decided group must keep at least one member, unless the reviewer marked it ``discard``: then every member is
 excluded. Unticking every keep is not enough on its own, since that is as often a slip as an intent.
 
+A group this run does not find again goes stale whatever its status and wherever its files are. Images in the
+project's trash take part in matching, so a group with a member in the trash is found again like any other. Such a
+group keeps its keeps (a file was moved on their strength), but it does not stay decided once it no longer meets the
+rule that decided it.
+
+Pixel verdicts are reused between runs. Meta ``pixel_verdict_policy`` names the decode policy every stored verdict was
+measured under; when another policy is active, all of them are dropped before the new ones are written.
+
 A file of another schema version is refused; there is no upgrade, matching runs again into a new file.
 """
 
@@ -49,6 +57,7 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = "5"
 GROUP_KEY_CONTEXT = "picurate review group v1"
 STATUSES = ("pending", "decided", "skipped", "stale")
+PIXEL_VERDICT_POLICY = "pixel_verdict_policy"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
@@ -270,7 +279,6 @@ class ReviewDB:
         auto_threshold: float,
         pixel: dict[EdgeKey, PixelVerdict] | None = None,
         *,
-        preserved_absent: Collection[bytes] = (),
         trashed_items: Collection[bytes] = (),
     ) -> UpsertStats:
         """Store the groups of one matching run.
@@ -280,18 +288,23 @@ class ReviewDB:
         policy's winner, or one copy per page of a work) and start as :func:`initial_status` says; groups holding
         several pages of one work or members of differing dimensions start pending. Existing groups keep their
         decision; file metadata, edges and pixel results are refreshed, and an untouched group's status and keeps are
-        re-derived unless any of its members is already in ``trashed_items``.
+        re-derived. An untouched group with a member in ``trashed_items`` keeps its keeps and only ever goes from
+        decided back to pending. Every other open group goes stale.
         """
         stats = UpsertStats()
         now = time.time()
+        if pixel is not None and self.get_meta(PIXEL_VERDICT_POLICY) != DECODE_POLICY_GREY128:
+            # The key vouches for every stored verdict, also those of groups this run does not find again: a later
+            # run reuses them without measuring.
+            self.conn.execute("UPDATE edges SET pixel = NULL, pixel_peak = NULL, pixel_mean = NULL")
+            self.conn.execute("UPDATE groups SET pixel = NULL")
+            self.set_meta(PIXEL_VERDICT_POLICY, DECODE_POLICY_GREY128)
         seen: set[bytes] = set()
-        current_group_members: set[bytes] = set()
         trashed_set = set(trashed_items)
         for records, edges in groups:
             key = group_key(r.id for r in records)
             seen.add(key)
             member_id_set = {r.id for r in records}
-            current_group_members.update(member_id_set)
             if not edges:
                 raise ValueError("A group needs at least one edge")
             dmin = min(d for _, _, d in edges)
@@ -365,21 +378,50 @@ class ReviewDB:
                         "SELECT status FROM history WHERE group_id = ? ORDER BY id DESC LIMIT 1", (gid,)
                     ).fetchone()
                     new_status = last["status"] if last is not None else "pending"
-                has_trashed_member = bool(trashed_set and (member_id_set & trashed_set))
-                rederive = (
-                    not row["touched"]
-                    and row["carried_from"] is None
-                    and new_status in ("pending", "decided")
-                    and not has_trashed_member
-                )
+                old_member_rows = {
+                    mr["item"]: mr
+                    for mr in self.conn.execute(
+                        "SELECT item, keep, width, height, size, format, mtime FROM members WHERE group_id = ?", (gid,)
+                    )
+                }
+                untouched = not row["touched"] and row["carried_from"] is None and new_status in ("pending", "decided")
+                # A file was moved on the strength of these keeps: another policy winner must not make its kept copy
+                # the loser.
+                frozen = untouched and bool(member_id_set & trashed_set)
+                rederive = untouched and not frozen
                 old_keeps: dict[bytes, bool] | None = None
                 new_keeps: dict[bytes, bool] | None = None
+                restart_history = False
+                append_history = False
+                if frozen and new_status == "decided" and start == "pending":
+                    # The member in the trash must not hold a decision the current files no longer support.
+                    new_status = "pending"
+                    restart_history = True
+                    if old_status == "decided":
+                        stats.reopened += 1
+                if not untouched and new_status == "decided":
+                    # A human-decided group whose kept file changed on disk reopens so the decision is reviewed
+                    # against the replacement file rather than keeping losers excluded on stale metadata.
+                    kept_changed = any(
+                        bool(old_member_rows[r.id]["keep"])
+                        and (
+                            r.size != old_member_rows[r.id]["size"]
+                            or r.width != old_member_rows[r.id]["width"]
+                            or r.height != old_member_rows[r.id]["height"]
+                            or r.format != old_member_rows[r.id]["format"]
+                            or abs(r.mtime - old_member_rows[r.id]["mtime"]) > 1e-6
+                        )
+                        for r in records
+                        if r.id in old_member_rows
+                    )
+                    if kept_changed:
+                        new_status = "pending"
+                        append_history = True
+                        if old_status == "decided":
+                            stats.reopened += 1
                 if rederive:
                     new_status = start
-                    old_keeps = {
-                        mr["item"]: bool(mr["keep"])
-                        for mr in self.conn.execute("SELECT item, keep FROM members WHERE group_id = ?", (gid,))
-                    }
+                    old_keeps = {item: bool(mr["keep"]) for item, mr in old_member_rows.items()}
                     new_keeps = {r.id: keepers[r.id] == r.id for r in records}
                     if new_keeps != old_keeps:
                         stats.keeps_changed += 1
@@ -423,10 +465,12 @@ class ReviewDB:
                                 r.id,
                             ),
                         )
-                if rederive and (new_status != old_status or new_keeps != old_keeps):
+                if restart_history or (rederive and (new_status != old_status or new_keeps != old_keeps)):
                     # Still the starting point, not a decision: restart the history from it so undo cannot step
                     # back into a status or policy choice the old rule produced.
                     self.conn.execute("DELETE FROM history WHERE group_id = ?", (gid,))
+                    self._snapshot(gid, now)
+                elif append_history:
                     self._snapshot(gid, now)
                 self.conn.execute("DELETE FROM edges WHERE group_id = ?", (gid,))
                 stats.kept += 1
@@ -443,20 +487,11 @@ class ReviewDB:
                     for k, (a, b, d) in enumerate(edges)
                 ],
             )
-        preserved_set = set(preserved_absent)
         open_rows = self.conn.execute("SELECT id, key FROM groups WHERE status IN ('pending', 'decided', 'skipped')").fetchall()
         for r in open_rows:
             if r["key"] not in seen:
-                if preserved_set:
-                    member_ids = {mr["item"] for mr in self.conn.execute("SELECT item FROM members WHERE group_id = ?", (r["id"],))}
-                    if member_ids & preserved_set:
-                        remaining = member_ids - preserved_set
-                        if len(remaining) <= 1 and not (remaining & current_group_members):
-                            continue
                 self.conn.execute("UPDATE groups SET status = 'stale', updated_at = ? WHERE id = ?", (now, r["id"]))
                 stats.stale += 1
-        if pixel is not None:
-            self.set_meta("pixel_decode_policy", DECODE_POLICY_GREY128)
         self.conn.commit()
         return stats
 
@@ -571,9 +606,9 @@ class ReviewDB:
 
     def pixel_cache(self) -> dict[EdgeKey, tuple[PixelVerdict, tuple[float, int, float, int]]]:
         """Stored pixel results by edge, with ``(mtime_a, size_a, mtime_b, size_b)`` as recorded when they were
-        measured, so a re-run can skip pairs whose files did not change. Cached verdicts from an older decode policy
-        (before canonical EXIF orientation / grey-128 alpha compositing) are ignored."""
-        if self.get_meta("pixel_decode_policy") != DECODE_POLICY_GREY128:
+        measured, so a re-run can skip pairs whose files did not change. Empty when the stored verdicts were measured
+        under another decode policy than the active one."""
+        if self.get_meta(PIXEL_VERDICT_POLICY) != DECODE_POLICY_GREY128:
             return {}
         rows = self.conn.execute(
             """SELECT e.item_a, e.item_b, e.pixel, e.pixel_peak, e.pixel_mean, ma.mtime AS mta, ma.size AS sa, mb.mtime AS mtb, mb.size AS sb
@@ -744,7 +779,6 @@ def store_matches(
     auto_threshold: float,
     pixel: dict[tuple[int, int], PixelVerdict] | None = None,
     *,
-    preserved_absent: Collection[bytes] = (),
     trashed_items: Collection[bytes] = (),
 ) -> UpsertStats:
     """Translate row-index groups from :func:`~.dedupe.group_edges` (and pixel results keyed by row pairs) into
@@ -756,7 +790,6 @@ def store_matches(
         policy,
         auto_threshold,
         by_id,
-        preserved_absent=preserved_absent,
         trashed_items=trashed_items,
     )
 
@@ -771,7 +804,7 @@ def _backing_keepers_for_multi_keep_group(
     losers_in_group: Iterable[bytes],
     edges: Sequence[tuple[bytes, bytes, float, str | None]],
 ) -> dict[bytes, list[bytes]]:
-    """Map each loser in a multi-keep decided group to the specific kept member(s) it is a copy of (`PD-01`).
+    """Map each loser in a multi-keep decided group to the specific kept member(s) it is a copy of.
 
     1. If a loser reaches one or more kept members through ``pixel == 'same'`` edges, ONLY those pixel-verified kept
        members back it (never an unrelated kept page of the same group).

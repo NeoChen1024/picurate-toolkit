@@ -920,7 +920,7 @@ class Window(QMainWindow):
                     if was_cancelled
                     else f"Exported {count} images to {directory / 'output'}"
                     + (
-                        f"\n{stale} captions come from tag scores of an earlier version of their image: run picurate-tag update."
+                        f"\n{stale} captions come from tag scores of an earlier version of their image: run picurate tag update."
                         if stale
                         else ""
                     )

@@ -212,7 +212,8 @@ def main() -> None:
     )
 
     golden_root = root / "golden"
-    gemma_manifest = json.loads((golden_root / "embeddinggemma2" / "manifest.json").read_text(encoding="utf-8"))
+    gemma_manifest_path = golden_root / "embeddinggemma2" / "manifest.json"
+    gemma_manifest = json.loads(gemma_manifest_path.read_text(encoding="utf-8"))
     gemma_samples = {sample["name"]: sample for sample in gemma_manifest["samples"]}
     siglip_manifest = json.loads((golden_root / "siglip2" / "manifest.json").read_text(encoding="utf-8"))
     siglip_text_sample = next(sample for sample in siglip_manifest["samples"] if sample["name"] == "texts")
@@ -230,9 +231,14 @@ def main() -> None:
         + [f"text_layer_{index:02d}" for index in range(LAYER_COUNT)]
         + ["text_final_norm", "text_projected", "projected_tokens"]
     )
-    text_sample_names = ["text_raw", "text_query", "text_document", "text_zh", "text_batch"]
-    if "text_sliding_window" in gemma_samples:
-        text_sample_names.append("text_sliding_window")
+    # Every sample is mandatory. `text_sliding_window` is the only reference for the 512-token window.
+    text_sample_names = ["text_raw", "text_query", "text_document", "text_zh", "text_batch", "text_sliding_window"]
+    missing_samples = [name for name in text_sample_names if name not in gemma_samples]
+    if missing_samples:
+        raise SystemExit(
+            f"{gemma_manifest_path} has no sample {', '.join(missing_samples)}; "
+            "run native/tools/golden.py --model embeddinggemma2 again"
+        )
 
     with tempfile.TemporaryDirectory(prefix="picurate-r2-") as temp_dir:
         temp = Path(temp_dir)
@@ -305,9 +311,11 @@ def main() -> None:
             elapsed = time.perf_counter() - started
             trace_errors: list[tuple[str, float, float]] = []
             worst_trace = ("", 0.0, 0.0)
+            # The engine removes padding before the forward pass, so a trace has values only at valid tokens.
+            valid_tokens = golden_mask.astype(bool)
             for key in trace_keys:
                 got = _read_raw_f32(dump_dir / f"{key}.f32", golden_trace[key].shape)
-                max_abs, max_rel = _compare(got, golden_trace[key])
+                max_abs, max_rel = _compare(got[valid_tokens], golden_trace[key][valid_tokens])
                 trace_errors.append((key, max_abs, max_rel))
                 if max_rel > worst_trace[2]:
                     worst_trace = (key, max_abs, max_rel)
@@ -346,6 +354,9 @@ def main() -> None:
             ]
         )
         check(raw_first.read_bytes() == raw_second.read_bytes(), "EmbeddingGemma 2 repeat run is bitwise identical")
+        # `text_batch` holds the `text_raw` input as its first row, right-padded next to a longer text.
+        batch_first_row = (temp / "text_batch" / "raw.f32").read_bytes()[: len(raw_first.read_bytes())]
+        check(batch_first_row == raw_first.read_bytes(), "EmbeddingGemma 2 padded batch row is bitwise identical to the text alone")
 
         # Broad tokenizer parity against the transformers tokenizer backend.
         corpus = mixed_corpus(args.tokenizer_strings)

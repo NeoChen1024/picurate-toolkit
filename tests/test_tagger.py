@@ -195,6 +195,9 @@ class CaptionTests(unittest.TestCase):
         self.assertIn("fate (series), nnn yryr, other one, 1girl", self.caption(style="sdxl", **options))
         # even with artist predictions disabled
         self.assertIn("@nnn yryr", self.caption(override_artists=["nnn_yryr"], thresholds={"artist": 2}))
+        # empty override list removes predicted artists on both Python and native renderers
+        self.assertNotIn("some artist", self.caption(style="anima", override_artists=[], thresholds={"artist": 0.1}))
+        self.assertNotIn("some artist", self.caption(style="sdxl", override_artists=[], thresholds={"artist": 0.1}))
 
 
 # -- a tiny checkpoint with the real architecture, for the model and the CLI ------------------------------------------
@@ -238,8 +241,44 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(ref.shape, (2, len(TAGS)))
             self.assertLess((half(x.bfloat16()).float().sigmoid() - ref.sigmoid()).abs().max().item(), 0.05)
 
+    def test_triton_kernels_refuse_tensors_past_32_bit_offsets(self):
+        from picurate.tagger.kernels import _check_triton_i32_elements
+
+        _check_triton_i32_elements(2**31 - 1, "linear")
+        with self.assertRaises(ValueError):
+            _check_triton_i32_elements(2**31, "linear")
+
 
 class CliTests(unittest.TestCase):
+    def test_pillow_fallback_image_is_tagged_and_bad_caption_path_skips_and_continues(self):
+        """An image that only Pillow decodes goes through the tagger's fallback loop. If one image's caption file
+        cannot be written, the run logs a warning, skips that image, and still tags the remaining images."""
+        import logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir, image_dir = os.path.join(tmp, "model"), os.path.join(tmp, "img")
+            os.makedirs(model_dir)
+            os.makedirs(image_dir)
+            _write_tiny_checkpoint(model_dir)
+            PIL.Image.new("RGB", (64, 32), (200, 10, 10)).save(os.path.join(image_dir, "a.ppm"))
+            PIL.Image.new("RGB", (64, 32), (10, 200, 10)).save(os.path.join(image_dir, "b.png"))
+            run = ["run", image_dir, "--model", model_dir, "--device", "cpu", "-b", "2", "-j", "1", "--threshold", "0"]
+            runner = CliRunner()
+            r = runner.invoke(cli, run, catch_exceptions=False)
+            self.assertEqual(r.exit_code, 0, r.output)
+            self.assertTrue(Path(image_dir, "a.txt").read_text().startswith("lowres, "))
+            self.assertTrue(Path(image_dir, "b.txt").read_text().startswith("lowres, "))
+
+            os.remove(os.path.join(image_dir, "a.txt"))
+            os.remove(os.path.join(image_dir, "b.txt"))
+            os.mkdir(os.path.join(image_dir, "a.txt"))
+            with self.assertLogs("picurate.tagger.cli", level=logging.WARNING) as cm:
+                r = runner.invoke(cli, run, catch_exceptions=False)
+            self.assertEqual(r.exit_code, 0, r.output)
+            self.assertTrue(any("Cannot write caption file" in line and "a.ppm" in line for line in cm.output), cm.output)
+            self.assertTrue(any("1 skipped due to caption file errors" in line for line in cm.output), cm.output)
+            self.assertTrue(Path(image_dir, "b.txt").read_text().startswith("lowres, "))
+
     def test_tags_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir, image_dir = os.path.join(tmp, "model"), os.path.join(tmp, "img")
@@ -292,7 +331,7 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_tagger_batch_size(MAX_TAGGER_BATCH_SIZE + 1)
 
-            # CaptionWriter.write independently enforces suffix and protected-path guards (`PG-01`)
+            # CaptionWriter.write enforces the suffix and protected-path guards on its own, without the checks of `run`
             cap_obj = Captioner(Vocabulary.from_config(CONFIG), CaptionOptions()).caption(SCENE, 64, 32)
             with self.assertRaises(ValueError):
                 cli_mod.CaptionWriter(
@@ -310,7 +349,7 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 writer.write(cli_mod.ImageRecord("a.png", 1.0, 10, 64, 32, "PNG"), cap_obj)
 
-            # Same-stem collision in one folder (`a.png` + `a.jpg`) is refused for sidecars, allowed with -o (`PG-06`)
+            # Same-stem collision in one folder (`a.png` + `a.jpg`) is refused for sidecars, allowed with -o
             PIL.Image.new("RGB", (64, 32), (10, 200, 10)).save(os.path.join(image_dir, "a.jpg"))
             coll = runner.invoke(cli, base)
             self.assertNotEqual(coll.exit_code, 0)
@@ -354,24 +393,129 @@ class TagDBTests(unittest.TestCase):
                 db.delete([rec.id])
                 self.assertEqual(db.conn.execute("SELECT COUNT(*) FROM scores").fetchone()[0], 0)  # cascades
 
-            # Legacy TagDB missing decode_policy is refused by both bind() and readonly=True until reset (`PG-04`)
+            # Scores without a recorded decode policy are refused on every open, read-only or not, until a rebuild
             legacy_path = os.path.join(tmp, "legacy_tag.sqlite")
             with TagDB(legacy_path) as db:
                 db.bind(Binding("m@1", "fp16", 0.3), vocab)
                 db.store([(rec, SCENE)], vocab)
                 db.conn.execute("DELETE FROM meta WHERE key = 'decode_policy'")
                 db.conn.commit()
-            with self.assertRaises(TagDBMismatchError):
-                TagDB(legacy_path, readonly=True)
-            with TagDB(legacy_path) as db:
+            for mode in ({"readonly": True}, {}, {"create": False}):
+                with self.assertRaisesRegex(TagDBMismatchError, "picurate tag update --force-update", msg=mode):
+                    TagDB(legacy_path, **mode)
+            with TagDB(legacy_path, rebuild=True) as db:
+                self.assertEqual(len(db), 1)  # opening for the rebuild drops nothing by itself
                 with self.assertRaises(TagDBMismatchError):
                     db.bind(Binding("m@1", "fp16", 0.3), vocab)
                 db.bind(Binding("m@1", "fp16", 0.3), vocab, reset_on_mismatch=True)
                 self.assertEqual(db.get_meta("decode_policy"), "rgb8-exif-white255-v1")
                 self.assertEqual(len(db), 0)
+            with TagDB(legacy_path) as db:
+                db.bind(Binding("m@1", "fp16", 0.3), vocab)
+                # Another schema version is refused the same way; the rebuild empties the file and keeps the options
+                db.store([(rec, SCENE)], vocab)
+                db.set_caption_options({"options": {}, "combine": "merge"})
+                db.conn.execute("UPDATE meta SET value = 'other' WHERE key = 'schema_version'")
+                db.conn.commit()
+            for mode in ({"readonly": True}, {}):
+                with self.assertRaisesRegex(TagDBMismatchError, "schema version other.*--force-update", msg=mode):
+                    TagDB(legacy_path, **mode)
+            with TagDB(legacy_path, rebuild=True) as db:
+                self.assertEqual(len(db), 0)
+                self.assertEqual(db.caption_options(), {"options": {}, "combine": "merge"})
+
+
+def _scored_project(tmp: str, images: dict[str, tuple[int, int, int]], combine_mode: str) -> tuple[str, str, str]:
+    """A project over ``images`` (name -> colour) whose tag database holds SCENE for every image, made without a
+    model. Returns ``(image directory, project directory, tag database)``."""
+    image_dir, project_dir = os.path.join(tmp, "img"), os.path.join(tmp, "project")
+    os.makedirs(image_dir, exist_ok=True)
+    for name, colour in images.items():
+        PIL.Image.new("RGB", (40, 30), colour).save(os.path.join(image_dir, name))
+    project = Project(project_dir, create=True)
+    project.import_images([image_dir])
+    db = os.path.join(project_dir, "tags.sqlite")
+    vocab = Vocabulary.from_config(CONFIG)
+    with TagDB(db) as store:
+        store.bind(Binding("m@1", "fp32", 0.05), vocab)
+        rows = []
+        for item, row in project.items.items():
+            st = os.stat(project.original_path(item))
+            rows.append((cli_mod.ImageRecord(row["path"], st.st_mtime, st.st_size, 40, 30, "PNG", row["source_id"], item), SCENE))
+        store.store(rows, vocab)
+        store.set_caption_options({"options": CaptionOptions().to_json(), "combine": combine_mode})
+    project.close()
+    return image_dir, project_dir, db
 
 
 class UpdateExportTests(unittest.TestCase):
+    def test_scores_of_another_decode_policy_are_refused_by_every_command(self):
+        """A tag database from before the decode policy was recorded: no command takes captions from it, records
+        options in it or writes captions without its tags, and each one names the command that rebuilds it."""
+        from picurate.dataset_editor.render import export_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            os.makedirs(os.path.join(tmp, "img"))
+            with open(os.path.join(tmp, "img", "a.txt"), "w") as f:
+                f.write("imported caption\n")
+            image_dir, project_dir, db = _scored_project(tmp, {"a.png": (200, 0, 0), "b.png": (0, 200, 0)}, "overwrite")
+            runner = CliRunner()
+            r = runner.invoke(cli, ["export", project_dir], catch_exceptions=False)
+            self.assertEqual(r.exit_code, 0, r.output)
+            exported = {name: Path(image_dir, name).read_text() for name in ("a.txt", "b.txt")}
+            self.assertNotIn("imported", exported["a.txt"])  # overwrite: the tags replaced the imported caption
+
+            conn = sqlite3.connect(db)
+            conn.execute("DELETE FROM meta WHERE key = 'decode_policy'")
+            conn.commit()
+            recorded = conn.execute("SELECT value FROM meta WHERE key = 'caption_options'").fetchone()
+            out_json = os.path.join(tmp, "captions.json")
+            for args in (
+                ["update", project_dir],  # every image is up to date: refused all the same
+                ["configure", project_dir],
+                ["configure", project_dir, "--combine", "append"],
+                ["export", project_dir],
+                ["export", project_dir, "--force"],
+                ["export", project_dir, "-n"],
+                ["export", project_dir, "-o", out_json],
+            ):
+                with mock.patch.object(cli_mod, "Tagger", side_effect=AssertionError("loaded")):
+                    r = runner.invoke(cli, args)
+                self.assertEqual(r.exit_code, 1, (args, r.output))
+                self.assertIn("picurate tag update --force-update", r.output, args)
+            self.assertEqual({name: Path(image_dir, name).read_text() for name in exported}, exported)
+            self.assertFalse(os.path.exists(out_json))
+            self.assertEqual(conn.execute("SELECT value FROM meta WHERE key = 'caption_options'").fetchone(), recorded)
+            conn.close()
+
+            # the editor's export has no tag captions to write either, and leaves the output alone
+            project = Project(project_dir)
+            self.addCleanup(project.close)
+            snapshot = project.export_snapshot(project.states(), "PNG")
+            with self.assertRaises(TagDBMismatchError):
+                export_project(project.directory, snapshot)
+            self.assertEqual(list((project.directory / "output").glob("*.txt")), [])
+
+    def test_export_refuses_two_images_with_one_caption_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            image_dir, project_dir, _ = _scored_project(
+                tmp, {"a.png": (200, 0, 0), "a.jpg": (0, 200, 0), "c.png": (0, 0, 200)}, "skip"
+            )
+            runner = CliRunner()
+            for extra in ([], ["--force"], ["-n"]):
+                r = runner.invoke(cli, ["export", project_dir] + extra)
+                self.assertEqual(r.exit_code, 1, r.output)
+                self.assertIn("a.png", r.output)
+                self.assertIn("a.jpg", r.output)
+            self.assertEqual([n for n in os.listdir(image_dir) if n.endswith(".txt")], [])  # c.txt neither: nothing half-done
+            out_json = os.path.join(tmp, "captions.json")
+            r = runner.invoke(cli, ["export", project_dir, "-o", out_json], catch_exceptions=False)
+            self.assertEqual(r.exit_code, 0, r.output)
+            with open(out_json) as f:
+                self.assertEqual(sorted(os.path.basename(k) for k in json.load(f)), ["a.jpg", "a.png", "c.png"])
+
     def test_interrupted_update_resumes_and_export_matches_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = os.path.realpath(tmp)
@@ -521,222 +665,377 @@ class RemoteDaemonAndConfigTests(unittest.TestCase):
                 try:
                     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
                     from PySide6.QtWidgets import QApplication
-
-                    from picurate.gui.settings import SettingsDialog
-
-                    _app = QApplication.instance() or QApplication([])
-                    dlg = SettingsDialog(project=None)
-                    dlg._save()
-                    saved = load_global_config()["backend"]
-                    self.assertEqual(saved["batch_size"], 128)
-                    self.assertEqual(saved["siglip_seq_len"], 8192)
-                    dlg.close()
                 except ImportError:
-                    pass
+                    return
+                from picurate.gui.settings import SettingsDialog
 
-    def test_retry_after_honors_values_above_one_second(self):
-        from picurate.common.native_client import NativeDaemonClient
+                _app = QApplication.instance() or QApplication([])
+                # Save without an edit writes nothing: a hand-written file keeps its comment and the path as written
+                text = (
+                    "# my settings\n[backend]\nbatch_size = 128  # for dedupe\nsiglip_seq_len = 8192\n"
+                    'tagger_model_dir = "~/models/tagger"\n'
+                )
+                Path(cfg_file).write_text(text)
+                SettingsDialog(project=None)._save()
+                self.assertEqual(Path(cfg_file).read_text(), text)
+                # one edited field: the others keep their values, values above the form's usual range included
+                dlg = SettingsDialog(project=None)
+                dlg.device_edit.setText("cpu")
+                dlg._save()
+                self.assertEqual(
+                    load_global_config()["backend"],
+                    {"batch_size": 128, "siglip_seq_len": 8192, "tagger_model_dir": "~/models/tagger", "device": "cpu"},
+                )
+                # the path is expanded where it is used, not where it is stored
+                os.environ.pop("PICURATE_NATIVE_ENDPOINT", None)
+                self.assertEqual(resolve_tagger_backend(batch_size=4).native_model_dir, os.path.expanduser("~/models/tagger"))
 
-        slept: list[float] = []
-        calls = {"n": 0}
+    def test_client_retries_only_what_another_attempt_can_fix(self):
+        import http.client
 
-        class FakeResp:
+        from picurate.common.native_client import NativeDaemonClient, NativeDaemonError
+
+        class Response:
             def __init__(self, status: int, body: bytes, headers: dict[str, str]):
-                self.status = status
-                self._body = body
-                self._headers = headers
+                self.status, self.body, self.headers = status, body, headers
 
             def read(self) -> bytes:
-                return self._body
+                return self.body
 
             def getheader(self, name: str, default=None):
-                return self._headers.get(name, default)
+                return self.headers.get(name, default)
 
-        class FakeConn:
-            sock = None
+        class ScriptedConnection:
+            """Each request gets the next outcome: an exception to raise instead of a response, or a response."""
+
+            sock = object()  # counts as connected
             timeout = 10.0
 
+            def __init__(self, outcomes):
+                self.outcomes = list(outcomes)
+                self.sent = 0
+
             def request(self, *_args, **_kwargs):
-                pass
+                self.sent += 1
 
             def getresponse(self):
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    return FakeResp(429, b'{"error":{"message":"busy","code":"queue_full"}}', {"Retry-After": "7"})
-                return FakeResp(200, b'{"data":[]}', {})
+                outcome = self.outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
 
             def close(self):
                 pass
 
-        client = NativeDaemonClient("http://127.0.0.1:9999", timeout=10.0, max_retries=3, max_retry_duration=30.0)
-        with (
-            mock.patch.object(client, "_get_connection", return_value=FakeConn()),
-            mock.patch("picurate.common.native_client.time.sleep", side_effect=slept.append),
-        ):
-            res = client._request_json("GET", "/v1/models")
-        self.assertEqual(res, {"data": []})
-        self.assertTrue(slept and slept[0] >= 7.0, slept)
+        ok = Response(200, b'{"data":[]}', {})
 
-    def test_remote_tagger_daemon_split_retry_fallback_and_file_mapping(self):
+        def error(status: int, code: str, **headers: str) -> Response:
+            return Response(status, json.dumps({"error": {"message": code, "code": code}}).encode(), headers)
+
+        def attempt(outcomes, *, samples: int = 1):
+            """One request after a first success (the daemon is known to be reachable). Returns the result or the
+            error, the waits between attempts and how often the request was sent."""
+            client = NativeDaemonClient("http://127.0.0.1:9", timeout=10.0, max_retries=5, max_retry_duration=60.0)
+            conn = ScriptedConnection([ok, *outcomes])
+            waits: list[float] = []
+            with (
+                mock.patch.object(client, "_get_connection", return_value=conn),
+                mock.patch.object(client._cancelled, "wait", side_effect=lambda seconds: waits.append(seconds) or False),
+                self.assertNoLogs("picurate.common.native_client", level="ERROR"),
+            ):
+                client._request_json("GET", "/v1/models")
+                try:
+                    result = client._request_json("POST", "/v1/tag", {}, n_samples=samples, retry_timeouts=samples == 1)
+                except NativeDaemonError as exc:
+                    result = exc
+            return result, waits, conn.sent - 1
+
+        retried = {
+            "upload timeout": error(408, "upload_timeout"),
+            "queue full": error(429, "queue_full", **{"Retry-After": "7"}),
+            "draining": error(503, "server_draining"),
+            "daemon timeout of one sample": error(504, "request_timeout"),
+            "client timeout of one sample": TimeoutError("timed out"),
+            "connection closed before the response": http.client.RemoteDisconnected("closed"),
+            "connection closed inside the response": http.client.IncompleteRead(b"{", 99),
+            "connection reset": ConnectionResetError("reset"),
+        }
+        for name, failure in retried.items():
+            with self.subTest(name):
+                result, waits, sent = attempt([failure, ok])
+                self.assertEqual((result, sent), ({"data": []}, 2))
+        # upload timeout retries for multi-sample requests too
+        result_408_batch, _, sent_408_batch = attempt([error(408, "upload_timeout"), ok], samples=4)
+        self.assertEqual((result_408_batch, sent_408_batch), ({"data": []}, 2))
+        # the daemon's own Retry-After counts, not the short default wait for a full queue
+        self.assertGreaterEqual(attempt([retried["queue full"], ok])[1][0], 7.0)
+
+        # not retried: an error of the request itself, and a timeout of several samples (the caller splits those)
+        for name, failure, samples in (
+            ("bad request", error(400, "invalid_request_error"), 1),
+            ("server error", error(500, "internal_error"), 1),
+            ("daemon timeout of a batch", error(504, "request_timeout"), 4),
+            ("client timeout of a batch", TimeoutError("timed out"), 4),
+        ):
+            with self.subTest(name):
+                result, waits, sent = attempt([failure, ok], samples=samples)
+                self.assertIsInstance(result, NativeDaemonError)
+                self.assertEqual((sent, waits), (1, []))
+
+        # the retries end: the error of the last attempt is reported
+        result, waits, sent = attempt([error(503, "server_draining")] * 9)
+        self.assertEqual((getattr(result, "status", None), sent), (503, 6))  # the first attempt and max_retries more
+
+    def test_timed_out_batch_is_split_in_order_and_its_size_is_not_sent_again(self):
+        import base64
+
+        from picurate.common.native_client import NativeDaemonClient, NativeDaemonError
+
+        client = NativeDaemonClient("http://127.0.0.1:9", max_request_samples=64)
+        sizes: list[int] = []
+
+        def daemon(_method, _route, payload, *, n_samples, retry_timeouts):
+            """Times out on more than two samples. Answers with the items in reverse, each with its ``index``; the
+            first probability is the one byte of the sample, so a result names the sample it belongs to."""
+            samples = [base64.b64decode(url.split(",", 1)[1])[0] for url in payload["input"]]
+            sizes.append(len(samples))
+            self.assertEqual((n_samples, retry_timeouts), (len(samples), len(samples) == 1))
+            if len(samples) > 2:
+                raise NativeDaemonError("request timed out", status=504, code="request_timeout")
+            data = [
+                {"index": i, "probs_base64": base64.b64encode(np.array([value, 0], "<f4").tobytes()).decode()}
+                for i, value in enumerate(samples)
+            ]
+            return {"data": data[::-1]}
+
+        with (
+            mock.patch.object(client, "_request_json", side_effect=daemon),
+            self.assertLogs("picurate.common.native_client", level="WARNING"),
+        ):
+            probs, _ = client.tag_image_bytes([(bytes([i]), "image/png") for i in range(29)])
+            self.assertEqual(probs[:, 0].tolist(), list(range(29)))
+            # 29 timed out: at most 14 from then on, and so on down to 1. No size above the cap in force is sent, so
+            # each size that timed out was sent once.
+            self.assertEqual([n for n in sizes if n > 2], [29, 14, 7, 3])
+            self.assertEqual(sizes[4:], [1] * 29)
+            # the next batch starts at the learned size
+            sizes.clear()
+            probs, _ = client.tag_image_bytes([(bytes([i]), "image/png") for i in range(5)])
+            self.assertEqual((sizes, probs[:, 0].tolist()), ([1] * 5, list(range(5))))
+
+
+class _FakeTaggerDaemon:
+    """An in-process stand-in for ``picurate-cpu serve --tagger-dir``. An image filled with the colour ``(8 * k, 0, 0)``
+    scores the general tag ``img<k>``, so a caption or a database row tells which image the daemon was given.
+
+    * more than two images in one request: HTTP 504, as a daemon that is too slow for the batch;
+    * an image sent as WebP or one that does not decode: HTTP 400 for the whole request;
+    * ``drop``: image numbers whose first two requests end without a response (a daemon that restarts);
+    * ``fail``: image numbers whose requests get HTTP 500.
+
+    ``requests`` lists ``(image numbers, status)``; a number is None for an image that did not decode.
+    """
+
+    GENERAL = 32
+    TAGS = [f"img{i}" for i in range(GENERAL)] + ["chr0", "cpy0", "art0", "met0", "rating:g", "rating:s", "rating:q", "rating:e"]
+    VOCABULARY = {
+        "tags": TAGS,
+        "tags_split": [["general", GENERAL], ["character", 1], ["copyright", 1], ["style", 1], ["meta", 1], ["rating", 4]],
+        "category_best_threshold": {},
+    }
+
+    def __init__(self):
         import base64
         import io
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        state = {
-            "batch_sizes": [],
-            "single_timeout_injected": False,
-            "disconnect_injected": False,
-            "lock": threading.Lock(),
-        }
+        daemon = self
+        self.requests: list[tuple[list[int | None], int]] = []
+        self.drop: dict[int, int] = {}
+        self.fail: set[int] = set()
+        self.lock = threading.Lock()
 
-        class FakeTaggerHandler(BaseHTTPRequestHandler):
+        class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def log_message(self, _fmt, *_args):
+            def log_message(self, _format, *_args):
                 pass
 
-            def _send_json(self, status: int, obj: dict, extra_headers: dict[str, str] | None = None):
-                raw = json.dumps(obj).encode("utf-8")
+            def answer(self, status: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
-                if extra_headers:
-                    for k, v in extra_headers.items():
-                        self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)
 
             def do_GET(self):
                 if self.path == "/v1/models":
-                    self._send_json(
-                        200,
-                        {
-                            "data": [
-                                {
-                                    "id": "pixai-tagger-v1.0",
-                                    "precision": "w8a8",
-                                    "dtype_name": "native-w8a8",
-                                    "image_size": 56,
-                                    "num_classes": len(TAGS),
-                                    "max_body_bytes": 64 * 1024 * 1024,
-                                    "max_samples_per_request": 64,
-                                    "max_queued_bytes": 64 * 1024 * 1024,
-                                    "max_image_pixels": 64_000_000,
-                                    "max_queue_depth": 64,
-                                }
-                            ]
-                        },
-                    )
-                elif self.path == "/v1/tagger/vocabulary":
-                    self._send_json(200, CONFIG)
+                    model = {"id": "pixai-tagger-v1.0", "precision": "fp32", "dtype_name": "native-fp32"}
+                    model.update(bound_database_model_id="fake@1", image_size=56, num_classes=len(daemon.TAGS))
+                    self.answer(200, {"data": [model]})
                 else:
-                    self._send_json(404, {"error": {"message": "not found"}})
+                    self.answer(200, daemon.VOCABULARY)
 
             def do_POST(self):
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length))
-                inputs = body["input"]
-                with state["lock"]:
-                    state["batch_sizes"].append(len(inputs))
-                    # 1) Force timeout split when batch > 2
-                    if len(inputs) > 2:
-                        self._send_json(504, {"error": {"message": "timed out", "code": "request_timeout"}})
-                        return
-                    # 2) Inject one transient post-connect disconnect and one single-sample 504
-                    if len(inputs) == 1 and not state["single_timeout_injected"]:
-                        state["single_timeout_injected"] = True
-                        self._send_json(504, {"error": {"message": "busy", "code": "request_timeout"}})
-                        return
-                    if len(inputs) == 2 and not state["disconnect_injected"]:
-                        state["disconnect_injected"] = True
-                        self.close_connection = True
-                        return
-
-                results = []
-                for idx, data_url in enumerate(inputs):
-                    b64 = data_url.split(",", 1)[1]
-                    raw = base64.b64decode(b64)
+                inputs = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+                numbers: list[int | None] = []
+                sizes = []
+                for url in inputs:
+                    head, _, data = url.partition(",")
                     try:
-                        with PIL.Image.open(io.BytesIO(raw)) as im:
-                            rgb = im.convert("RGB")
-                            w, h = rgb.size
-                            fmt = (im.format or "PNG").upper()
-                            mean = np.asarray(rgb, dtype=np.float32).mean(axis=(0, 1))
-                    except Exception:
-                        self._send_json(400, {"error": {"message": "bad image", "code": "invalid_image"}})
-                        return
-                    # Map dominant RGB color to distinct verifiable tags
-                    if mean[0] > 180 and mean[1] < 80 and mean[2] < 80:
-                        probs = _probs(**{"1girl": 0.95}, rating__g=0.9)
-                    elif mean[2] > 180 and mean[0] < 80 and mean[1] < 80:
-                        probs = _probs(**{"2boys": 0.95}, rating__g=0.9)
-                    elif mean[1] > 180 and mean[0] < 80 and mean[2] < 80:
-                        probs = _probs(smile=0.95, rating__g=0.9)
-                    else:
-                        probs = _probs(solo=0.95, rating__g=0.9)
-                    results.append(
-                        {
-                            "index": idx,
-                            "width": w,
-                            "height": h,
-                            "format": fmt,
-                            "probs_base64": base64.b64encode(probs.astype("<f4").tobytes()).decode("ascii"),
-                        }
-                    )
-                self._send_json(200, {"data": results})
+                        if "image/webp" in head:
+                            raise ValueError("no WebP decoder")
+                        with PIL.Image.open(io.BytesIO(base64.b64decode(data))) as im:
+                            numbers.append(im.convert("RGB").getpixel((0, 0))[0] // 8)
+                            sizes.append(im.size)
+                    except Exception:  # noqa: BLE001 - any undecodable input
+                        numbers.append(None)
+                with daemon.lock:
+                    dropped = [k for k in numbers if daemon.drop.get(k, 0) > 0]
+                    for k in dropped:
+                        daemon.drop[k] -= 1
+                    status = 504 if len(inputs) > 2 else 500 if daemon.fail & set(numbers) else 400 if None in numbers else 200
+                    daemon.requests.append((numbers, 0 if dropped else status))
+                if dropped:
+                    self.close_connection = True
+                    return
+                if status != 200:
+                    code = {504: "request_timeout", 500: "internal_error", 400: "invalid_request_error"}[status]
+                    self.answer(status, {"error": {"message": code, "code": code}})
+                    return
+                results = []
+                for index, (k, (width, height)) in enumerate(zip(numbers, sizes)):
+                    probs = np.zeros(len(daemon.TAGS), "<f4")
+                    probs[k] = 0.9
+                    probs[daemon.GENERAL + 4] = 0.8
+                    item = {"index": index, "width": width, "height": height, "format": "PNG"}
+                    results.append({**item, "probs_base64": base64.b64encode(probs.tobytes()).decode()})
+                self.answer(200, {"data": results[::-1]})  # any order is allowed: ``index`` names the input
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeTaggerHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                os.makedirs(os.path.join(tmp, "sub1"))
-                os.makedirs(os.path.join(tmp, "sub2"))
-                # Distinct colors across subdirs with identical basename + corrupt file + TIFF needing PIL fallback
-                PIL.Image.new("RGB", (64, 64), (240, 10, 10)).save(os.path.join(tmp, "sub1", "dup.png"))  # -> 1girl
-                PIL.Image.new("RGB", (64, 64), (10, 10, 240)).save(os.path.join(tmp, "sub2", "dup.png"))  # -> 2boys
-                PIL.Image.new("RGB", (64, 64), (10, 240, 10)).save(
-                    os.path.join(tmp, "sub1", "green.tiff"), format="TIFF"
-                )  # -> smile
-                PIL.Image.new("RGB", (64, 64), (200, 200, 200)).save(os.path.join(tmp, "sub2", "grey.png"))  # -> solo
-                with open(os.path.join(tmp, "sub1", "corrupt.jpg"), "wb") as f:
-                    f.write(b"\xff\xd8not-a-valid-jpeg")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
-                runner = CliRunner()
-                res = runner.invoke(
-                    cli,
-                    [
-                        "run",
-                        tmp,
-                        "-r",
-                        "--native-endpoint",
-                        f"http://127.0.0.1:{port}",
-                        "-b",
-                        "4",
-                        "--style",
-                        "anima",
-                        "--threshold",
-                        "0.5",
-                        "--no-artist",
-                    ],
-                    catch_exceptions=False,
-                )
-                self.assertEqual(res.exit_code, 0, res.output)
-                # Exact file-to-caption mapping preserved across same basenames, corrupt file, and TIFF fallback
-                self.assertIn("1girl", Path(tmp, "sub1", "dup.txt").read_text(encoding="utf-8"))
-                self.assertNotIn("2boys", Path(tmp, "sub1", "dup.txt").read_text(encoding="utf-8"))
-                self.assertIn("2boys", Path(tmp, "sub2", "dup.txt").read_text(encoding="utf-8"))
-                self.assertNotIn("1girl", Path(tmp, "sub2", "dup.txt").read_text(encoding="utf-8"))
-                self.assertIn("smile", Path(tmp, "sub1", "green.txt").read_text(encoding="utf-8"))
-                self.assertIn("solo", Path(tmp, "sub2", "grey.txt").read_text(encoding="utf-8"))
-                self.assertFalse(Path(tmp, "sub1", "corrupt.txt").exists())
-                # Adaptive cap learned after first 4->2 split: at most one batch of size 4 was ever attempted
-                self.assertEqual(sum(1 for n in state["batch_sizes"] if n > 2), 1, state["batch_sizes"])
-        finally:
-            server.shutdown()
-            server.server_close()
+    def __enter__(self) -> "_FakeTaggerDaemon":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def answered(self, start: int = 0) -> set[int]:
+        """The images that got scores in the requests from index ``start`` on."""
+        return {k for numbers, status in self.requests[start:] if status == 200 for k in numbers}
+
+    @staticmethod
+    def write_image(path: str, number: int, **save) -> None:
+        PIL.Image.new("RGB", (48, 32), (8 * number, 0, 0)).save(path, **save)
+
+
+class RemoteTaggerTests(unittest.TestCase):
+    def test_run_gives_each_file_its_own_caption_and_resumes_after_a_daemon_error(self):
+        files = {  # relative path -> image number; equal names in two folders, and formats that need the fallbacks
+            "a/x.png": 1,
+            "a/y.png": 2,
+            "a/z.webp": 3,  # the daemon rejects it: sent again alone, then decoded here and sent as a bitmap
+            "b/w.tiff": 4,  # never sent as TIFF: decoded here first
+            "b/x.png": 5,
+            "b/y.png": 6,
+            "b/z.png": 7,
+            "c/x.png": 8,
+            "c/y.png": 9,
+            "c/z.png": 10,
+        }
+        with tempfile.TemporaryDirectory() as tmp, _FakeTaggerDaemon() as daemon:
+            for name, number in files.items():
+                os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
+                daemon.write_image(os.path.join(tmp, name), number, **({"lossless": True} if name.endswith(".webp") else {}))
+            with open(os.path.join(tmp, "a", "bad.jpg"), "wb") as f:
+                f.write(b"\xff\xd8not-a-valid-jpeg")
+            run = ["run", tmp, "-r", "--native-endpoint", daemon.endpoint, "-b", "4", "--existing", "skip"]
+            runner = CliRunner()
+
+            def captioned() -> dict[str, list[str]]:
+                found = {}
+                for name in files:
+                    path = Path(tmp, name).with_suffix(".txt")
+                    if path.exists():
+                        found[name] = [e for e in path.read_text(encoding="utf-8").strip().split(", ") if e.startswith("img")]
+                return found
+
+            # the daemon fails on one image: the command stops with the error and the way to resume, not a traceback
+            daemon.fail = {9}
+            daemon.drop = {6: 2}
+            res = runner.invoke(cli, run)
+            self.assertEqual(res.exit_code, 1, res.output)
+            self.assertIsInstance(res.exception, SystemExit, res.output)
+            self.assertIn("--existing skip to resume", res.output)
+            first = captioned()
+            self.assertNotIn("c/y.png", first)
+            self.assertEqual(first, {name: [f"img{files[name]}"] for name in first})
+
+            # the second run tags what is left, and nothing twice
+            daemon.fail = set()
+            mark = len(daemon.requests)
+            res = runner.invoke(cli, run, catch_exceptions=False)
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(captioned(), {name: [f"img{number}"] for name, number in files.items()})
+            self.assertFalse(Path(tmp, "a", "bad.txt").exists())
+            self.assertEqual(daemon.answered(mark), {files[name] for name in files if name not in first})
+            # the checks above are about batches: some request held two images and was answered
+            self.assertTrue(any(status == 200 and len(numbers) == 2 for numbers, status in daemon.requests), daemon.requests)
+
+            # a daemon error for an image that was decoded here ends the run too: the image is not skipped as unreadable
+            os.remove(os.path.join(tmp, "a", "z.txt"))
+            daemon.fail = {files["a/z.webp"]}
+            res = runner.invoke(cli, run)
+            self.assertEqual(res.exit_code, 1, res.output)
+            self.assertFalse(Path(tmp, "a", "z.txt").exists())
+            daemon.fail = set()
+            self.assertEqual(runner.invoke(cli, run, catch_exceptions=False).exit_code, 0)
+            self.assertEqual(captioned()["a/z.webp"], ["img3"])
+
+    def test_update_stores_each_image_under_its_own_item_and_resumes_after_a_daemon_error(self):
+        with tempfile.TemporaryDirectory() as tmp, _FakeTaggerDaemon() as daemon:
+            tmp = os.path.realpath(tmp)
+            image_dir, project_dir = os.path.join(tmp, "img"), os.path.join(tmp, "project")
+            os.makedirs(image_dir)
+            numbers = {f"{n}.png": n for n in range(1, 8)}
+            for name, number in numbers.items():
+                daemon.write_image(os.path.join(image_dir, name), number)
+            project = Project(project_dir, create=True)
+            project.import_images([image_dir])
+            items = {row["path"]: item for item, row in project.items.items()}
+            project.close()
+            update = ["update", project_dir, "--native-endpoint", daemon.endpoint, "-b", "2"]
+            runner = CliRunner()
+
+            def stored() -> dict[bytes, list[int]]:
+                """item -> the general tags stored for it."""
+                with TagDB(os.path.join(project_dir, "tags.sqlite"), readonly=True) as db:
+                    rows = {item: [] for item in db.load_index()}
+                    for k in numbers.values():
+                        for item, _ in db.tag_scores(k):
+                            rows[item].append(k)
+                    return rows
+
+            daemon.fail = {6}
+            res = runner.invoke(cli, update)
+            self.assertEqual(res.exit_code, 1, res.output)
+            self.assertIsInstance(res.exception, SystemExit, res.output)
+            self.assertIn("run 'picurate tag update' again to resume", res.output)
+            first = stored()
+            self.assertNotIn(items["6.png"], first)
+
+            daemon.fail = set()
+            mark = len(daemon.requests)
+            res = runner.invoke(cli, update, catch_exceptions=False)
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(stored(), {items[name]: [number] for name, number in numbers.items()})
+            self.assertEqual(daemon.answered(mark), {number for name, number in numbers.items() if items[name] not in first})
 
 
 if __name__ == "__main__":

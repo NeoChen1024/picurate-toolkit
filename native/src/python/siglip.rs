@@ -1,11 +1,12 @@
 //! PyO3 bindings for `NativeSiglip2` and `SiglipFileStreamer`.
 
-use super::{apply_isa_arg, failure_to_py, load_numa_model_dirs, meta_to_py, to_py_err};
+use super::{failure_to_py, load_numa_model_dirs, lock_engine_isa_arg, meta_to_py, to_py_err};
 use crate::batch_io::{NativeSiglipFileStreamer, RecvPoll};
 use crate::error::Error;
 use crate::image::{
     BATCH_MAX_IMAGE_PIXELS, DEFAULT_SIGLIP_SEQ_LEN, RgbImage, decode_image, preprocess_siglip_image,
 };
+use crate::model_dir::native_dtype_name;
 use crate::ops::l2_normalize_rows;
 use crate::runtime::{WorkerGroup, build_worker_groups};
 use crate::siglip2::Siglip2TextModel;
@@ -106,7 +107,7 @@ impl NativeSiglip2 {
         if seq_len == 0 {
             return Err(PyValueError::new_err("seq_len must be positive"));
         }
-        let _ = apply_isa_arg(isa)?;
+        let _ = lock_engine_isa_arg(isa)?;
         // Interactive mmap callers (`ram=False`, e.g. `curate`) default to 1 worker group unless asked.
         let req_groups = if !ram && worker_groups == 0 {
             1
@@ -187,11 +188,18 @@ impl NativeSiglip2 {
         SIGLIP_DATABASE_MODEL_ID
     }
 
+    /// Precision token of the database binding; a W8A8 model names the ISA tier that is active now.
+    #[getter]
+    fn dtype_name(&self) -> String {
+        native_dtype_name(&self.precision_str, active_isa())
+    }
+
     #[getter]
     fn model_id(&self) -> String {
         format!(
-            "{SIGLIP_DATABASE_MODEL_ID}:native-{}@{}",
-            self.precision_str, self.seq_len
+            "{SIGLIP_DATABASE_MODEL_ID}:{}@{}",
+            self.dtype_name(),
+            self.seq_len
         )
     }
 

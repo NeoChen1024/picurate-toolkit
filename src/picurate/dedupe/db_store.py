@@ -165,13 +165,7 @@ class EmbeddingDB:
             self._bind(model_id, encoder_dtype=encoder_dtype, decode_policy=decode_policy)
             return
 
-        current_decode = self.decode_policy
-        if current_decode != decode_policy:
-            shown = current_decode if current_decode is not None else "legacy (pre-canonical RGB8)"
-            raise ModelMismatchError(
-                f"Database {self.path} was encoded with image decode policy '{shown}', "
-                f"but '{decode_policy}' is active. Pass --force-update to re-encode everything, or use a different database file."
-            )
+        self.check_decode_policy(decode_policy)
 
         if encoder_dtype is not None:
             current_enc_dtype = self.encoder_dtype
@@ -181,6 +175,17 @@ class EmbeddingDB:
                     f"Database {self.path} was encoded with precision '{shown_dt}' (model '{current_model}'), "
                     f"but '{encoder_dtype}' was requested. Pass --force-update to re-encode everything, or use a different database file."
                 )
+
+    def check_decode_policy(self, decode_policy: str = DECODE_POLICY_GREY128) -> None:
+        """Raise :class:`ModelMismatchError` when the stored rows were encoded under another decode policy. This is
+        the part of the binding a reader can check without an encoder."""
+        current_decode = self.decode_policy
+        if current_decode != decode_policy and len(self) > 0:
+            shown = current_decode if current_decode is not None else "legacy (pre-canonical RGB8)"
+            raise ModelMismatchError(
+                f"Database {self.path} was encoded with image decode policy '{shown}', "
+                f"but '{decode_policy}' is active. Pass --force-update to re-encode everything, or use a different database file."
+            )
 
     # -- rows ------------------------------------------------------------------------------------------------------
 
@@ -266,10 +271,12 @@ class EmbeddingDB:
 
 
 def load_database(db_path: str) -> tuple[list[ImageRecord], np.ndarray]:
-    """Load a database file, or an empty result if it does not exist yet."""
+    """Load a database file, or an empty result if it does not exist yet. A database of another schema version or
+    decode policy raises :class:`ModelMismatchError`: its rows must not be matched, with or without an update."""
     if not os.path.exists(db_path):
         return [], np.empty((0, 0), dtype=EMBEDDING_DTYPE)
     with EmbeddingDB(db_path) as db:
+        db.check_decode_policy()
         return db.load_all()
 
 

@@ -336,6 +336,8 @@ pub(super) struct SharedWorkQueue {
     inner: StdMutex<QueueInner>,
     pub(super) work_notify: Notify,
     pub(super) text_coal_notify: Notify,
+    /// Wakes the worker turns that watch whether every request of their batch is abandoned.
+    pub(super) abandon_notify: Notify,
 }
 
 impl SharedWorkQueue {
@@ -344,6 +346,7 @@ impl SharedWorkQueue {
             inner: StdMutex::new(QueueInner::default()),
             work_notify: Notify::new(),
             text_coal_notify: Notify::new(),
+            abandon_notify: Notify::new(),
         }
     }
 
@@ -410,14 +413,20 @@ impl SharedWorkQueue {
 
     /// Immediately evict abandoned or expired entries across all queues so timed-out (504) and
     /// disconnected (499) requests release their `QueueTicket` even while all worker groups are busy.
+    ///
+    /// A request calls this after it set its abandoned flag, so the call also wakes the worker
+    /// turns that compute a batch of several requests.
     pub(super) fn prune_dead(&self) {
-        let mut inner = self.inner.lock().expect("work queue lock");
-        for q in &mut inner.text {
-            prune_queue(q);
+        {
+            let mut inner = self.inner.lock().expect("work queue lock");
+            for q in &mut inner.text {
+                prune_queue(q);
+            }
+            for q in &mut inner.heavy {
+                prune_queue(q);
+            }
         }
-        for q in &mut inner.heavy {
-            prune_queue(q);
-        }
+        self.abandon_notify.notify_waiters();
     }
 
     pub(super) fn close(&self) {

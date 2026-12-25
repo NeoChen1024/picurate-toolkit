@@ -1,4 +1,4 @@
-"""Command line interface: ``picurate-dedupe <subcommand>``."""
+"""Command line interface: ``picurate dedupe <subcommand>``."""
 
 from __future__ import annotations
 
@@ -84,6 +84,12 @@ model_options = _options(
         help="Device to run the model and the matching on (default: cpu for native backends, otherwise cuda when available else cpu).",
     ),
     click.option(
+        "--dtype",
+        type=click.Choice(precision_choices, case_sensitive=False),
+        default=None,
+        help="Model precision for PyTorch encoding (default: fp16 on CUDA, fp32 otherwise).",
+    ),
+    click.option(
         "--compile",
         "compile_",
         is_flag=True,
@@ -100,7 +106,7 @@ model_options = _options(
         type=click.Path(exists=True, file_okay=False),
         default=None,
         help="Encode images in-process with picurate_native using a packed SigLIP2 model directory "
-        f"(overrides ${ENV_NATIVE_MODEL_DIR} and config). Binds embeddings.sqlite to :native-fp32 or :native-w8a8.",
+        f"(overrides ${ENV_NATIVE_MODEL_DIR} and config). Binds embeddings.sqlite to :native-fp32 or :native-w8a8+<isa>.",
     ),
     click.option(
         "--native-isa",
@@ -112,7 +118,7 @@ model_options = _options(
         "--native-endpoint",
         default=None,
         help="Encode images through a running 'picurate-cpu serve' daemon (http://host:port or unix:///path/to.sock; "
-        f"overrides ${ENV_NATIVE_ENDPOINT} and config). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8).",
+        f"overrides ${ENV_NATIVE_ENDPOINT} and config). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8+<isa>).",
     ),
 )
 
@@ -210,6 +216,7 @@ def dedupe(
     project_dir: str,
     model_id: str,
     device: str | None,
+    dtype: str | None,
     compile_: bool,
     seq_len: int | None,
     native_model_dir: str | None,
@@ -264,6 +271,7 @@ def dedupe(
         with open_encoder(
             model_id,
             device,
+            dtype,
             compile_=compile_,
             seq_len=seq_len,
             native_model_dir=native_model_dir,
@@ -310,7 +318,6 @@ def dedupe(
             policy,
             threshold,
             pixel,
-            preserved_absent=project.trashed,
             trashed_items=project.trashed,
         )
         counts = review.counts()
@@ -376,6 +383,7 @@ def dedupe_import(
     include_hidden: bool,
     model_id: str,
     device: str | None,
+    dtype: str | None,
     compile_: bool,
     seq_len: int | None,
     native_model_dir: str | None,
@@ -393,6 +401,8 @@ def dedupe_import(
 
     The project's images that are excluded (by a person or as duplicates) do not count. Duplicates within the import
     directory are not looked for. The project's embeddings are brought up to date first unless --skip-update.
+    --force-update also re-encodes the --import-db database. With --no-pixel-check, an image counts as already in the
+    project only while the project's file has the size and mtime it was encoded with.
     """
     device, batch_size, seq_len, native_model_dir, native_isa, native_endpoint = resolve_backend_args(
         project_dir,
@@ -413,6 +423,7 @@ def dedupe_import(
         include_hidden=include_hidden,
         model_id=model_id,
         device=device,
+        dtype=dtype,
         compile_=compile_,
         seq_len=seq_len,
         native_model_dir=native_model_dir,
@@ -448,6 +459,7 @@ def update_db(
     project_dir: str,
     model_id: str,
     device: str | None,
+    dtype: str | None,
     compile_: bool,
     seq_len: int | None,
     native_model_dir: str | None,
@@ -475,6 +487,7 @@ def update_db(
         with open_encoder(
             model_id,
             device,
+            dtype,
             compile_=compile_,
             seq_len=seq_len,
             native_model_dir=native_model_dir,
@@ -498,22 +511,16 @@ def update_db(
 
 @cli.command("encode-test")
 @model_options
-@click.option(
-    "--dtype",
-    type=click.Choice(precision_choices, case_sensitive=False),
-    default=None,
-    help="Model precision (default: fp16 on CUDA, fp32 otherwise).",
-)
 @click.argument("image_paths", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
 def encode_test(
     model_id: str,
     device: str | None,
+    dtype: str | None,
     compile_: bool,
     seq_len: int | None,
     native_model_dir: str | None,
     native_isa: str | None,
     native_endpoint: str | None,
-    dtype: str | None,
     image_paths: tuple[str, ...],
 ) -> None:
     """Encode a few images and print their pairwise distance matrix (for picking a threshold)."""
@@ -618,6 +625,7 @@ def calibrate_cmd(
     project_dir: str,
     model_id: str,
     device: str | None,
+    dtype: str | None,
     compile_: bool,
     seq_len: int | None,
     native_model_dir: str | None,
@@ -655,6 +663,7 @@ def calibrate_cmd(
     with open_encoder(
         model_id,
         device,
+        dtype,
         compile_=compile_,
         seq_len=seq_len,
         native_model_dir=native_model_dir,

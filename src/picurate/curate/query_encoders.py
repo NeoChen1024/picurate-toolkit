@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import PIL.Image
 
+from ..common.images import ALPHA_BG_GREY128, load_canonical_rgb
 from ..common.native_client import (
     ENV_NATIVE_ENDPOINT,
     ENV_NATIVE_MODEL_DIR,
@@ -14,11 +16,16 @@ from ..common.native_client import (
 from ..common.native_client import SIGLIP_IMAGE_TOWER as IMAGE_TOWER
 from ..common.native_client import NativeDaemonClient, base_tower_name, is_native_model_id
 from ..dedupe.db_store import ModelMismatchError
-from .jobs import load_image
 
 DEFAULT_THRESHOLDS = {"image": 0.90, "text": 0.12}
 SLIDER_RANGES = {"image": (0.5, 1.0), "text": (-0.05, 0.30), "tag": (0.0, 1.0)}
 MANUAL_REASON = "culling: picked by hand"
+
+
+def _load_example(path: str) -> PIL.Image.Image:
+    """An example image decoded like the images behind the stored embeddings: EXIF-oriented RGB, transparency on
+    grey, first frame. Taken from ``common.images`` so that this module loads no Qt."""
+    return load_canonical_rgb(path, background=ALPHA_BG_GREY128)
 
 
 @dataclass(eq=False)
@@ -125,7 +132,7 @@ class QueryEncoders:
     def encode_image(self, path: str) -> np.ndarray:
         if self.native_model_dir:
             engine = self._local_encoder(require_image=True)
-            rgb = load_image(path)
+            rgb = _load_example(path)
             return engine.encode_rgb_images([(rgb.width, rgb.height, rgb.tobytes())], normalize=False)[0]
         if self.native_endpoint:
             if self.image is None:
@@ -144,7 +151,7 @@ class QueryEncoders:
                     encoder.close()
                     raise ModelMismatchError(f"The native daemon serves {IMAGE_TOWER}, the database uses {self.model_id}")
                 self.image = encoder
-            return self.image.encode_pil_images([load_image(path)])[0]
+            return self.image.encode_pil_images([_load_example(path)])[0]
 
         if is_native_model_id(self.model_id):
             raise ModelMismatchError(
@@ -161,7 +168,7 @@ class QueryEncoders:
             if encoder.model_id != self.model_id:
                 raise ModelMismatchError(f"The encoder identifies as {encoder.model_id}, the database as {self.model_id}")
             self.image = encoder
-        return self.image.encode_pil_images([load_image(path)])[0]
+        return self.image.encode_pil_images([_load_example(path)])[0]
 
     def close(self) -> None:
         if self.image is not None:

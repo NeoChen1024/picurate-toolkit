@@ -209,7 +209,7 @@ pub(super) fn spawn_chunked_file_readers(
 /// - `shutdown()` cancels, drops the output receiver, and joins the coordinator thread without `&mut self`
 ///   (so Python can release the GIL via `py.detach(|| inner.shutdown())`).
 /// - `finish_eof()` verifies after channel EOF that the background pipeline finished cleanly rather
-///   than dying from an unexpected panic (`IO-15`).
+///   than dying from an unexpected panic.
 pub enum RecvPoll<T> {
     Item(std::result::Result<T, Error>),
     Timeout,
@@ -309,6 +309,24 @@ impl<T> Drop for PipelineState<T> {
     }
 }
 
+/// Join every helper thread of a pipeline and set `completed` only if none of them panicked.
+///
+/// `completed` is the only signal that tells `PipelineState::finish_eof` a closed output channel
+/// means "all files were handled". A helper that dies leaves files unreported, so the flag must
+/// stay clear and the consumer gets an error instead of a clean end of stream.
+fn join_helpers_and_mark_completed(
+    handles: impl IntoIterator<Item = JoinHandle<()>>,
+    completed: &AtomicBool,
+) {
+    let mut all_ok = true;
+    for handle in handles {
+        all_ok &= handle.join().is_ok();
+    }
+    if all_ok {
+        completed.store(true, Ordering::Release);
+    }
+}
+
 /// Shared coordinator for background decode-and-preprocess batch prefetchers.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_prefetch_pipeline<Item, Batch, FPre, FWrap>(
@@ -400,15 +418,7 @@ where
         if !cancel_worker.load(Ordering::Relaxed) && (!items.is_empty() || !failures.is_empty()) {
             let _ = tx.send(wrap_batch(metas, items, failures));
         }
-        let mut all_ok = true;
-        for h in io_handles {
-            if h.join().is_err() {
-                all_ok = false;
-            }
-        }
-        if all_ok {
-            completed_worker.store(true, Ordering::Release);
-        }
+        join_helpers_and_mark_completed(io_handles, &completed_worker);
     });
 
     Ok(PipelineState::new(rx, cancel, completed, worker))
@@ -532,7 +542,7 @@ where
         }
         // Drop coordinator references to `pre_rx` and `out_tx` immediately so that as soon as
         // all compute threads exit (on completion or cancellation), `pre_tx.send` unblocks with
-        // `SendError` instead of deadlocking (`IO-04`).
+        // `SendError` instead of deadlocking.
         drop(pre_rx);
         drop(out_tx);
 
@@ -589,20 +599,10 @@ where
         }
         drop(pre_tx);
 
-        let mut all_ok = true;
-        for h in compute_handles {
-            if h.join().is_err() {
-                all_ok = false;
-            }
-        }
-        for h in io_handles {
-            if h.join().is_err() {
-                all_ok = false;
-            }
-        }
-        if all_ok {
-            completed_worker.store(true, Ordering::Release);
-        }
+        join_helpers_and_mark_completed(
+            compute_handles.into_iter().chain(io_handles),
+            &completed_worker,
+        );
     });
 
     Ok(PipelineState::new(out_rx, cancel, completed, worker))

@@ -297,6 +297,36 @@ struct TextLayerSpans {
     layer_scalar: f32,
 }
 
+/// Row-major `[batch, seq_len]` token layout that the trace tensors of a masked batch keep.
+struct TraceLayout<'a> {
+    batch: usize,
+    seq_len: usize,
+    /// `[batch, seq_len]` index of each token of the forward pass.
+    slots: &'a [usize],
+}
+
+impl TraceLayout<'_> {
+    /// Pass a per-token tensor `[tokens, tail..]` to `trace` as `[batch, seq_len, tail..]`.
+    /// A masked token has no value in the forward pass, so its entries are zero.
+    fn emit<F>(&self, trace: &mut F, name: &str, values: &[f32], tail: &[usize]) -> Result<()>
+    where
+        F: FnMut(&str, &[f32], &[usize]) -> Result<()>,
+    {
+        let mut shape = vec![self.batch, self.seq_len];
+        shape.extend_from_slice(tail);
+        if self.slots.len() == self.batch * self.seq_len {
+            return trace(name, values, &shape);
+        }
+        let width: usize = tail.iter().product();
+        let mut padded = vec![0.0f32; self.batch * self.seq_len * width];
+        for (token, &slot) in self.slots.iter().enumerate() {
+            padded[slot * width..(slot + 1) * width]
+                .copy_from_slice(&values[token * width..(token + 1) * width]);
+        }
+        trace(name, &padded, &shape)
+    }
+}
+
 /// Pre-validated EmbeddingGemma 2 text backbone sharing its backing [`ModelDir`].
 #[derive(Clone)]
 pub struct EmbeddingGemma2TextModel {
@@ -539,6 +569,14 @@ impl EmbeddingGemma2TextModel {
         )
     }
 
+    /// Encode `[batch, seq_len]` token rows that carry a `0/1` attention mask.
+    ///
+    /// The method removes the masked tokens and runs the forward pass of
+    /// [`Self::encode_packed_with_multimodal`]. The result of a row depends only on its unmasked
+    /// tokens and on their row offsets, which are the token positions. A right-padded row
+    /// therefore gets the result that the same row gets in a packed batch. Image and audio
+    /// features belong to the unmasked placeholder tokens, in row order. Trace tensors keep the
+    /// `[batch, seq_len, ..]` layout and are zero at the masked tokens.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_ids_with_multimodal_and_trace<F>(
         &self,
@@ -570,19 +608,38 @@ impl EmbeddingGemma2TextModel {
                 self.config.max_length
             )));
         }
-        let mut positions = Vec::with_capacity(batch * seq_len);
-        for _ in 0..batch {
-            positions.extend(0..seq_len);
+        if attention_mask.iter().any(|&v| v > 1) {
+            return Err(Error::new("attention_mask must contain 0/1 values"));
         }
-        let ranges: Vec<(usize, usize)> = (0..batch)
-            .map(|b| (b * seq_len, (b + 1) * seq_len))
-            .collect();
+        let mut packed_ids = Vec::with_capacity(token_ids.len());
+        let mut positions = Vec::with_capacity(token_ids.len());
+        let mut slots = Vec::with_capacity(token_ids.len());
+        let mut ranges = Vec::with_capacity(batch);
+        for row in 0..batch {
+            let start = packed_ids.len();
+            for offset in 0..seq_len {
+                let slot = row * seq_len + offset;
+                if attention_mask[slot] != 0 {
+                    packed_ids.push(token_ids[slot]);
+                    positions.push(offset);
+                    slots.push(slot);
+                }
+            }
+            if packed_ids.len() == start {
+                return Err(Error::new(format!("sequence {row} has no valid tokens")));
+            }
+            ranges.push((start, packed_ids.len()));
+        }
+        let layout = TraceLayout {
+            batch,
+            seq_len,
+            slots: &slots,
+        };
         self.forward_impl(
-            token_ids,
+            &packed_ids,
             &positions,
             &ranges,
-            Some(attention_mask),
-            Some((batch, seq_len)),
+            Some(&layout),
             image_embeddings,
             audio_embeddings,
             &mut trace,
@@ -647,21 +704,22 @@ impl EmbeddingGemma2TextModel {
             &positions,
             &ranges,
             None,
-            None,
             image_embeddings,
             audio_embeddings,
             &mut |_, _, _| Ok(()),
         )
     }
 
+    /// Run the text backbone over packed sequences: `sequence_ranges` splits `token_ids` into
+    /// consecutive non-empty sequences, and `positions` holds the RoPE position of each token,
+    /// ascending in each sequence. Both public entry points end here, so they share one arithmetic.
     #[allow(clippy::too_many_arguments)]
     fn forward_impl<F>(
         &self,
         token_ids: &[u32],
         positions: &[usize],
         sequence_ranges: &[(usize, usize)],
-        key_valid: Option<&[u8]>,
-        trace_layout: Option<(usize, usize)>,
+        trace_layout: Option<&TraceLayout>,
         image_embeddings: Option<&[f32]>,
         audio_embeddings: Option<&[f32]>,
         trace: &mut F,
@@ -677,18 +735,7 @@ impl EmbeddingGemma2TextModel {
                 "packed batch is empty or positions length mismatches tokens",
             ));
         }
-        if let Some(mask) = key_valid {
-            if mask.len() != total || mask.iter().any(|&v| v > 1) {
-                return Err(Error::new(
-                    "attention_mask must match token count and contain 0/1 values",
-                ));
-            }
-        }
-        let max_seq_len = sequence_ranges
-            .iter()
-            .map(|&(s, e)| e - s)
-            .max()
-            .unwrap_or(0);
+        let rope_positions = positions.iter().max().map_or(0, |&last| last + 1);
 
         let hidden = cfg.hidden_size;
         let num_layers = cfg.num_hidden_layers;
@@ -726,8 +773,8 @@ impl EmbeddingGemma2TextModel {
                 dst[d] = src[d] * embed_scale;
             }
         }
-        if let Some((tb, ts)) = trace_layout {
-            trace("text_embeddings_scaled", &x, &[tb, ts, hidden])?;
+        if let Some(layout) = trace_layout {
+            layout.emit(trace, "text_embeddings_scaled", &x, &[hidden])?;
         }
         match image_embeddings {
             Some(features) => {
@@ -797,20 +844,22 @@ impl EmbeddingGemma2TextModel {
             Some(self.dir.f32_slice(self.ple_projection_norm_weight)),
             eps,
         );
-        if let Some((tb, ts)) = trace_layout {
-            trace("text_ple", &ple, &[tb, ts, num_layers, per])?;
+        if let Some(layout) = trace_layout {
+            layout.emit(trace, "text_ple", &ple, &[num_layers, per])?;
         }
 
         let sliding_rope = self
             .layers
             .iter()
             .find(|l| l.attention.kind == LayerKind::Sliding)
-            .map(|l| build_rope_table(max_seq_len, l.attention.head_dim, cfg.sliding_rope_theta));
+            .map(|l| {
+                build_rope_table(rope_positions, l.attention.head_dim, cfg.sliding_rope_theta)
+            });
         let full_rope = self
             .layers
             .iter()
             .find(|l| l.attention.kind == LayerKind::Full)
-            .map(|l| build_rope_table(max_seq_len, l.attention.head_dim, cfg.full_rope_theta));
+            .map(|l| build_rope_table(rope_positions, l.attention.head_dim, cfg.full_rope_theta));
 
         let max_q_dim = self
             .layers
@@ -891,7 +940,7 @@ impl EmbeddingGemma2TextModel {
                 &v[..total * kv_dim],
                 positions,
                 sequence_ranges,
-                key_valid,
+                None,
                 q_heads,
                 kv_heads,
                 head_dim,
@@ -962,11 +1011,12 @@ impl EmbeddingGemma2TextModel {
                 &mut x,
                 layer.layer_scalar,
             );
-            if let Some((tb, ts)) = trace_layout {
-                trace(
+            if let Some(layout) = trace_layout {
+                layout.emit(
+                    trace,
                     &format!("text_layer_{layer_index:02}"),
                     &x,
-                    &[tb, ts, hidden],
+                    &[hidden],
                 )?;
             }
         }
@@ -979,8 +1029,8 @@ impl EmbeddingGemma2TextModel {
             eps,
             &mut normed,
         );
-        if let Some((tb, ts)) = trace_layout {
-            trace("text_final_norm", &normed, &[tb, ts, hidden])?;
+        if let Some(layout) = trace_layout {
+            layout.emit(trace, "text_final_norm", &normed, &[hidden])?;
         }
         let mut projected = ScratchVec::zeroed(total * embedding_dim);
         linear(
@@ -992,33 +1042,23 @@ impl EmbeddingGemma2TextModel {
             None,
             &mut projected,
         );
-        if let Some((tb, ts)) = trace_layout {
-            trace("text_projected", &projected, &[tb, ts, embedding_dim])?;
-            trace("projected_tokens", &projected, &[tb, ts, embedding_dim])?;
+        if let Some(layout) = trace_layout {
+            layout.emit(trace, "text_projected", &projected, &[embedding_dim])?;
+            layout.emit(trace, "projected_tokens", &projected, &[embedding_dim])?;
         }
 
         let sequences = sequence_ranges.len();
         let mut pooled = vec![0.0f32; sequences * embedding_dim];
         for (seq_idx, &(start, end)) in sequence_ranges.iter().enumerate() {
-            let mut count = 0usize;
             let dst = &mut pooled[seq_idx * embedding_dim..(seq_idx + 1) * embedding_dim];
             for token_index in start..end {
-                if !key_valid.is_none_or(|m| m[token_index] != 0) {
-                    continue;
-                }
-                count += 1;
                 crate::ops::axpy_scaled(
                     dst,
                     &projected[token_index * embedding_dim..(token_index + 1) * embedding_dim],
                     1.0,
                 );
             }
-            if count == 0 {
-                return Err(Error::new(format!(
-                    "sequence {seq_idx} has no valid tokens"
-                )));
-            }
-            let inv = 1.0 / count as f32;
+            let inv = 1.0 / (end - start) as f32;
             for v in dst.iter_mut() {
                 *v *= inv;
             }

@@ -77,7 +77,8 @@ directory from a snapshot taken when it starts and swapped in at the end, so a c
 previous output intact (an interrupted swap is recovered when the project is next opened). Files in `output/` the
 editor did not write are kept, and an export that would overwrite one is refused. A source image whose size no longer
 matches its crop and fills fails the export ([sources](project.md#sources-and-identity)); excluded images are left
-out.
+out. If the project has a tag database that the tools refuse
+([score database](tagger.md#score-database-tagssqlite)), the export stops, because its captions would lack the tags.
 
 Moved or missing source images are covered under [sources](project.md#sources-and-identity).
 

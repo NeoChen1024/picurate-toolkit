@@ -106,8 +106,7 @@ def validate_backend_value(key: str, raw: Any) -> Any:
         if val < 1:
             raise ValueError(f"{key} must be >= 1, got {val}")
         return val
-    if key in ("siglip2_model_dir", "tagger_model_dir"):
-        return str(Path(str(raw).strip()).expanduser())
+    # Paths stay as the user wrote them ("~/models/tagger"); _resolve_backend expands them when they are used.
     return str(raw).strip()
 
 
@@ -282,6 +281,8 @@ def _resolve_backend(
     cfg_mode = str(cfg.get("mode") or "auto")
     cfg_endpoint = cfg.get("native_endpoint")
     cfg_model_dir = cfg.get(model_dir_key)
+    if cfg_model_dir:
+        cfg_model_dir = os.path.expanduser(cfg_model_dir)
 
     if cfg_mode == "pytorch":
         return ResolvedBackend("pytorch", None, None, eff_isa, eff_device, eff_batch, eff_seq_len)

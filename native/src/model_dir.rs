@@ -7,6 +7,7 @@
 
 use crate::error::{Error, Result};
 use crate::memory::HugeBuffer;
+use crate::simd::ActiveIsa;
 use memmap2::Mmap;
 use safetensors::Dtype;
 use safetensors::tensor::{Metadata, SafeTensors, TensorInfo};
@@ -36,6 +37,18 @@ pub enum LinearWeight<'a> {
     Fp32Packed(&'a [f32]),
     /// W8A8 INT8 panels in `[out_dim / 16, in_dim / 4, 16, 4]` layout.
     Int8Packed(Int8LinearWeight<'a>),
+}
+
+/// Precision token of a database binding: `native-fp32`, or `native-w8a8+<tier>` for a W8A8 model.
+///
+/// Rounding to INT8 turns last-bit FP32 differences between ISA tiers into whole quantization steps, so W8A8
+/// vectors of one input are only comparable inside one tier. FP32 vectors agree across tiers to rounding error.
+pub fn native_dtype_name(precision: &str, isa: ActiveIsa) -> String {
+    if precision == "w8a8" {
+        format!("native-w8a8+{}", isa.as_str())
+    } else {
+        format!("native-{precision}")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -383,6 +396,38 @@ impl ModelDir {
                 out_dim,
                 in_dim,
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_dtype_name;
+    use crate::simd::ActiveIsa;
+
+    #[test]
+    fn w8a8_binding_token_names_the_tier_and_fp32_does_not() {
+        assert_eq!(
+            native_dtype_name("fp32", ActiveIsa::Avx512Vnni),
+            "native-fp32"
+        );
+        assert_eq!(native_dtype_name("fp32", ActiveIsa::Avx2), "native-fp32");
+        let tiers = [
+            ActiveIsa::Avx2,
+            ActiveIsa::AvxVnni,
+            ActiveIsa::Avx512F,
+            ActiveIsa::Avx512Vnni,
+        ];
+        let tokens: Vec<String> = tiers
+            .iter()
+            .map(|t| native_dtype_name("w8a8", *t))
+            .collect();
+        assert_eq!(tokens[0], "native-w8a8+avx2");
+        assert_eq!(tokens[3], "native-w8a8+avx512_vnni");
+        for (i, a) in tokens.iter().enumerate() {
+            for b in &tokens[i + 1..] {
+                assert_ne!(a, b);
+            }
         }
     }
 }

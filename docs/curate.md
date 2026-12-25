@@ -58,7 +58,8 @@ Criteria (optional, any number, each with its own threshold and `NOT` invert tog
 * **Text query**: cosine similarity between SigLIP2's text embedding of the query (lowercased) and each image's
   stored embedding. Matching images score about 0.10-0.18 and the rest 0.02-0.06; the threshold starts at 0.12.
   Needs embeddings of the default model, `naflexvit_so400m_patch16_siglip.v2_webli` (including `:native-fp32` and
-  `:native-w8a8` databases built through [`picurate_native` or `picurate-cpu serve`](cpu-engine.md)). Backend defaults
+  `:native-w8a8+<isa>` databases built through [`picurate_native` or `picurate-cpu serve`](cpu-engine.md); a W8A8
+  database needs a query engine of the same ISA tier, see [dedupe.md](dedupe.md#options-worth-knowing)). Backend defaults
   come from `~/.config/picurate/config.toml` and `project.json` (editable in Settings or `picurate config`).
 * **Tag condition**: `tag`, `NOT tag`, or `tag >= probability`, from the tag scores in `tags.sqlite`. Without a
   probability, the tagger's F1-optimal category threshold is used.
@@ -99,7 +100,7 @@ again.
 
 ```
 meta      key, value                       schema_version, project_id, model_id, review_threshold, auto_threshold,
-                                           policy, pixel_check
+                                           policy, pixel_check, pixel_verdict_policy
 groups    id, key, n, min_distance, max_distance, status, note, updated_at, pixel, touched, discard, carried_from
                                            key = BLAKE3 of the sorted member IDs; pixel = same / different / NULL;
                                            touched = changed by the reviewer; discard = exclude every member;
@@ -108,6 +109,9 @@ members   group_id, item, source_id, path, keep, width, height, size, format, mt
 edges     group_id, item_a, item_b, distance, pixel, pixel_peak, pixel_mean
 history   id, group_id, at, keep_json, status, note, discard      append-only; undo pops a group's last row
 ```
+
+`pixel_verdict_policy` names the [decode policy](dedupe.md#how-it-works) of the stored pixel results. If another
+policy is active, the next run with the pixel check drops all of them and compares every pair again.
 
 `status` is `pending`, `decided`, `skipped` or `stale`. An item is excluded as a duplicate when a decided group does
 not keep it, provided the group keeps a member or is discarded. `picurate dedupe import` results are not reviewable;

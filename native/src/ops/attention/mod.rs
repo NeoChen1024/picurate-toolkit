@@ -21,7 +21,7 @@ pub(super) const QUERY_BLOCK: usize = 32;
 pub(super) const KEY_BLOCK: usize = 32;
 
 /// Choose a deterministic `Split-KV` factor for one item's `(head, q_block)` job from its own
-/// `per_item_base_jobs` and `k_blocks` (`32`-key blocks), independent of thread count and batch shape (`RC-02`).
+/// `per_item_base_jobs` and `k_blocks` (`32`-key blocks), independent of thread count and batch shape.
 #[inline]
 pub fn deterministic_kv_splits(per_item_base_jobs: usize, k_blocks: usize) -> usize {
     if per_item_base_jobs >= 64 || k_blocks < 4 {

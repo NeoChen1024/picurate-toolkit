@@ -2,21 +2,75 @@
 //! straight and associated-alpha compositing, and lenient-CRC PNG fallback.
 
 use super::headers::{
-    TiffHeaderInfo, extract_exif_orientation, inspect_jpeg_header, inspect_png_chunks,
-    inspect_tiff_ifd0,
+    GifFirstFrame, TiffHeaderInfo, extract_exif_orientation, inspect_bmp_header,
+    inspect_gif_first_frame, inspect_jpeg_header, inspect_png_chunks, inspect_png_ihdr,
+    inspect_tiff_ifd0, peek_image_decode_info,
 };
 use super::{AlphaPolicy, DecodedRgbImage, RgbImage, panic_payload_message};
 use crate::error::{Error, Result};
-use image::{ColorType, DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
+
+/// Most bytes that one byte of a deflate stream can produce: a 258-byte match costs two bits.
+const DEFLATE_MAX_EXPANSION: usize = 1032;
+/// Most bytes that one byte of an LZW stream can produce: a 12-bit code stands for fewer than
+/// 4096 bytes.
+const LZW_MAX_EXPANSION: usize = 2731;
+/// Most bytes that one byte of a PackBits stream can produce: a two-byte run holds 128 bytes.
+const PACKBITS_MAX_EXPANSION: usize = 64;
+/// Pixels that a JPEG stream is allowed to claim for each byte, plus a fixed allowance.
+const JPEG_MAX_PIXELS_PER_BYTE: usize = 2048;
+const JPEG_PIXEL_ALLOWANCE: usize = 4 * 1024 * 1024;
+
+/// A buffer whose size comes from header fields. A refused allocation is an error for this
+/// file, not a process abort.
+fn try_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
+    let mut buf = try_with_capacity(len)?;
+    buf.resize(len, T::default());
+    Ok(buf)
+}
+
+fn try_with_capacity<T>(len: usize) -> Result<Vec<T>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        Error::too_large(format!(
+            "cannot allocate {} bytes for the decoded image",
+            len.saturating_mul(size_of::<T>())
+        ))
+    })?;
+    Ok(buf)
+}
+
+/// Ask the allocator once for the estimated transient memory of this decode, and give it back.
+///
+/// The decoder crates allocate their own buffers and abort the process if an allocation is
+/// refused. If the host cannot provide the estimate (an address-space limit, strict overcommit),
+/// this request fails first, and the file gets an error instead. The request only reserves
+/// address space: nothing writes to the pages, so it costs no memory.
+///
+/// This lowers the risk and is not a guarantee. The estimate can be too low, another thread can
+/// take the memory between this request and the decode, and one large block is not the same as
+/// the several blocks that the decoder asks for.
+fn probe_decode_memory(bytes: &[u8], policy: AlphaPolicy) -> Result<()> {
+    // A header that the estimate cannot read gets its error from the decoder.
+    let Ok((width, height, bytes_per_pixel)) = peek_image_decode_info(bytes, policy) else {
+        return Ok(());
+    };
+    let estimate = width.saturating_mul(height).saturating_mul(bytes_per_pixel);
+    Vec::<u8>::new().try_reserve_exact(estimate).map_err(|_| {
+        Error::too_large(format!(
+            "cannot allocate the estimated {estimate} bytes to decode this {width}x{height} image"
+        ))
+    })
+}
 
 fn apply_exif_orientation_rgb(
     width: usize,
     height: usize,
     mut rgb: Vec<u8>,
     orientation: u8,
-) -> (usize, usize, Vec<u8>) {
-    match orientation {
+) -> Result<(usize, usize, Vec<u8>)> {
+    Ok(match orientation {
         2 => {
             let row_bytes = width * 3;
             for row in rgb.chunks_exact_mut(row_bytes) {
@@ -53,7 +107,7 @@ fn apply_exif_orientation_rgb(
         }
         5 => {
             let (out_w, out_h) = (height, width);
-            let mut out = vec![0u8; rgb.len()];
+            let mut out = try_zeroed::<u8>(rgb.len())?;
             for oy in 0..out_h {
                 for ox in 0..out_w {
                     let src_idx = (ox * width + oy) * 3;
@@ -65,7 +119,7 @@ fn apply_exif_orientation_rgb(
         }
         6 => {
             let (out_w, out_h) = (height, width);
-            let mut out = vec![0u8; rgb.len()];
+            let mut out = try_zeroed::<u8>(rgb.len())?;
             for oy in 0..out_h {
                 for ox in 0..out_w {
                     let src_idx = ((height - 1 - ox) * width + oy) * 3;
@@ -77,7 +131,7 @@ fn apply_exif_orientation_rgb(
         }
         7 => {
             let (out_w, out_h) = (height, width);
-            let mut out = vec![0u8; rgb.len()];
+            let mut out = try_zeroed::<u8>(rgb.len())?;
             for oy in 0..out_h {
                 let sx = width - 1 - oy;
                 for ox in 0..out_w {
@@ -90,7 +144,7 @@ fn apply_exif_orientation_rgb(
         }
         8 => {
             let (out_w, out_h) = (height, width);
-            let mut out = vec![0u8; rgb.len()];
+            let mut out = try_zeroed::<u8>(rgb.len())?;
             for oy in 0..out_h {
                 let sx = width - 1 - oy;
                 for ox in 0..out_w {
@@ -102,7 +156,7 @@ fn apply_exif_orientation_rgb(
             (out_w, out_h, out)
         }
         _ => (width, height, rgb),
-    }
+    })
 }
 
 fn pil_format_name(format: ImageFormat) -> Option<&'static str> {
@@ -193,20 +247,20 @@ fn dynamic_image_to_rgb(
     decoded: DynamicImage,
     policy: AlphaPolicy,
     associated_alpha: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let bg_opt = match policy {
         AlphaPolicy::Drop => None,
         AlphaPolicy::CompositeGrey128 => Some(128u8),
         AlphaPolicy::CompositeWhite255 => Some(255u8),
     };
-    match decoded {
+    Ok(match decoded {
         DynamicImage::ImageRgb8(img) => img.into_raw(),
         DynamicImage::ImageRgba8(img) => {
             rgba8_vec_into_rgb8(img.into_raw(), bg_opt, associated_alpha)
         }
         DynamicImage::ImageLuma8(img) => {
             let luma = img.into_raw();
-            let mut rgb = Vec::with_capacity(luma.len() * 3);
+            let mut rgb = try_with_capacity(luma.len() * 3)?;
             for g in luma {
                 rgb.extend_from_slice(&[g, g, g]);
             }
@@ -214,7 +268,7 @@ fn dynamic_image_to_rgb(
         }
         DynamicImage::ImageLumaA8(img) => {
             let la = img.into_raw();
-            let mut rgb = Vec::with_capacity((la.len() / 2) * 3);
+            let mut rgb = try_with_capacity((la.len() / 2) * 3)?;
             for px in la.chunks_exact(2) {
                 let g = match bg_opt {
                     None => px[0],
@@ -227,7 +281,7 @@ fn dynamic_image_to_rgb(
         }
         DynamicImage::ImageRgb16(img) => {
             let raw16 = img.into_raw();
-            let mut rgb = Vec::with_capacity(raw16.len());
+            let mut rgb = try_with_capacity(raw16.len())?;
             for v in raw16 {
                 rgb.push(u16_to_u8_channel(v));
             }
@@ -235,7 +289,7 @@ fn dynamic_image_to_rgb(
         }
         DynamicImage::ImageRgba16(img) => {
             let raw16 = img.into_raw();
-            let mut rgb = Vec::with_capacity((raw16.len() / 4) * 3);
+            let mut rgb = try_with_capacity((raw16.len() / 4) * 3)?;
             for px in raw16.chunks_exact(4) {
                 let r = u16_to_u8_channel(px[0]);
                 let g = u16_to_u8_channel(px[1]);
@@ -268,7 +322,7 @@ fn dynamic_image_to_rgb(
         }
         DynamicImage::ImageLuma16(img) => {
             let raw16 = img.into_raw();
-            let mut rgb = Vec::with_capacity(raw16.len() * 3);
+            let mut rgb = try_with_capacity(raw16.len() * 3)?;
             for v in raw16 {
                 let g = u16_to_u8_channel(v);
                 rgb.extend_from_slice(&[g, g, g]);
@@ -277,7 +331,7 @@ fn dynamic_image_to_rgb(
         }
         DynamicImage::ImageLumaA16(img) => {
             let raw16 = img.into_raw();
-            let mut rgb = Vec::with_capacity((raw16.len() / 2) * 3);
+            let mut rgb = try_with_capacity((raw16.len() / 2) * 3)?;
             for px in raw16.chunks_exact(2) {
                 let l = u16_to_u8_channel(px[0]);
                 let g = match bg_opt {
@@ -300,7 +354,7 @@ fn dynamic_image_to_rgb(
                 _ => other.into_rgb8().into_raw(),
             }
         }
-    }
+    })
 }
 
 /// Decode an encoded image (JPEG, PNG, WebP, GIF, BMP, TIFF, ICO) into EXIF-oriented RGB8 with
@@ -310,6 +364,10 @@ pub fn decode_image(bytes: &[u8], max_pixels: usize) -> Result<RgbImage> {
 }
 
 /// Decode an encoded image into RGB8 with an explicit [`AlphaPolicy`] and uppercase PIL format name.
+///
+/// Every caller decodes through this function. Both decoder paths behind it (`image` and the
+/// lenient PNG reader) check the header claims first and then call `probe_decode_memory`, so
+/// the result of a header check does not depend on the free memory of the host.
 pub fn decode_image_with_policy(
     bytes: &[u8],
     max_pixels: usize,
@@ -388,104 +446,44 @@ fn decode_image_standard(
         )));
     }
 
-    let max_lossless_expanded = bytes
-        .len()
-        .saturating_mul(1032 * 32)
-        .saturating_add(1024 * 1024);
-    let mut tiff_info = TiffHeaderInfo::default();
-    match format {
-        "PNG" => {
-            let min_out_bytes = pixels.saturating_mul(3);
-            if min_out_bytes > max_lossless_expanded {
-                return Err(Error::invalid_input(format!(
-                    "PNG header claims {width}x{height} ({min_out_bytes} bytes), exceeding compressed stream capacity"
-                )));
-            }
-        }
-        "TIFF" => {
-            tiff_info = inspect_tiff_ifd0(bytes, true).unwrap_or_default();
-            if tiff_info.compression == 1 {
-                let min_raw_bytes = pixels
-                    .saturating_mul(tiff_info.bits_per_sample.max(1))
-                    .saturating_mul(tiff_info.samples_per_pixel.max(1))
-                    / 8;
-                if bytes.len() < min_raw_bytes {
-                    return Err(Error::invalid_input(format!(
-                        "uncompressed TIFF claims {width}x{height} ({min_raw_bytes} bytes), but stream has {} bytes",
-                        bytes.len()
-                    )));
-                }
-            } else if pixels.saturating_mul(3) > max_lossless_expanded {
-                return Err(Error::invalid_input(format!(
-                    "TIFF header claims {width}x{height}, exceeding compressed stream capacity"
-                )));
-            }
-        }
-        "BMP" => {
-            let bmp_comp = if bytes.len() >= 34 {
-                u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]])
-            } else {
-                0
-            };
-            if bmp_comp == 0 && bytes.len() < pixels / 8 {
-                return Err(Error::invalid_input(format!(
-                    "uncompressed BMP claims {width}x{height}, exceeding {} stream bytes",
-                    bytes.len()
-                )));
-            }
-        }
-        "JPEG" => {
-            let j = inspect_jpeg_header(bytes);
-            if !j.has_sos || !j.has_eoi_after_sos {
-                return Err(Error::invalid_input(
-                    "truncated JPEG stream (missing SOS or EOI marker)",
-                ));
-            }
-            if pixels
-                > bytes
-                    .len()
-                    .saturating_mul(2048)
-                    .saturating_add(4 * 1024 * 1024)
-            {
-                return Err(Error::invalid_input(format!(
-                    "JPEG header claims {width}x{height} ({pixels} pixels) with insufficient entropy data ({} bytes)",
-                    bytes.len()
-                )));
-            }
-        }
-        _ => {}
-    }
+    let tiff_info = if format == "TIFF" {
+        inspect_tiff_ifd0(bytes, true).unwrap_or_default()
+    } else {
+        TiffHeaderInfo::default()
+    };
+    let gif_frame = if format == "GIF" {
+        inspect_gif_first_frame(bytes)
+    } else {
+        None
+    };
+    check_stream_capacity(format, bytes, width, height, &tiff_info, gif_frame.as_ref())?;
 
     let mut limits = Limits::default();
     limits.max_image_width = Some(raw_w);
     limits.max_image_height = Some(raw_h);
-    let alloc_per_px: u64 = match format {
-        "GIF" => 6,
+    limits.max_alloc = Some(match format {
+        // The RGBA canvas plus the RGBA buffer of a frame that does not span the screen width.
+        "GIF" => {
+            let frame_pixels = gif_frame.map_or(0, |f| f.frame_pixels());
+            (pixels as u64)
+                .saturating_add(frame_pixels as u64)
+                .saturating_mul(4)
+                .saturating_add(1024 * 1024)
+        }
         "TIFF" => {
             let src_bpp = (tiff_info.bits_per_sample.max(8).div_ceil(8)
                 * tiff_info.samples_per_pixel.max(3)) as u64;
-            src_bpp.saturating_mul(3).saturating_add(8).max(24)
+            (pixels as u64)
+                .saturating_mul(src_bpp.saturating_mul(3).saturating_add(8).max(24))
+                .saturating_add(16 * 1024 * 1024)
         }
-        _ => 24,
-    };
-    let alloc_slack: u64 = if format == "GIF" {
-        4 * 1024 * 1024
-    } else {
-        16 * 1024 * 1024
-    };
-    limits.max_alloc = Some(
-        (pixels as u64)
-            .saturating_mul(alloc_per_px)
-            .saturating_add(alloc_slack),
-    );
+        _ => (pixels as u64)
+            .saturating_mul(24)
+            .saturating_add(16 * 1024 * 1024),
+    });
 
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|error| Error::invalid_input(format!("detect image format: {error}")))?;
-    reader.limits(limits);
-    let decoded = reader
-        .decode()
-        .map_err(|error| Error::invalid_input(format!("decode image: {error}")))?;
+    probe_decode_memory(bytes, policy)?;
+    let decoded = decode_to_dynamic_image(bytes, limits)?;
     if decoded.width() as usize != width || decoded.height() as usize != height {
         return Err(Error::invalid_input(format!(
             "decoded frame dimensions {}x{} do not match header dimensions {width}x{height}",
@@ -499,12 +497,184 @@ fn decode_image_standard(
         extract_exif_orientation(bytes)
     };
     let assoc_alpha = format == "TIFF" && tiff_info.associated_alpha;
-    let rgb = dynamic_image_to_rgb(decoded, policy, assoc_alpha);
-    let (out_w, out_h, oriented_rgb) = apply_exif_orientation_rgb(width, height, rgb, orient);
+    let rgb = dynamic_image_to_rgb(decoded, policy, assoc_alpha)?;
+    let (out_w, out_h, oriented_rgb) = apply_exif_orientation_rgb(width, height, rgb, orient)?;
     Ok(DecodedRgbImage {
         image: RgbImage::new(out_w, out_h, oriented_rgb)?,
         format,
     })
+}
+
+/// Reject a PNG whose scanlines cannot come out of an `IDAT` stream of this length.
+fn check_png_stream_capacity(bytes: &[u8], width: usize, height: usize) -> Result<()> {
+    let Some(ihdr) = inspect_png_ihdr(bytes) else {
+        return Ok(());
+    };
+    let min_raw_bytes = ihdr.min_raw_bytes();
+    if min_raw_bytes > bytes.len().saturating_mul(DEFLATE_MAX_EXPANSION) {
+        return Err(Error::invalid_input(format!(
+            "PNG header claims {width}x{height} ({min_raw_bytes} bytes), exceeding compressed stream capacity"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a file whose header claims more pixel data than its stream can hold, before any
+/// buffer of the claimed size exists. Each rule is a property of the compression method, so a
+/// valid file passes whatever its content is. WebP, run-length BMP and the GIF logical screen
+/// have no such bound: a constant-colour image of any size fits in a few bytes.
+fn check_stream_capacity(
+    format: &str,
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    tiff_info: &TiffHeaderInfo,
+    gif_frame: Option<&GifFirstFrame>,
+) -> Result<()> {
+    let pixels = width.saturating_mul(height);
+    let stream_len = bytes.len();
+    match format {
+        "PNG" => check_png_stream_capacity(bytes, width, height)?,
+        "TIFF" => {
+            let min_raw_bytes = pixels
+                .saturating_mul(tiff_info.bits_per_sample.max(1))
+                .saturating_mul(tiff_info.samples_per_pixel.max(1))
+                / 8;
+            let max_expansion = match tiff_info.compression {
+                1 => {
+                    if stream_len < min_raw_bytes {
+                        return Err(Error::invalid_input(format!(
+                            "uncompressed TIFF claims {width}x{height} ({min_raw_bytes} bytes), but stream has {stream_len} bytes"
+                        )));
+                    }
+                    return Ok(());
+                }
+                // CCITT Group 4 codes a row that repeats the row above in one bit, so only the
+                // row count is bounded.
+                4 => {
+                    if height > stream_len.saturating_mul(8) {
+                        return Err(Error::invalid_input(format!(
+                            "TIFF header claims {height} Group 4 rows, exceeding compressed stream capacity"
+                        )));
+                    }
+                    return Ok(());
+                }
+                5 => LZW_MAX_EXPANSION,
+                7 => {
+                    return check_jpeg_pixel_capacity(stream_len, width, height);
+                }
+                8 | 0x80B2 => DEFLATE_MAX_EXPANSION,
+                0x8005 => PACKBITS_MAX_EXPANSION,
+                // The `tiff` crate is built with the methods above only (its `deflate`, `fax`,
+                // `jpeg` and `lzw` features), so it refuses every other method as well.
+                other => {
+                    return Err(Error::invalid_input(format!(
+                        "unsupported TIFF compression method {other}"
+                    )));
+                }
+            };
+            if min_raw_bytes > stream_len.saturating_mul(max_expansion) {
+                return Err(Error::invalid_input(format!(
+                    "TIFF header claims {width}x{height} ({min_raw_bytes} bytes), exceeding compressed stream capacity"
+                )));
+            }
+        }
+        "BMP" => {
+            // Uncompressed layouts only; a run-length stream can skip any number of pixels.
+            if let Some((bit_count, 0 | 3 | 6)) = inspect_bmp_header(bytes)
+                && stream_len < pixels.saturating_mul(bit_count) / 8
+            {
+                return Err(Error::invalid_input(format!(
+                    "uncompressed BMP claims {width}x{height}, exceeding {stream_len} stream bytes"
+                )));
+            }
+        }
+        "GIF" => {
+            // The frame holds one LZW-coded index per pixel. The logical screen around a
+            // smaller frame has no data, so the stream length does not bound it.
+            if let Some(frame) = gif_frame
+                && frame.frame_pixels() > stream_len.saturating_mul(LZW_MAX_EXPANSION)
+            {
+                return Err(Error::invalid_input(format!(
+                    "GIF frame claims {}x{}, exceeding compressed stream capacity",
+                    frame.width, frame.height
+                )));
+            }
+        }
+        "JPEG" => {
+            let j = inspect_jpeg_header(bytes);
+            if !j.has_sos || !j.has_eoi_after_sos {
+                return Err(Error::invalid_input(
+                    "truncated JPEG stream (missing SOS or EOI marker)",
+                ));
+            }
+            check_jpeg_pixel_capacity(stream_len, width, height)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_jpeg_pixel_capacity(stream_len: usize, width: usize, height: usize) -> Result<()> {
+    let pixels = width.saturating_mul(height);
+    if pixels
+        > stream_len
+            .saturating_mul(JPEG_MAX_PIXELS_PER_BYTE)
+            .saturating_add(JPEG_PIXEL_ALLOWANCE)
+    {
+        return Err(Error::invalid_input(format!(
+            "JPEG header claims {width}x{height} ({pixels} pixels) with insufficient entropy data ({stream_len} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+/// Decode with `image`, with the output buffer allocated here so that a refused allocation is an
+/// error. The output buffer counts against `limits.max_alloc` before the decoder gets the rest,
+/// as in `ImageReader::decode`.
+fn decode_to_dynamic_image(bytes: &[u8], limits: Limits) -> Result<DynamicImage> {
+    let decode_error = |error| Error::invalid_input(format!("decode image: {error}"));
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| Error::invalid_input(format!("detect image format: {error}")))?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(decode_error)?;
+    let (width, height) = decoder.dimensions();
+    let color = decoder.color_type();
+    let total_bytes = decoder.total_bytes();
+    let mut remaining = limits;
+    remaining.reserve(total_bytes).map_err(decode_error)?;
+    decoder.set_limits(remaining).map_err(decode_error)?;
+    let total_bytes = usize::try_from(total_bytes)
+        .map_err(|_| Error::too_large("decoded image size overflows"))?;
+
+    macro_rules! read_into {
+        ($sample:ty, $variant:ident) => {{
+            let mut buf = try_zeroed::<$sample>(total_bytes / size_of::<$sample>())?;
+            decoder
+                .read_image(bytemuck::cast_slice_mut(buf.as_mut_slice()))
+                .map_err(decode_error)?;
+            ImageBuffer::from_raw(width, height, buf).map(DynamicImage::$variant)
+        }};
+    }
+    let image = match color {
+        ColorType::L8 => read_into!(u8, ImageLuma8),
+        ColorType::La8 => read_into!(u8, ImageLumaA8),
+        ColorType::Rgb8 => read_into!(u8, ImageRgb8),
+        ColorType::Rgba8 => read_into!(u8, ImageRgba8),
+        ColorType::L16 => read_into!(u16, ImageLuma16),
+        ColorType::La16 => read_into!(u16, ImageLumaA16),
+        ColorType::Rgb16 => read_into!(u16, ImageRgb16),
+        ColorType::Rgba16 => read_into!(u16, ImageRgba16),
+        ColorType::Rgb32F => read_into!(f32, ImageRgb32F),
+        ColorType::Rgba32F => read_into!(f32, ImageRgba32F),
+        other => {
+            return Err(Error::invalid_input(format!(
+                "unsupported decoded color type {other:?}"
+            )));
+        }
+    };
+    image.ok_or_else(|| Error::invalid_input("decoded buffer does not match image dimensions"))
 }
 
 fn decode_png_lenient(
@@ -536,19 +706,9 @@ fn decode_png_lenient(
     let buf_len = reader
         .output_buffer_size()
         .ok_or_else(|| Error::too_large("PNG output buffer size overflow"))?;
-    let max_deflate_expanded = bytes
-        .len()
-        .saturating_mul(1032 * 32)
-        .saturating_add(1024 * 1024);
-    if buf_len > max_deflate_expanded {
-        return Err(Error::invalid_input(format!(
-            "PNG header claims {width}x{height} ({buf_len} bytes), exceeding compressed stream capacity"
-        )));
-    }
-    let mut raw = Vec::new();
-    raw.try_reserve_exact(buf_len)
-        .map_err(|_| Error::too_large(format!("cannot allocate {buf_len} bytes for PNG frame")))?;
-    raw.resize(buf_len, 0);
+    check_png_stream_capacity(bytes, width, height)?;
+    probe_decode_memory(bytes, policy)?;
+    let mut raw = try_zeroed::<u8>(buf_len)?;
     let info = reader
         .next_frame(&mut raw)
         .map_err(|error| Error::invalid_input(format!("decode PNG frame: {error}")))?;
@@ -566,7 +726,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::Rgb, true) => {
             let frame = &raw[..frame_len];
-            let mut out = Vec::with_capacity(pixels * 3);
+            let mut out = try_with_capacity(pixels * 3)?;
             for b in frame.chunks_exact(2).take(pixels * 3) {
                 out.push(u16_to_u8_channel(u16::from_be_bytes([b[0], b[1]])));
             }
@@ -578,7 +738,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::Rgba, true) => {
             let frame = &raw[..frame_len];
-            let mut out = Vec::with_capacity(pixels * 3);
+            let mut out = try_with_capacity(pixels * 3)?;
             for px in frame.chunks_exact(8).take(pixels) {
                 let r = u16_to_u8_channel(u16::from_be_bytes([px[0], px[1]]));
                 let g = u16_to_u8_channel(u16::from_be_bytes([px[2], px[3]]));
@@ -605,7 +765,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::Grayscale, false) => {
             let frame = &raw[..frame_len];
-            let mut out = Vec::with_capacity(pixels * 3);
+            let mut out = try_with_capacity(pixels * 3)?;
             for &g in frame.iter().take(pixels) {
                 out.extend_from_slice(&[g, g, g]);
             }
@@ -613,7 +773,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::Grayscale, true) => {
             let frame = &raw[..frame_len];
-            let mut out = Vec::with_capacity(pixels * 3);
+            let mut out = try_with_capacity(pixels * 3)?;
             for b in frame.chunks_exact(2).take(pixels) {
                 let g = u16_to_u8_channel(u16::from_be_bytes([b[0], b[1]]));
                 out.extend_from_slice(&[g, g, g]);
@@ -622,7 +782,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::GrayscaleAlpha, false) => {
             let frame = &raw[..frame_len];
-            let mut out = Vec::with_capacity(pixels * 3);
+            let mut out = try_with_capacity(pixels * 3)?;
             for px in frame.chunks_exact(2).take(pixels) {
                 let g = match bg_opt {
                     None => px[0],
@@ -634,7 +794,7 @@ fn decode_png_lenient(
         }
         (png::ColorType::GrayscaleAlpha, true) => {
             let frame = &raw[..frame_len];
-            let mut out = Vec::with_capacity(pixels * 3);
+            let mut out = try_with_capacity(pixels * 3)?;
             for px in frame.chunks_exact(4).take(pixels) {
                 let l = u16_to_u8_channel(u16::from_be_bytes([px[0], px[1]]));
                 let g = match bg_opt {
@@ -652,7 +812,7 @@ fn decode_png_lenient(
             return Err(Error::invalid_input("PNG EXPAND left indexed color"));
         }
     };
-    let (out_w, out_h, oriented_rgb) = apply_exif_orientation_rgb(width, height, rgb, orient);
+    let (out_w, out_h, oriented_rgb) = apply_exif_orientation_rgb(width, height, rgb, orient)?;
     Ok(DecodedRgbImage {
         image: RgbImage::new(out_w, out_h, oriented_rgb)?,
         format: "PNG",

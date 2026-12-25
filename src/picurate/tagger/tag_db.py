@@ -15,12 +15,13 @@ Layout:
 * ``sidecars``: the BLAKE3 of the caption ``export`` last wrote next to each image, so the next export knows the file
   is its own and may replace it.
 
-The caption options (``picurate-tag configure``) are kept in ``meta`` as ``caption_options``; they are not part of the
+The caption options (``picurate tag configure``) are kept in ``meta`` as ``caption_options``; they are not part of the
 binding and survive a rebind. The project reads the database (:mod:`picurate.project.captions`) without writing it.
 
 Each batch is written in one transaction (image rows and their scores together), so an interrupted update leaves only
 complete images behind and the next update, comparing mtimes, carries on where it stopped. A file of another schema
-version is refused; ``--force-update`` rebuilds it.
+version, or with scores of another image decode policy, is refused on every open; ``picurate tag update
+--force-update`` rebuilds it.
 """
 
 from __future__ import annotations
@@ -79,6 +80,9 @@ CREATE TABLE IF NOT EXISTS sidecars (
 # Keys that must match for scores to be comparable.
 _BINDING_KEYS = ("schema_version", "model_id", "dtype", "score_floor", "decode_policy")
 CAPTION_OPTIONS = "caption_options"
+# The one remedy for a database this version cannot use. Every command that opens the database shows it, so it names
+# the command, not an option of the command that happens to run.
+_REBUILD_HINT = "Run 'picurate tag update --force-update' on the project to re-tag everything."
 
 
 class TagDBMismatchError(RuntimeError):
@@ -104,26 +108,16 @@ class Binding:
 
 class TagDB:
     def __init__(self, path: str, *, create: bool = True, rebuild: bool = False, readonly: bool = False):
-        """Open ``path`` (created unless ``create`` or ``readonly``). A file of another schema version raises
-        :class:`TagDBMismatchError`, or with ``rebuild`` is emptied (the caption options are kept)."""
+        """Open ``path`` (created unless ``create`` is false or ``readonly``). A file whose scores this version of the
+        tool cannot use (another schema version or image decode policy) raises :class:`TagDBMismatchError`, read-only
+        or not. ``rebuild`` opens it for ``--force-update`` instead: another schema version is emptied here, and
+        :meth:`bind` drops the scores of another decode policy. The caption options are kept in both cases."""
         if (readonly or not create) and not os.path.exists(path):
             raise FileNotFoundError(f"Tag database {path} does not exist")
         self.path = path
         if readonly:
             self.conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
-            version = self.get_meta("schema_version")
-            if version not in (None, SCHEMA_VERSION):
-                self.conn.close()
-                raise TagDBMismatchError(f"Tag database {path} uses schema version {version}, not {SCHEMA_VERSION}")
-            if self.get_meta("model_id") is not None and self.get_meta("decode_policy") != DECODE_POLICY_WHITE255:
-                has_rows = self.conn.execute("SELECT 1 FROM images LIMIT 1").fetchone() is not None
-                if has_rows:
-                    pol = self.get_meta("decode_policy") or "legacy (pre-canonical RGB8)"
-                    self.conn.close()
-                    raise TagDBMismatchError(
-                        f"Tag database {path} was tagged with image decode policy {pol!r}, not {DECODE_POLICY_WHITE255!r}. "
-                        "Run 'picurate tag update --force-update' to re-tag."
-                    )
+            self._refuse_unusable()
             return
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.conn = sqlite3.connect(path)
@@ -131,19 +125,30 @@ class TagDB:
         self.conn.execute("PRAGMA synchronous = NORMAL")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(_META)
-        version = self.get_meta("schema_version")
-        if version not in (None, SCHEMA_VERSION):
-            if not rebuild:
-                self.conn.close()
-                raise TagDBMismatchError(
-                    f"Tag database {path} uses schema version {version}, but this version of the tool needs {SCHEMA_VERSION}. "
-                    "Pass --force-update to re-tag everything, or use a different database file."
-                )
+        if not rebuild:
+            self._refuse_unusable()
+        elif self.get_meta("schema_version") not in (None, SCHEMA_VERSION):
             for table in ("scores", "images", "tags", "sidecars"):
                 self.conn.execute(f"DROP TABLE IF EXISTS {table}")
             self.conn.execute("DELETE FROM meta WHERE key != ?", (CAPTION_OPTIONS,))
         self.conn.executescript(_SCHEMA)
         self.conn.commit()
+
+    def _refuse_unusable(self) -> None:
+        """Close and raise if the stored scores cannot be used by this version of the tool. This is the part of the
+        binding that is known without a model; :meth:`bind` compares the rest against the model that tags."""
+        why = None
+        version = self.get_meta("schema_version")
+        if version not in (None, SCHEMA_VERSION):
+            why = f"uses schema version {version}, but this version of the tool needs {SCHEMA_VERSION}"
+        elif self.get_meta("model_id") is not None and self.get_meta("decode_policy") != DECODE_POLICY_WHITE255:
+            # A bound database without image rows holds no scores of the other policy: nothing can be misread.
+            if self.conn.execute("SELECT 1 FROM images LIMIT 1").fetchone() is not None:
+                policy = self.get_meta("decode_policy") or "legacy (pre-canonical RGB8)"
+                why = f"was tagged with image decode policy {policy!r}, not {DECODE_POLICY_WHITE255!r}"
+        if why is not None:
+            self.conn.close()
+            raise TagDBMismatchError(f"Tag database {self.path} {why}. {_REBUILD_HINT}")
 
     def __enter__(self) -> TagDB:
         return self
@@ -182,9 +187,7 @@ class TagDB:
                 return
             if not reset_on_mismatch:
                 why = "; ".join(f"{k} is {have!r}, {want!r} requested" for k, (have, want) in diff.items())
-                raise TagDBMismatchError(
-                    f"Tag database {self.path}: {why}. Pass --force-update to re-tag everything, or use a different database file."
-                )
+                raise TagDBMismatchError(f"Tag database {self.path}: {why}. {_REBUILD_HINT}")
         with self.conn:
             self.conn.execute("DELETE FROM scores")
             self.conn.execute("DELETE FROM images")
@@ -197,7 +200,7 @@ class TagDB:
             self._set_meta({**wanted, "category_thresholds": json.dumps(vocab.thresholds)})
 
     def caption_options(self) -> dict | None:
-        """What ``picurate-tag configure`` recorded: ``{"options": CaptionOptions JSON, "combine": mode}``."""
+        """What ``picurate tag configure`` recorded: ``{"options": CaptionOptions JSON, "combine": mode}``."""
         value = self.get_meta(CAPTION_OPTIONS)
         return None if value is None else json.loads(value)
 
@@ -212,7 +215,7 @@ class TagDB:
         """The stored vocabulary in the checkpoint-config shape ``Vocabulary`` reads."""
         rows = self.conn.execute("SELECT id, name, category FROM tags ORDER BY id").fetchall()
         if not rows:
-            raise RuntimeError(f"Tag database {self.path} is empty; run 'picurate-tag update' first.")
+            raise RuntimeError(f"Tag database {self.path} is empty; run 'picurate tag update' first.")
         split: list[list] = []
         for i, (tag_id, _, cat) in enumerate(rows):
             if tag_id != i:

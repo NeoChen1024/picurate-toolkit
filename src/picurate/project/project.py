@@ -5,7 +5,7 @@ new, changed and vanished images. ``project.sqlite`` holds the items (one per im
 image) and the human decisions about them, stored per field: a current-state table, and a history in which every
 change belongs to an operation and records the value before and after it, so that one editing session or one batch
 decision can be rolled back as a unit, and old history can be pruned without breaking that. A field without a row has its default (for the caption: the derived one). Source images and their caption
-files are only ever read here (``picurate-tag export`` writes caption files when asked). The project keeps no content hash: an import only stats the files. Once the images are
+files are only ever read here (``picurate tag export`` writes caption files when asked). The project keeps no content hash: an import only stats the files. Once the images are
 encoded for deduplication, export and relink check them against the content hashes in ``embeddings.sqlite``.
 
 Other stages write only their own files in the project directory (``embeddings.sqlite``, ``review.sqlite``,
@@ -495,13 +495,24 @@ class Project:
             touches_trash = any(field == TRASHED for _, field, _, _ in changes)
             if touches_trash:
                 self.reconcile_trash()
+            retrash_guard: tuple[dict[bytes, dict], dict[bytes, tuple[float, bytes]], set[tuple[int, int]]] | None = None
+            if any(field == TRASHED and before is not None for _, field, before, _ in changes):
+                all_states = self.states(captions=False)
+                retrash_guard = (
+                    {st["item_id"]: st for st in all_states},
+                    self.content_hashes(),
+                    _trash.active_kept_inodes(self, all_states),
+                )
             self.db.execute("BEGIN")
             try:
                 new = self.begin_op("rollback", f"rollback of {op} ({row[0]}{': ' + row[1] if row[1] else ''})")
                 skipped = []
                 restored = 0
+                mounted: dict[bytes, bool] = {}
                 for item, field, before, value in changes:
-                    if self._stored(item, field) != value or (field == TRASHED and not self._can_untrash(item, before)):
+                    if self._stored(item, field) != value or (
+                        field == TRASHED and not self._can_untrash(item, before, mounted, retrash_guard)
+                    ):
                         skipped.append((item, field))
                     elif self._write(item, field, before, new):
                         restored += 1
@@ -513,14 +524,39 @@ class Project:
             moved = self.reconcile_trash() if touches_trash else 0
         return new, skipped, restored, moved
 
-    def _can_untrash(self, item: bytes, before: str | None) -> bool:
-        """Whether a rollback can set ``trashed`` back to ``before``."""
+    def _can_untrash(
+        self,
+        item: bytes,
+        before: str | None,
+        mounted: dict[bytes, bool],
+        retrash_guard: tuple[dict[bytes, dict], dict[bytes, tuple[float, bytes]], set[tuple[int, int]]] | None = None,
+    ) -> bool:
+        """Whether a rollback can set ``trashed`` back to ``before``. ``mounted`` caches the answer per source folder
+        for one rollback."""
         if item not in self.items:
             return False
         if before is not None:  # rolling back a rollback: into the trash again
-            return self.original_path(item).exists() or self.trash_path(item).exists()
+            if retrash_guard is None:
+                all_states = self.states(captions=False)
+                retrash_guard = (
+                    {st["item_id"]: st for st in all_states},
+                    self.content_hashes(),
+                    _trash.active_kept_inodes(self, all_states),
+                )
+            states_by_id, hashes, protected_inodes = retrash_guard
+            return _trash.can_retrash_on_rollback(
+                self,
+                item,
+                states_by_id.get(item),
+                hashes=hashes,
+                protected_inodes=protected_inodes,
+            )
         source_id = self.items[item]["source_id"]
-        return self._is_source_mounted(source_id) and self.trash_path(item).exists() and not self.original_path(item).exists()
+        return (
+            _trash.source_mounted(self, source_id, mounted)
+            and self.trash_path(item).exists()
+            and not self.original_path(item).exists()
+        )
 
     def remove_items(self, items: Iterable[bytes]) -> None:
         """Forget items with their decisions and history (the image no longer exists)."""

@@ -17,7 +17,8 @@ picurate tag run dataset --style sdxl -r --existing skip                       #
 Each caption file is written under a temporary name and renamed into place, so an interrupted run never leaves a
 half-written one; `--existing skip` carries on after an interruption. `run` refuses image extensions for
 `--caption-extension` (including multi-dot suffixes such as `.b.png`), and refuses runs where two images in the same
-folder share a caption stem (`a.png` and `a.jpg`) unless `-o` writes a single JSON or JSONL file.
+folder share a caption stem (`a.png` and `a.jpg`) unless `-o` writes a single JSON or JSONL file. If `run` cannot read
+or write a caption file, it logs a warning naming the file and the image, skips that image, and continues.
 
 ## Tagging a project
 
@@ -56,7 +57,9 @@ match `run`'s up to the order of near-tied tags (fp16 results depend slightly on
 `export` writes each included image's caption as a same-stem `.txt` next to it, for training on the source folders
 directly; `-o captions.json(l)` collects them in one file instead. An existing caption file is replaced only when it
 holds the caption imported from it or the one the last export wrote; one edited or created outside the project is
-skipped and listed unless `--force`. `-n` lists what would be written.
+skipped and listed unless `--force`. `-n` lists what would be written. If two included images in one folder share a
+caption stem (`a.png` and `a.jpg`), `export` writes no caption file and names the images. `-o` still writes one entry
+for each image.
 
 ## Caption styles
 
@@ -92,8 +95,11 @@ are EXIF-oriented, and transparency composites onto white `(255, 255, 255)`
 ([image decoding policy](cpu-engine.md#image-and-audio-preprocessing)). Every tag scoring at least `--score-floor` (default 0.05) is kept, plus all
 ratings: about 60 rows per image. `sidecars(item, digest)` holds the BLAKE3 of the caption file `export` last wrote
 for each image, and `meta` the options `configure` recorded. The database binds `model_id`, `dtype`, `score_floor`,
-`decode_policy` (`rgb8-exif-white255-v1`), and `schema_version`; a mismatch or missing binding is refused unless
-`update -f` rebuilds the database (keeping the caption options).
+`decode_policy` (`rgb8-exif-white255-v1`), and `schema_version`. `update` refuses a database that is bound to other
+values. A database with another `schema_version` is not usable. The same applies to a database that holds scores of
+another `decode_policy` or of none. `update`, `configure`, `export` and the export of the
+[dataset editor](dataset-editor.md#export) stop with an error on such a database. `picurate tag update --force-update`
+rebuilds the database and keeps the caption options.
 
 ## Model
 

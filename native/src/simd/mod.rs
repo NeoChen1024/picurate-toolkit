@@ -6,6 +6,7 @@ pub mod int8;
 use crate::error::{Error, Result};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// User-requested ISA policy.
@@ -81,6 +82,140 @@ impl ActiveIsa {
 
 static ACTIVE_ISA: AtomicU8 = AtomicU8::new(ActiveIsa::Unset as u8);
 static EXPLICIT_AVX512_REQUESTED: AtomicU8 = AtomicU8::new(0);
+static ISA_STATE: Mutex<IsaState> = Mutex::new(IsaState::new());
+
+#[derive(Debug, Clone, Copy)]
+struct CpuCaps {
+    avx2_fma: bool,
+    avx_vnni: bool,
+    avx512f: bool,
+    avx512_vnni: bool,
+}
+
+impl CpuCaps {
+    fn host() -> Self {
+        Self {
+            avx2_fma: cpu_has_avx2_fma(),
+            avx_vnni: cpu_has_avx_vnni(),
+            avx512f: cpu_has_avx512f(),
+            avx512_vnni: cpu_has_avx512_vnni(),
+        }
+    }
+}
+
+struct IsaState {
+    active: ActiveIsa,
+    explicit_avx512: bool,
+    locked: bool,
+}
+
+impl IsaState {
+    const fn new() -> Self {
+        Self {
+            active: ActiveIsa::Unset,
+            explicit_avx512: false,
+            locked: false,
+        }
+    }
+
+    fn detect_auto(caps: CpuCaps) -> Result<ActiveIsa> {
+        if caps.avx512_vnni {
+            Ok(ActiveIsa::Avx512Vnni)
+        } else if caps.avx512f {
+            Ok(ActiveIsa::Avx512F)
+        } else if caps.avx_vnni {
+            Ok(ActiveIsa::AvxVnni)
+        } else if caps.avx2_fma {
+            Ok(ActiveIsa::Avx2)
+        } else {
+            Err(Error::new(
+                "CPU does not support the minimum required x86-64 AVX2 + FMA instruction set",
+            ))
+        }
+    }
+
+    fn resolve(choice: IsaChoice, caps: CpuCaps) -> Result<(ActiveIsa, bool)> {
+        match choice {
+            IsaChoice::Auto => Ok((Self::detect_auto(caps)?, false)),
+            IsaChoice::Avx2 => {
+                if !caps.avx2_fma {
+                    return Err(Error::new("CPU does not support AVX2 + FMA"));
+                }
+                Ok((ActiveIsa::Avx2, false))
+            }
+            IsaChoice::AvxVnni => {
+                if !caps.avx_vnni {
+                    return Err(Error::new(
+                        "requested --isa avx-vnni, but this CPU does not support AVX-VNNI",
+                    ));
+                }
+                Ok((ActiveIsa::AvxVnni, false))
+            }
+            IsaChoice::Avx512 => {
+                if !caps.avx512f {
+                    return Err(Error::new(
+                        "requested --isa avx512, but this CPU does not support AVX512F",
+                    ));
+                }
+                let tier = if caps.avx512_vnni {
+                    ActiveIsa::Avx512Vnni
+                } else {
+                    ActiveIsa::Avx512F
+                };
+                Ok((tier, true))
+            }
+        }
+    }
+
+    fn apply(
+        &mut self,
+        choice: IsaChoice,
+        keep_if_auto: bool,
+        lock: bool,
+        caps: CpuCaps,
+    ) -> Result<ActiveIsa> {
+        if keep_if_auto && choice == IsaChoice::Auto {
+            if self.active == ActiveIsa::Unset {
+                let (resolved, _) = Self::resolve(IsaChoice::Auto, caps)?;
+                self.active = resolved;
+                self.explicit_avx512 = false;
+            }
+            if lock {
+                self.locked = true;
+            }
+            return Ok(self.active);
+        }
+
+        let (resolved, explicit_avx512) = Self::resolve(choice, caps)?;
+        if self.locked {
+            let current = if self.active == ActiveIsa::Unset {
+                let (auto, _) = Self::resolve(IsaChoice::Auto, caps)?;
+                self.active = auto;
+                auto
+            } else {
+                self.active
+            };
+            if resolved != current {
+                return Err(Error::invalid_input(format!(
+                    "cannot change active ISA from {} to {} after an engine has been created",
+                    current.as_str(),
+                    resolved.as_str()
+                )));
+            }
+            if explicit_avx512 {
+                self.explicit_avx512 = true;
+            }
+            return Ok(current);
+        }
+
+        self.active = resolved;
+        self.explicit_avx512 = explicit_avx512;
+        if lock {
+            self.locked = true;
+        }
+        Ok(resolved)
+    }
+}
 
 #[inline]
 pub fn cpu_has_avx2_fma() -> bool {
@@ -132,62 +267,37 @@ pub fn cpu_has_avx512_vnni() -> bool {
     }
 }
 
-fn detect_auto() -> Result<ActiveIsa> {
-    if cpu_has_avx512_vnni() {
-        Ok(ActiveIsa::Avx512Vnni)
-    } else if cpu_has_avx512f() {
-        Ok(ActiveIsa::Avx512F)
-    } else if cpu_has_avx_vnni() {
-        Ok(ActiveIsa::AvxVnni)
-    } else if cpu_has_avx2_fma() {
-        Ok(ActiveIsa::Avx2)
-    } else {
-        Err(Error::new(
-            "CPU does not support the minimum required x86-64 AVX2 + FMA instruction set",
-        ))
-    }
+fn publish_isa_state(state: &IsaState) {
+    EXPLICIT_AVX512_REQUESTED.store(u8::from(state.explicit_avx512), Ordering::Relaxed);
+    ACTIVE_ISA.store(state.active as u8, Ordering::Release);
 }
 
 /// Configure the process-wide ISA tier according to `choice`.
 ///
-/// Can be called repeatedly (for example to compare `--isa avx2`, `--isa avx-vnni`, and `--isa avx512` in tests).
+/// Can be called repeatedly before an engine locks the process-wide tier (for example in
+/// sequential `picurate-cpu bench` sweeps). Once [`lock_isa`] has locked the tier, requests that
+/// resolve to a different tier fail with [`crate::error::ErrorKind::InvalidInput`].
 pub fn init_isa(choice: IsaChoice) -> Result<ActiveIsa> {
-    let resolved = match choice {
-        IsaChoice::Auto => {
-            EXPLICIT_AVX512_REQUESTED.store(0, Ordering::Relaxed);
-            detect_auto()?
-        }
-        IsaChoice::Avx2 => {
-            if !cpu_has_avx2_fma() {
-                return Err(Error::new("CPU does not support AVX2 + FMA"));
-            }
-            EXPLICIT_AVX512_REQUESTED.store(0, Ordering::Relaxed);
-            ActiveIsa::Avx2
-        }
-        IsaChoice::AvxVnni => {
-            if !cpu_has_avx_vnni() {
-                return Err(Error::new(
-                    "requested --isa avx-vnni, but this CPU does not support AVX-VNNI",
-                ));
-            }
-            EXPLICIT_AVX512_REQUESTED.store(0, Ordering::Relaxed);
-            ActiveIsa::AvxVnni
-        }
-        IsaChoice::Avx512 => {
-            if !cpu_has_avx512f() {
-                return Err(Error::new(
-                    "requested --isa avx512, but this CPU does not support AVX512F",
-                ));
-            }
-            EXPLICIT_AVX512_REQUESTED.store(1, Ordering::Relaxed);
-            if cpu_has_avx512_vnni() {
-                ActiveIsa::Avx512Vnni
-            } else {
-                ActiveIsa::Avx512F
-            }
-        }
-    };
-    ACTIVE_ISA.store(resolved as u8, Ordering::Relaxed);
+    let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = state.apply(choice, false, false, CpuCaps::host())?;
+    publish_isa_state(&state);
+    Ok(resolved)
+}
+
+/// Configure the process-wide ISA tier if needed (`IsaChoice::Auto` keeps any tier already active)
+/// and lock it so subsequent calls cannot change the tier while engines exist in the process.
+pub fn lock_isa(choice: IsaChoice) -> Result<ActiveIsa> {
+    let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = state.apply(choice, true, true, CpuCaps::host())?;
+    publish_isa_state(&state);
+    Ok(resolved)
+}
+
+/// Configure the process-wide ISA tier without locking it, keeping the active tier on `Auto`.
+pub fn configure_isa_keep_auto(choice: IsaChoice) -> Result<ActiveIsa> {
+    let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let resolved = state.apply(choice, true, false, CpuCaps::host())?;
+    publish_isa_state(&state);
     Ok(resolved)
 }
 
@@ -207,14 +317,21 @@ pub fn validate_model_isa(is_int8: bool) -> Result<()> {
 
 #[inline]
 pub fn active_isa() -> ActiveIsa {
-    match ACTIVE_ISA.load(Ordering::Relaxed) {
+    #[cfg(test)]
+    if let Some(isa) = THREAD_ISA.get() {
+        return isa;
+    }
+    match ACTIVE_ISA.load(Ordering::Acquire) {
         1 => ActiveIsa::Avx2,
         2 => ActiveIsa::Avx512F,
         3 => ActiveIsa::Avx512Vnni,
         4 => ActiveIsa::AvxVnni,
         _ => {
-            let resolved = detect_auto().expect("AVX2 + FMA baseline CPU required");
-            ACTIVE_ISA.store(resolved as u8, Ordering::Relaxed);
+            let mut state = ISA_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let resolved = state
+                .apply(IsaChoice::Auto, true, false, CpuCaps::host())
+                .expect("AVX2 + FMA baseline CPU required");
+            publish_isa_state(&state);
             resolved
         }
     }
@@ -233,4 +350,101 @@ pub fn use_avx512_int8() -> bool {
 #[inline]
 pub fn use_avx_vnni_int8() -> bool {
     active_isa() == ActiveIsa::AvxVnni
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tier that kernel dispatch on this thread uses in place of the process-wide tier.
+    static THREAD_ISA: std::cell::Cell<Option<ActiveIsa>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` once for each tier that the host CPU supports, with kernel dispatch pinned to that tier.
+///
+/// The tests of this crate share one process and run on parallel threads, so a test must not
+/// change the process-wide tier. The pin is local to one thread. `f` runs on the only thread of
+/// its own worker group, so every kernel that `f` calls sees the pin.
+#[cfg(test)]
+pub(crate) fn for_each_host_isa(f: impl Fn(ActiveIsa) + Send + Sync) {
+    let mut tiers = vec![ActiveIsa::Avx2];
+    if cpu_has_avx_vnni() {
+        tiers.push(ActiveIsa::AvxVnni);
+    }
+    if cpu_has_avx512f() {
+        tiers.push(ActiveIsa::Avx512F);
+    }
+    if cpu_has_avx512_vnni() {
+        tiers.push(ActiveIsa::Avx512Vnni);
+    }
+    let groups = crate::runtime::build_worker_groups(1, 1).expect("one-thread worker group");
+    for isa in tiers {
+        groups[0].install(|| {
+            THREAD_ISA.set(Some(isa));
+            assert_eq!(active_isa(), isa);
+            assert_eq!(crate::runtime::threads(), 1);
+            f(isa);
+            THREAD_ISA.set(None);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn isa_state_locks_tier_and_keeps_explicit_choice_on_auto() {
+        let caps = CpuCaps {
+            avx2_fma: true,
+            avx_vnni: false,
+            avx512f: true,
+            avx512_vnni: true,
+        };
+        let mut state = IsaState::new();
+
+        // Before lock: explicit tier can switch freely, and auto with keep_if_auto keeps it.
+        assert_eq!(
+            state.apply(IsaChoice::Avx2, false, false, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+        assert_eq!(
+            state.apply(IsaChoice::Auto, true, false, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+        assert_eq!(
+            state.apply(IsaChoice::Avx512, false, false, caps).unwrap(),
+            ActiveIsa::Avx512Vnni
+        );
+
+        // Lock to Avx2 (as the first engine constructor does).
+        assert_eq!(
+            state.apply(IsaChoice::Avx2, true, true, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+        assert!(state.locked);
+
+        // Subsequent engines with `auto` or the same tier keep `Avx2`.
+        assert_eq!(
+            state.apply(IsaChoice::Auto, true, true, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+        assert_eq!(
+            state.apply(IsaChoice::Avx2, true, true, caps).unwrap(),
+            ActiveIsa::Avx2
+        );
+
+        // Requesting a different tier after locking fails with InvalidInput.
+        let err = state
+            .apply(IsaChoice::Avx512, true, true, caps)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("cannot change active ISA"));
+
+        // `init_isa(Auto)` on an AVX512 host also refuses to silently change a locked Avx2 tier.
+        let auto_err = state
+            .apply(IsaChoice::Auto, false, false, caps)
+            .unwrap_err();
+        assert_eq!(auto_err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(state.active, ActiveIsa::Avx2);
+    }
 }

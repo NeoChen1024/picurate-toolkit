@@ -11,6 +11,7 @@
 //!   round-robin [`scheduler::SteppableJob`] queues for heavy multimodal/image/tagger workloads.
 //! - Stage 3 ([`worker`]): supervised per-`WorkerGroup` execution with cooperative per-layer cancellation.
 
+mod body;
 mod budget;
 mod config;
 mod error;
@@ -37,7 +38,7 @@ use crate::ENGINE_NAME;
 use crate::error::{Error, Result};
 use crate::simd::{active_isa, init_isa};
 use budget::{DecodeBudget, DrainControl, IngressBudget, QueueBudget};
-use config::init_server_logging;
+use config::{RESPONSE_FLUSH_GRACE, init_server_logging};
 use metrics::{ServerMetrics, periodic_stats_loop, round2};
 use models::{ModelSet, load_numa_replicas};
 use scheduler::SharedWorkQueue;
@@ -54,6 +55,8 @@ pub(self) struct AppState {
     work_queue: Arc<SharedWorkQueue>,
     ingress_budget: IngressBudget,
     decode_budget: DecodeBudget,
+    /// Limits the Stage-1 tokenizer jobs that run at the same time.
+    tokenizer_permits: Arc<Semaphore>,
     queue_budget: QueueBudget,
     metrics: Arc<ServerMetrics>,
     drain: Arc<DrainControl>,
@@ -97,6 +100,15 @@ async fn wait_in_flight_zero(state: &AppState) {
             break;
         }
         notified.await;
+    }
+}
+
+/// Wait until every accept loop has ended. An accept loop ends after shutdown began and its last
+/// connection closed. A finished task leaves the list, so the caller can join the rest later.
+async fn join_server_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    while let Some(handle) = tasks.last_mut() {
+        let _ = handle.await;
+        tasks.pop();
     }
 }
 
@@ -170,6 +182,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
         work_queue: work_queue.clone(),
         ingress_budget: IngressBudget::new(ingress_max_bytes),
         decode_budget: DecodeBudget::new(config.max_decode_buffer_bytes),
+        tokenizer_permits: Arc::new(Semaphore::new(decode_threads)),
         queue_budget: QueueBudget::new(
             config.max_queue_depth,
             config.max_queued_bytes,
@@ -203,31 +216,30 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     );
 
     let app = routes::build_router(state.clone());
+    let reject_sem = Arc::new(Semaphore::new(transport::MAX_CONCURRENT_REJECT_WRITERS));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (hard_close_tx, hard_close_rx) = watch::channel(false);
+    let accept_ctx = transport::AcceptContext {
+        app,
+        conn_sem,
+        reject_sem,
+        max_connections,
+        metrics: state.metrics.clone(),
+        shutdown_rx: shutdown_rx.clone(),
+        hard_close_rx,
+    };
     let mut server_tasks = Vec::new();
 
     if let Some(listener) = bound_tcp {
         server_tasks.push(transport::spawn_tcp_accept_loop(
             listener,
-            app.clone(),
-            conn_sem.clone(),
-            state.metrics.clone(),
-            shutdown_rx.clone(),
-            hard_close_rx.clone(),
+            accept_ctx.clone(),
         ));
     }
 
     #[cfg(unix)]
     if let Some(listener) = bound_uds {
-        server_tasks.push(transport::spawn_uds_accept_loop(
-            listener,
-            app.clone(),
-            conn_sem.clone(),
-            state.metrics.clone(),
-            shutdown_rx.clone(),
-            hard_close_rx.clone(),
-        ));
+        server_tasks.push(transport::spawn_uds_accept_loop(listener, accept_ctx));
     }
 
     let loaded_openai_models = state.models.loaded_model_ids();
@@ -275,18 +287,20 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     transport::sd_notify("STOPPING=1\n");
     let _ = shutdown_tx.send(true);
 
-    let drain_deadline_ms = config.drain_timeout_ms;
+    let drain_timeout_ms = config.drain_timeout_ms;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
     info!(
         event = "draining",
         in_flight = state.metrics.in_flight_requests.load(Ordering::Relaxed),
         active_compute = state.metrics.active_compute_jobs.load(Ordering::Relaxed),
-        drain_timeout_ms = drain_deadline_ms,
+        drain_timeout_ms,
     );
 
     let mut drain_forced = false;
-    if drain_deadline_ms > 0 {
+    let mut second_signal = false;
+    if drain_timeout_ms > 0 {
         tokio::select! {
-            res = tokio::time::timeout(Duration::from_millis(drain_deadline_ms), wait_in_flight_zero(&state)) => {
+            res = tokio::time::timeout_at(drain_deadline, wait_in_flight_zero(&state)) => {
                 if res.is_err() {
                     drain_forced = true;
                 }
@@ -294,6 +308,7 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
             _ = transport::wait_for_shutdown_signal() => {
                 warn!(event = "drain_aborted", "received second shutdown signal; ending drain immediately");
                 drain_forced = true;
+                second_signal = true;
             }
         }
     } else if state.metrics.in_flight_requests.load(Ordering::Acquire) > 0 {
@@ -306,10 +321,32 @@ async fn serve_async(config: ServerConfig) -> Result<()> {
     }
     work_queue.close();
 
-    // Give woken handlers up to 500 ms to write HTTP 504 `server_drain_timeout` responses
-    // and update metrics/logs before force-closing remaining sockets.
-    if drain_forced {
-        let _ = tokio::time::timeout(Duration::from_millis(500), wait_in_flight_zero(&state)).await;
+    // A request leaves the in-flight count when its handler returns, which is before its response
+    // is on the socket. Every connection closes by itself after its last response. Wait for that:
+    // a response that a handler returned inside the drain time has the rest of the drain time,
+    // and at least `RESPONSE_FLUSH_GRACE`, to reach the client. After a forced drain the woken
+    // handlers have the same grace to answer HTTP 504 `server_drain_timeout`.
+    let flush_grace_end = tokio::time::Instant::now() + RESPONSE_FLUSH_GRACE;
+    let flush_deadline = if drain_forced {
+        flush_grace_end
+    } else {
+        drain_deadline.max(flush_grace_end)
+    };
+    let connections_closed = tokio::select! {
+        res = tokio::time::timeout_at(flush_deadline, join_server_tasks(&mut server_tasks)) => res.is_ok(),
+        _ = transport::wait_for_shutdown_signal(), if !second_signal => {
+            warn!(event = "drain_aborted", "received second shutdown signal; closing connections immediately");
+            false
+        }
+    };
+    if !connections_closed {
+        warn!(
+            event = "drain_hard_close",
+            open_connections = state.metrics.active_connections.load(Ordering::Relaxed),
+            in_flight = state.metrics.in_flight_requests.load(Ordering::Relaxed),
+        );
+        state.drain.cut.store(true, Ordering::Release);
+        let _ = drain_cut_tx.send(true);
     }
 
     let _ = hard_close_tx.send(true);

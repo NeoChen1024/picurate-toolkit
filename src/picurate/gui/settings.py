@@ -33,6 +33,7 @@ from ..common.config import (
     resolve_siglip_backend,
     resolve_tagger_backend,
     set_backend_config,
+    validate_backend_value,
 )
 from ..common.native_client import NATIVE_ISA_CHOICES, NativeDaemonClient
 from ..common.qt import Job
@@ -251,6 +252,7 @@ class SettingsDialog(QDialog):
             data = load_project_backend_config(self.project.directory)
         else:
             data = load_global_config().get("backend", {})
+        self._loaded_backend = dict(data)
 
         self._set_combo_data(self.mode_combo, data.get("mode", ""))
         self.endpoint_edit.setText(str(data.get("native_endpoint") or ""))
@@ -354,8 +356,12 @@ class SettingsDialog(QDialog):
             "batch_size": batch_val,
             "siglip_seq_len": seq_val,
         }
+        # Only what the form changed is written: Save without an edit leaves the file as it is on disk.
         for k, v in updates.items():
-            set_backend_config(k, v, project_dir=proj_dir)
+            coerced = validate_backend_value(k, v)
+            if coerced != self._loaded_backend.get(k):
+                set_backend_config(k, v, project_dir=proj_dir)
+                self._loaded_backend[k] = coerced  # the dialog stays open after a probe
         if proj_dir is not None and self.project is not None:
             b_cfg = load_project_backend_config(proj_dir)
             if b_cfg:

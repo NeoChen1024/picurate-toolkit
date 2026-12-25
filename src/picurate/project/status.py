@@ -99,7 +99,9 @@ def status_summary(project: Project) -> dict:
         rs = st.get("review_status") or "unreviewed"
         review_counts[rs] = review_counts.get(rs, 0) + 1
 
-    trash_count = len(project.trash_candidates("all"))
+    # Count from database state alone (excluded, not trashed, not missing) so status never stats source images
+    # or reads embeddings.sqlite; on-disk kept-copy and inode guards run in `gc --trash-excluded`.
+    trash_count = excluded_dedupe + excluded_human
 
     # Embeddings database summary
     emb_info = None
@@ -129,10 +131,13 @@ def status_summary(project: Project) -> dict:
                     "schema_mismatch": False,
                 }
             else:
+                # ``schema_mismatch`` says that the rows cannot be used as they are; ``mismatch`` names the cause.
                 emb_info = {
                     "schema_mismatch": True,
+                    "mismatch": "decode_policy" if meta.get("schema_version") == EMBEDDING_SCHEMA else "schema_version",
                     "schema_version": meta.get("schema_version"),
                     "decode_policy": meta.get("decode_policy"),
+                    "expected_decode_policy": DECODE_POLICY_GREY128,
                 }
         finally:
             conn.close()

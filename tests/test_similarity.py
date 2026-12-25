@@ -69,7 +69,7 @@ class DistanceIndexTritonTests(unittest.TestCase):
         exact = np.linalg.norm(emb2[6].astype(np.float64) - emb2[4].astype(np.float64))
         self.assertAlmostEqual(float(d[6]), exact, places=4)
 
-        # N == 1 degenerate stride(1) check (`PD-12`)
+        # N == 1 degenerate stride(1) check
         one = _embeddings(1, 1152, seed=2)
         idx_one = DistanceIndex(one, "cuda")
         self.assertEqual(float(idx_one.distances(0, 1).cpu().numpy()[0, 0]), 0.0)

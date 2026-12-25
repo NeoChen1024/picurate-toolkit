@@ -1,6 +1,6 @@
 """Captions combined on read: the imported caption and the one rendered from the project's tag scores.
 
-``picurate-tag update`` writes ``tags.sqlite`` in the project and ``picurate-tag configure`` records there how its
+``picurate tag update`` writes ``tags.sqlite`` in the project and ``picurate tag configure`` records there how its
 captions are rendered (style, thresholds, ...) and combined with an imported caption:
 
 * ``skip``: the imported caption if there is one, else the tags;
@@ -24,13 +24,15 @@ from ..tagger.tag_db import TagDB, TagDBMismatchError
 
 logger = logging.getLogger(__name__)
 
-TAGS = "tags.sqlite"  # written by picurate-tag; only read here
+TAGS = "tags.sqlite"  # written by picurate tag; only read here
 COMBINE_MODES = ("skip", "overwrite", "append", "merge")
 DEFAULT_SETTINGS = {"options": CaptionOptions().to_json(), "combine": "skip"}
 # Tolerance between the mtime the tagger saw (float seconds) and the one the project recorded (nanoseconds).
 MTIME_SLACK = 1e-6
 
 _vocabularies: dict[tuple, Vocabulary] = {}
+# Refusals already reported: the GUIs read the captions of one item at a time.
+_reported: set[str] = set()
 
 
 @dataclass(slots=True, frozen=True)
@@ -49,13 +51,19 @@ def settings(db: TagDB | None) -> tuple[CaptionOptions, str]:
 
 def generated_captions(path: Path, items: Collection[bytes] | None = None) -> tuple[dict[bytes, Generated], CaptionOptions, str]:
     """Render the captions of ``items`` (None: all) from the tag database at ``path`` with its recorded options.
-    Returns ``(captions, options, combine mode)``; without a usable database, no captions and the defaults."""
+    Returns ``(captions, options, combine mode)``; without a usable database, no captions and the defaults.
+
+    A database that the tagger refuses gives no captions here, with a warning: a view of the project stays usable.
+    A command that writes captions to files must refuse such a database itself (``picurate tag export`` and the
+    export of the dataset editor do)."""
     if not path.exists():
         return {}, *settings(None)
     try:
         db = TagDB(str(path), readonly=True)
     except TagDBMismatchError as error:
-        logger.warning("%s; its captions are ignored until 'picurate-tag update -f' rebuilds it", error)
+        if str(error) not in _reported:
+            _reported.add(str(error))
+            logger.warning("%s Until then the captions of this project have no tags from it.", error)
         return {}, *settings(None)
     try:
         options, combine = settings(db)
@@ -76,7 +84,7 @@ def generated_captions(path: Path, items: Collection[bytes] | None = None) -> tu
 
 
 def sidecar_digests(path: Path) -> dict[bytes, bytes]:
-    """``{item: BLAKE3}`` of the caption files ``picurate-tag export`` wrote next to the images."""
+    """``{item: BLAKE3}`` of the caption files ``picurate tag export`` wrote next to the images."""
     if not path.exists():
         return {}
     try:

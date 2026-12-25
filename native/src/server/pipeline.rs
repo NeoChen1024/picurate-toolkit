@@ -12,7 +12,6 @@ use axum::body::HttpBody as _;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde::de::DeserializeOwned;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,13 +29,6 @@ pub(super) struct AdmittedRequestBody {
     pub(super) deadline: Option<Instant>,
     pub(super) ingress_guard: IngressGuard,
     pub(super) raw_body: Vec<u8>,
-}
-
-impl AdmittedRequestBody {
-    pub(super) fn deserialize_json<T: DeserializeOwned>(&self) -> std::result::Result<T, ApiError> {
-        serde_json::from_slice(&self.raw_body)
-            .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}"), None))
-    }
 }
 
 /// Discard up to 16 MiB (within 500 ms) of unread HTTP/1.1 request body frames without heap accumulation

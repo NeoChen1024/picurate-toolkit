@@ -10,7 +10,7 @@ fn make_pseudo_random(len: usize, seed: u64, scale: f32) -> Vec<f32> {
             s ^= s >> 27;
             let v = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
             let unit = ((v >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
-            // Add an asymmetric non-zero key bias per channel so `CORE-01` key-mean subtraction
+            // Add an asymmetric non-zero key bias per channel so INT8 key-mean subtraction
             // errors on non-32-aligned tail tiles surface immediately (`rel_l2 > 1.0` when broken).
             unit * scale + ((i % 17) as f32 - 4.0) * 0.35
         })
@@ -28,85 +28,222 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
     (num.sqrt() / den.sqrt().max(1e-12)) as f32
 }
 
-#[test]
-fn windowed_int8_varlen_gqa_matches_fp32_across_tail_lengths() {
-    // Guards `CORE-01` / `RC-01`: non-multiple-of-32 sequence lengths with `window < seq_len`
-    // so `job.key_lo > 0` slices into `int8_k` / `int8_v` with unaligned tail KV panels.
-    for &(q_heads, kv_heads, head_dim) in &[(4usize, 2usize, 64usize), (4, 2, 256), (4, 1, 128)] {
-        for &window in &[8usize, 19, 32, 45] {
-            let lengths = [19usize, 33, 47, 65, 95, 113, 145];
-            let mut ranges = Vec::new();
-            let mut positions = Vec::new();
-            let mut cur = 0usize;
-            for &len in &lengths {
-                ranges.push((cur, cur + len));
-                positions.extend(0..len);
-                cur += len;
-            }
-            let total = cur;
-            let q_dim = q_heads * head_dim;
-            let kv_dim = kv_heads * head_dim;
-            let scale = 1.0 / (head_dim as f32).sqrt();
-            let q = make_pseudo_random(total * q_dim, 101 + window as u64, 1.2);
-            let k = make_pseudo_random(total * kv_dim, 202 + head_dim as u64, 1.5);
-            let v = make_pseudo_random(total * kv_dim, 303 + kv_heads as u64, 1.1);
-
-            let mut scratch_fp32 = VarlenAttentionScratch::default();
-            let mut scratch_int8 = VarlenAttentionScratch::default();
-            let mut out_fp32 = vec![0.0f32; total * q_dim];
-            let mut out_int8 = vec![0.0f32; total * q_dim];
-
-            varlen_gqa_attention(
-                &q,
-                &k,
-                &v,
-                &positions,
-                &ranges,
-                None,
-                q_heads,
-                kv_heads,
-                head_dim,
-                Some(window),
-                scale,
-                false,
-                &mut scratch_fp32,
-                &mut out_fp32,
-            );
-            varlen_gqa_attention(
-                &q,
-                &k,
-                &v,
-                &positions,
-                &ranges,
-                None,
-                q_heads,
-                kv_heads,
-                head_dim,
-                Some(window),
-                scale,
-                true,
-                &mut scratch_int8,
-                &mut out_int8,
-            );
-
-            for &(s, e) in &ranges {
-                let err = rel_l2(
-                    &out_int8[s * q_dim..e * q_dim],
-                    &out_fp32[s * q_dim..e * q_dim],
-                );
-                assert!(
-                    err <= 1.2e-2,
-                    "window={window} head_dim={head_dim} kv_heads={kv_heads} len={} rel_l2={err:.4e} > 1.2e-2",
-                    e - s
-                );
+/// Scaled dot-product attention in `f64`, one query at a time, without blocks, panels or SIMD.
+///
+/// Query head `h` reads key/value head `h / (q_heads / kv_heads)`. A query sees the keys of its
+/// own sequence that are valid and at most `window` positions away. A token position is the
+/// token offset in its sequence.
+#[allow(clippy::too_many_arguments)]
+fn reference_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    ranges: &[(usize, usize)],
+    key_valid: Option<&[u8]>,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    window: Option<usize>,
+    scale: f32,
+) -> Vec<f32> {
+    let q_dim = q_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let group = q_heads / kv_heads;
+    let mut out = vec![0.0f32; q.len()];
+    for &(start, end) in ranges {
+        for qt in start..end {
+            for head in 0..q_heads {
+                let kv_off = (head / group) * head_dim;
+                let q_row = &q[qt * q_dim + head * head_dim..][..head_dim];
+                let keys: Vec<usize> = (start..end)
+                    .filter(|&kt| key_valid.is_none_or(|m| m[kt] != 0))
+                    .filter(|&kt| window.is_none_or(|w| qt.abs_diff(kt) <= w))
+                    .collect();
+                let scores: Vec<f64> = keys
+                    .iter()
+                    .map(|&kt| {
+                        let k_row = &k[kt * kv_dim + kv_off..][..head_dim];
+                        let dot: f64 = q_row
+                            .iter()
+                            .zip(k_row)
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum();
+                        dot * f64::from(scale)
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|&s| (s - max).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                let mut acc = vec![0.0f64; head_dim];
+                for (&kt, &w) in keys.iter().zip(&weights) {
+                    let v_row = &v[kt * kv_dim + kv_off..][..head_dim];
+                    for (a, &x) in acc.iter_mut().zip(v_row) {
+                        *a += w / total * f64::from(x);
+                    }
+                }
+                let dst = &mut out[qt * q_dim + head * head_dim..][..head_dim];
+                for (d, &a) in dst.iter_mut().zip(&acc) {
+                    *d = a as f32;
+                }
             }
         }
     }
+    out
+}
+
+/// `(q_heads, kv_heads, head_dim)` of the attention tests. 72 is the SigLIP2 head dimension.
+/// 72, 40 and 20 are not multiples of 16 and 48 is not a multiple of 32, so each tier runs its
+/// kernel for the narrow last value panel of a head. 64, 128 and 256 have full panels only.
+const TEST_GEOMETRIES: [(usize, usize, usize); 7] = [
+    (4, 2, 64),
+    (4, 2, 256),
+    (4, 1, 128),
+    (4, 2, 72),
+    (4, 1, 40),
+    (2, 2, 48),
+    (4, 2, 20),
+];
+
+/// Sequence lengths that are not multiples of the 4-key group, the 16-key panel or the 32-key
+/// block, from one key up to several blocks.
+const TEST_LENGTHS: [usize; 9] = [1, 3, 19, 33, 47, 65, 95, 113, 145];
+
+/// Limits for the relative L2 error against [`reference_attention`]. On the AVX2 tier the largest
+/// errors of these cases are 2.9e-6 (FP32) and 1.15e-2 (INT8, a sequence of 3 keys).
+const FP32_TOLERANCE: f32 = 1e-5;
+const INT8_TOLERANCE: f32 = 2e-2;
+
+#[test]
+fn windowed_varlen_attention_matches_reference_across_head_dims_and_tail_lengths() {
+    // Sequence lengths that are not multiples of 32 with `window < seq_len`, so `job.key_lo > 0`
+    // slices into `int8_k` / `int8_v` at unaligned tail KV panels.
+    crate::simd::for_each_host_isa(|isa| {
+        for &(q_heads, kv_heads, head_dim) in &TEST_GEOMETRIES {
+            for &window in &[8usize, 19, 32, 45] {
+                let mut ranges = Vec::new();
+                let mut positions = Vec::new();
+                let mut cur = 0usize;
+                for &len in &TEST_LENGTHS {
+                    ranges.push((cur, cur + len));
+                    positions.extend(0..len);
+                    cur += len;
+                }
+                let total = cur;
+                let q_dim = q_heads * head_dim;
+                let kv_dim = kv_heads * head_dim;
+                let scale = 1.0 / (head_dim as f32).sqrt();
+                let q = make_pseudo_random(total * q_dim, 101 + window as u64, 1.2);
+                let k = make_pseudo_random(total * kv_dim, 202 + head_dim as u64, 1.5);
+                let v = make_pseudo_random(total * kv_dim, 303 + kv_heads as u64, 1.1);
+                let expected = reference_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &ranges,
+                    None,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    Some(window),
+                    scale,
+                );
+
+                for (int8, tolerance) in [(false, FP32_TOLERANCE), (true, INT8_TOLERANCE)] {
+                    let mut scratch = VarlenAttentionScratch::default();
+                    let mut out = vec![0.0f32; total * q_dim];
+                    varlen_gqa_attention(
+                        &q,
+                        &k,
+                        &v,
+                        &positions,
+                        &ranges,
+                        None,
+                        q_heads,
+                        kv_heads,
+                        head_dim,
+                        Some(window),
+                        scale,
+                        int8,
+                        &mut scratch,
+                        &mut out,
+                    );
+                    for &(s, e) in &ranges {
+                        let err =
+                            rel_l2(&out[s * q_dim..e * q_dim], &expected[s * q_dim..e * q_dim]);
+                        assert!(
+                            err <= tolerance,
+                            "isa={} int8={int8} window={window} head_dim={head_dim} kv_heads={kv_heads} len={} rel_l2={err:.4e} > {tolerance:e}",
+                            isa.as_str(),
+                            e - s
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn bidirectional_attention_matches_reference_across_head_dims_and_tail_lengths() {
+    crate::simd::for_each_host_isa(|isa| {
+        for &(heads, _, head_dim) in &TEST_GEOMETRIES {
+            for &seq_len in &TEST_LENGTHS {
+                let batch = 2usize;
+                let hidden = heads * head_dim;
+                let total = batch * seq_len;
+                let scale = 1.0 / (head_dim as f32).sqrt();
+                let q = make_pseudo_random(total * hidden, 404 + seq_len as u64, 1.2);
+                let k = make_pseudo_random(total * hidden, 505 + head_dim as u64, 1.5);
+                let v = make_pseudo_random(total * hidden, 606 + heads as u64, 1.1);
+                let ranges = [(0usize, seq_len), (seq_len, total)];
+                // The second item ends in padding, like a picture with fewer patches than the budget.
+                let mut padded = vec![1u8; total];
+                padded[total - seq_len / 3..].fill(0);
+
+                for valid in [None, Some(padded.as_slice())] {
+                    let expected = reference_attention(
+                        &q, &k, &v, &ranges, valid, heads, heads, head_dim, None, scale,
+                    );
+                    for (int8, tolerance) in [(false, FP32_TOLERANCE), (true, INT8_TOLERANCE)] {
+                        let mut scratch = BatchAttentionScratch::default();
+                        let mut out = vec![0.0f32; total * hidden];
+                        bidirectional_batch_attention(
+                            &q,
+                            &k,
+                            &v,
+                            batch,
+                            seq_len,
+                            heads,
+                            head_dim,
+                            scale,
+                            valid,
+                            int8,
+                            &mut scratch,
+                            &mut out,
+                        );
+                        for &(s, e) in &ranges {
+                            let err = rel_l2(
+                                &out[s * hidden..e * hidden],
+                                &expected[s * hidden..e * hidden],
+                            );
+                            assert!(
+                                err <= tolerance,
+                                "isa={} int8={int8} heads={heads} head_dim={head_dim} seq_len={seq_len} masked={} item={} rel_l2={err:.4e} > {tolerance:e}",
+                                isa.as_str(),
+                                valid.is_some(),
+                                s / seq_len
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[test]
 fn split_kv_is_bitwise_identical_across_thread_counts_and_batch_shapes() {
-    // Guards `RC-02`: 1 thread vs 8 threads vs 16 threads AND solo vs mixed-batch execution.
+    // Split-KV determinism: 1 thread vs 8 threads vs 16 threads AND solo vs mixed-batch execution.
     let (q_heads, kv_heads, head_dim) = (4usize, 2usize, 64usize);
     let q_dim = q_heads * head_dim;
     let kv_dim = kv_heads * head_dim;

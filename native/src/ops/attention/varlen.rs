@@ -390,7 +390,7 @@ pub fn varlen_gqa_attention(
     };
 
     let threads = crate::runtime::threads();
-    // Deterministic Split-KV (`RC-02`): stripe count per job is derived solely from that sequence's
+    // Deterministic Split-KV: the stripe count of a job is derived solely from that sequence's
     // own `seq_base_jobs` and `k_blocks`, making outputs bitwise identical across all thread counts
     // and across solo vs coalesced micro-batch execution.
     scratch.stripes.clear();

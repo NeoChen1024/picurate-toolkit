@@ -1,10 +1,11 @@
-"""Deduplication workflow orchestration helpers shared by ``picurate-dedupe`` CLI commands."""
+"""Deduplication workflow orchestration helpers shared by the ``picurate dedupe`` commands."""
 
 from __future__ import annotations
 
 import contextlib
 import logging
 import os
+import stat as stat_mod
 import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -310,7 +311,7 @@ def same_dir(a: Path, b: Path) -> bool:
 
 
 def dir_within(child: Path, ancestor: Path) -> bool:
-    """True when ``child`` is ``ancestor`` or a descendant directory of ``ancestor``, comparing by inode (`PD-03`)."""
+    """True when ``child`` is ``ancestor`` or a descendant directory of ``ancestor``, comparing by inode."""
     for cur in (child, *child.parents):
         if same_dir(cur, ancestor):
             return True
@@ -322,7 +323,7 @@ def paths_overlap(a: Path, b: Path) -> bool:
 
 
 def dir_overlaps_project_source(project: Project, target_dir: Path) -> Path | None:
-    """Check whether recursive directory ``target_dir`` overlaps what any project source actually covers (`PD-03`, `PD-15`)."""
+    """Check whether recursive directory ``target_dir`` overlaps what any project source actually covers."""
     for sid, raw_root in project.sources.items():
         src_root = raw_root.expanduser().resolve()
         mode = project.source_modes.get(sid, {})
@@ -370,11 +371,36 @@ def validate_import_paths(project: Project, import_image_dir: str, trash_dir: st
     return None
 
 
+def project_file_identities(project: Project) -> set[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of every image of the project that is in its source folder, excluded ones included."""
+    identities: set[tuple[int, int]] = set()
+    roots = {source: str(path) for source, path in project.sources.items()}
+    for item, row in project.items.items():
+        if item in project.trashed:
+            continue
+        try:
+            st = os.stat(os.path.join(roots[row["source_id"]], row["path"]))
+        except OSError:
+            continue
+        identities.add((st.st_dev, st.st_ino))
+    return identities
+
+
+def is_as_encoded(record: ImageRecord, roots: Roots) -> bool:
+    """Whether the file of ``record`` is still a regular file with the size and mtime its embedding was made from."""
+    try:
+        st = os.stat(record.file(roots))
+    except OSError:
+        return False
+    return stat_mod.S_ISREG(st.st_mode) and (st.st_size, st.st_mtime) == (record.size, record.mtime)
+
+
 def update_dir_embeddings(
     encoder: ImageEncoder,
     image_dir: str,
     db: str,
     *,
+    force_update: bool = False,
     include_hidden: bool,
     batch_size: int,
     workers: int | None,
@@ -392,6 +418,7 @@ def update_dir_embeddings(
             standalone_roots(image_dir),
             items,
             db,
+            force_update=force_update,
             batch_size=batch_size,
             workers=workers,
             progress_factory=progress_factory("Encoding", "image"),
@@ -516,6 +543,7 @@ def run_dedupe_import(
     include_hidden: bool,
     model_id: str,
     device: str,
+    dtype: str | None = None,
     compile_: bool,
     seq_len: int,
     native_model_dir: str | None,
@@ -544,6 +572,7 @@ def run_dedupe_import(
         with open_encoder(
             model_id,
             device,
+            dtype,
             compile_=compile_,
             seq_len=seq_len,
             native_model_dir=native_model_dir,
@@ -577,6 +606,7 @@ def run_dedupe_import(
                 encoder,
                 import_image_dir,
                 import_db,
+                force_update=force_update,
                 include_hidden=include_hidden,
                 batch_size=batch_size,
                 workers=workers,
@@ -625,24 +655,21 @@ def run_dedupe_import(
     base_index.release()
     import_index.release()
     import_roots = standalone_roots(import_image_dir)
-    # Guard against bind-mounted, hardlinked, or parent-symlinked aliases resolving to the exact same physical file (`PD-03`).
-    safe_pairs: list[tuple[int, int, float]] = []
-    for i, j, dist in pairs:
-        imp_file = import_records[i].file(import_roots)
-        base_file = base_records[j].file(roots)
-        try:
-            same_physical = not os.path.islink(imp_file) and os.path.samefile(imp_file, base_file)
-        except OSError:
-            same_physical = False
-        if same_physical:
-            logger.warning(
-                'Ignoring self-match "%s" == "%s" (incoming path is the same physical file on disk as project source)',
-                imp_file,
-                base_file,
-            )
-            continue
-        safe_pairs.append((i, j, dist))
-    pairs = safe_pairs
+    if pairs:
+        # A second name of a project image (bind mount, hard link, symlinked parent directory) is not an incoming copy.
+        # Moving it would take the image out of its source folder, whichever project image it matched.
+        project_files = project_file_identities(project)
+        aliases: set[int] = set()
+        for i in sorted({i for i, _, _ in pairs}):
+            imp_file = import_records[i].file(import_roots)
+            try:
+                st = os.stat(imp_file)
+            except OSError:
+                continue
+            if not os.path.islink(imp_file) and (st.st_dev, st.st_ino) in project_files:
+                logger.warning('Ignoring "%s": it is the same file on disk as an image of the project', imp_file)
+                aliases.add(i)
+        pairs = [pair for pair in pairs if pair[0] not in aliases]
     if pixel_check and pairs:
         verdicts = run_pixel_check(
             [(import_records[i].file(import_roots), base_records[j].file(roots)) for i, j, _ in pairs],
@@ -659,6 +686,18 @@ def run_dedupe_import(
             len(verdicts),
         )
         pairs = [p for p, v in zip(pairs, verdicts) if v.same]
+    elif pairs:
+        # Without the pixel check nothing has read the project's copy: it counts only while it is the file its
+        # embedding was made from.
+        unverified = [(i, j) for i, j, _ in pairs if not is_as_encoded(base_records[j], roots)]
+        for i, j in unverified:
+            logger.warning(
+                'Not counting "%s" as already in the project: "%s" is missing or changed since it was encoded',
+                import_paths[i],
+                base_records[j].file(roots),
+            )
+        dropped = set(unverified)
+        pairs = [pair for pair in pairs if (pair[0], pair[1]) not in dropped]
     hits: dict[int, list[int]] = {}
     for i, j, _ in pairs:
         hits.setdefault(i, []).append(j)

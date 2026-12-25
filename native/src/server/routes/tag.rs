@@ -2,6 +2,10 @@
 //! Stage-1 white-composited decode, and response serialization.
 
 use super::super::AppState;
+use super::super::body::{
+    JsonVisit, Key, MediaField, MediaFieldSeed, ReadCtx, SMALL_ALLOC_BYTES, Scalar, Skip,
+    read_body, skip_map, skip_seq, visit_json,
+};
 use super::super::config::{BYTE_PERMIT_UNIT, ModelKind, RequestKind, TagEncodingFormat};
 use super::super::error::{ApiError, encode_base64, parse_data_url, sanitize_for_message};
 use super::super::metrics::ComputedTiming;
@@ -17,152 +21,489 @@ use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
-// --- Strongly typed wire DTOs (`2A`) ---
+// --- Request body record ---
+//
+// The readers below record what the body contains. `parse_tag_request` validates the record.
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StringOrListDto {
-    Str(String),
-    List(Vec<String>),
+#[derive(Clone, Copy)]
+enum OptionKind {
+    Scalar,
+    List,
+    Thresholds,
+    Replacements,
 }
 
-impl StringOrListDto {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::Str(s) => split_tag_list(&s),
-            Self::List(arr) => arr
-                .into_iter()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect(),
+/// The caption options. Each one is accepted at the top level and inside `caption`.
+const CAPTION_KEYS: [(&str, OptionKind); 24] = [
+    ("include_scored", OptionKind::Scalar),
+    ("style", OptionKind::Scalar),
+    ("caption_separator", OptionKind::Scalar),
+    ("separator", OptionKind::Scalar),
+    ("threshold", OptionKind::Scalar),
+    ("thresholds", OptionKind::Thresholds),
+    ("general_threshold", OptionKind::Scalar),
+    ("character_threshold", OptionKind::Scalar),
+    ("copyright_threshold", OptionKind::Scalar),
+    ("meta_threshold", OptionKind::Scalar),
+    ("artist_threshold", OptionKind::Scalar),
+    ("no_artist", OptionKind::Scalar),
+    ("override_artist_tag", OptionKind::List),
+    ("override_artists", OptionKind::List),
+    ("rating", OptionKind::Scalar),
+    ("meta", OptionKind::Scalar),
+    ("resolution", OptionKind::Scalar),
+    ("prefix", OptionKind::List),
+    ("always_first_tags", OptionKind::List),
+    ("always_first", OptionKind::List),
+    ("undesired_tags", OptionKind::List),
+    ("undesired", OptionKind::List),
+    ("tag_replacement", OptionKind::Replacements),
+    ("replacements", OptionKind::Replacements),
+];
+
+/// In byte order, which is the order in which a `thresholds` object is validated.
+const THRESHOLD_CATEGORIES: [&str; 5] = ["artist", "character", "copyright", "general", "meta"];
+
+fn caption_key_index(key: &str) -> Option<usize> {
+    CAPTION_KEYS.iter().position(|(name, _)| *name == key)
+}
+
+/// Keep the unknown key that sorts first. Validation reports unknown keys in byte order.
+fn keep_first_key<'de>(slot: &mut Option<Cow<'de, str>>, key: Cow<'de, str>) {
+    if slot.as_ref().is_none_or(|kept| key < *kept) {
+        *slot = Some(key);
+    }
+}
+
+enum ListField<'de> {
+    Str(Cow<'de, str>),
+    /// The trimmed, non-empty entries of an array of strings.
+    Items(Vec<String>),
+    /// An array with an entry that is not a string.
+    BadEntry,
+    Other,
+}
+
+enum ThresholdsField<'de> {
+    Object {
+        /// Indexed as `THRESHOLD_CATEGORIES`.
+        known: [Option<Scalar<'de>>; 5],
+        unknown: Option<Cow<'de, str>>,
+    },
+    Other,
+}
+
+enum ReplacementsField<'de> {
+    Str(Cow<'de, str>),
+    /// Entries in body order. The value is `None` if it is not a string.
+    Object(Vec<(String, Option<String>)>),
+    Other,
+}
+
+enum OptionValue<'de> {
+    Scalar(Scalar<'de>),
+    List(ListField<'de>),
+    Thresholds(ThresholdsField<'de>),
+    Replacements(ReplacementsField<'de>),
+}
+
+/// Reads one caption option by the kind of its key. `null` reads as `None`: an option that is
+/// `null` is an option that is not set.
+struct OptionSeed<'c, 'a> {
+    ctx: &'c ReadCtx<'a>,
+    kind: OptionKind,
+}
+
+impl<'de> JsonVisit<'de> for OptionSeed<'_, '_> {
+    type Out = Option<OptionValue<'de>>;
+
+    fn scalar<E: de::Error>(self, value: Scalar<'de>) -> Result<Self::Out, E> {
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(match (self.kind, value) {
+            (OptionKind::Scalar, value) => OptionValue::Scalar(value),
+            (OptionKind::List, Scalar::Str(s)) => OptionValue::List(ListField::Str(s)),
+            (OptionKind::List, _) => OptionValue::List(ListField::Other),
+            (OptionKind::Thresholds, _) => OptionValue::Thresholds(ThresholdsField::Other),
+            (OptionKind::Replacements, Scalar::Str(s)) => {
+                OptionValue::Replacements(ReplacementsField::Str(s))
+            }
+            (OptionKind::Replacements, _) => OptionValue::Replacements(ReplacementsField::Other),
+        }))
+    }
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Out, A::Error> {
+        let OptionKind::List = self.kind else {
+            skip_seq(seq)?;
+            return Ok(Some(match self.kind {
+                OptionKind::Thresholds => OptionValue::Thresholds(ThresholdsField::Other),
+                OptionKind::Replacements => OptionValue::Replacements(ReplacementsField::Other),
+                OptionKind::Scalar | OptionKind::List => OptionValue::Scalar(Scalar::Array),
+            }));
+        };
+        let mut items = Vec::new();
+        while let Some(entry) = seq.next_element::<Scalar<'de>>()? {
+            let Scalar::Str(entry) = entry else {
+                skip_seq(seq)?;
+                return Ok(Some(OptionValue::List(ListField::BadEntry)));
+            };
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                self.ctx.charge(size_of::<String>() + SMALL_ALLOC_BYTES)?;
+                items.push(trimmed.to_owned());
+            }
+        }
+        Ok(Some(OptionValue::List(ListField::Items(items))))
+    }
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Out, A::Error> {
+        match self.kind {
+            OptionKind::Scalar => {
+                skip_map(map)?;
+                Ok(Some(OptionValue::Scalar(Scalar::Object)))
+            }
+            OptionKind::List => {
+                skip_map(map)?;
+                Ok(Some(OptionValue::List(ListField::Other)))
+            }
+            OptionKind::Thresholds => {
+                let mut known: [Option<Scalar<'de>>; 5] = Default::default();
+                let mut unknown = None;
+                while let Some(Key(key)) = map.next_key()? {
+                    match THRESHOLD_CATEGORIES.iter().position(|cat| *cat == key) {
+                        Some(index) => known[index] = Some(map.next_value()?),
+                        None => {
+                            map.next_value::<Skip>()?;
+                            keep_first_key(&mut unknown, key);
+                        }
+                    }
+                }
+                Ok(Some(OptionValue::Thresholds(ThresholdsField::Object {
+                    known,
+                    unknown,
+                })))
+            }
+            OptionKind::Replacements => {
+                let mut pairs = Vec::new();
+                while let Some(Key(key)) = map.next_key()? {
+                    let value: Scalar<'de> = map.next_value()?;
+                    self.ctx
+                        .charge(2 * (size_of::<String>() + SMALL_ALLOC_BYTES))?;
+                    pairs.push((key.into_owned(), value.into_string()));
+                }
+                Ok(Some(OptionValue::Replacements(ReplacementsField::Object(
+                    pairs,
+                ))))
+            }
         }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ReplacementParamDto {
-    Str(String),
-    Map(HashMap<String, String>),
+impl<'de> DeserializeSeed<'de> for OptionSeed<'_, '_> {
+    type Value = Option<OptionValue<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        visit_json(deserializer, self)
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TagImageUrlDto {
-    Url(String),
-    Obj { url: String },
+/// The caption options of one object (the request body or `caption`), indexed as `CAPTION_KEYS`.
+/// A later duplicate key replaces the earlier value.
+#[derive(Default)]
+struct CaptionFields<'de> {
+    values: [Option<OptionValue<'de>>; 24],
+    /// The key that is not accepted in this object and sorts first.
+    unknown_key: Option<Cow<'de, str>>,
 }
 
-#[derive(Deserialize)]
-struct TagImageObjDto {
-    #[serde(default)]
-    image_url: Option<TagImageUrlDto>,
-    #[serde(default)]
-    url: Option<String>,
+impl<'de> CaptionFields<'de> {
+    fn read_value<A: MapAccess<'de>>(
+        &mut self,
+        index: usize,
+        map: &mut A,
+        ctx: &ReadCtx<'_>,
+    ) -> Result<(), A::Error> {
+        // Free the replaced value before the new one is read.
+        self.values[index] = None;
+        self.values[index] = map.next_value_seed(OptionSeed {
+            ctx,
+            kind: CAPTION_KEYS[index].1,
+        })?;
+        Ok(())
+    }
+
+    fn any_set(&self) -> bool {
+        self.values.iter().any(Option::is_some)
+    }
+
+    fn is_set(&self, key: &str) -> bool {
+        caption_key_index(key).is_some_and(|index| self.values[index].is_some())
+    }
+
+    fn take(&mut self, key: &str) -> Option<OptionValue<'de>> {
+        caption_key_index(key).and_then(|index| self.values[index].take())
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TagInputItemDto {
-    Url(String),
-    Obj(TagImageObjDto),
+enum CaptionValue<'de> {
+    Fields(Box<CaptionFields<'de>>),
+    Other,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TagInputEntryDto {
-    Wrapped(Vec<TagInputItemDto>),
-    Item(TagInputItemDto),
-}
+struct CaptionSeed<'c, 'a>(&'c ReadCtx<'a>);
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawTagInputDto {
-    Array(Vec<TagInputEntryDto>),
-    Single(TagInputItemDto),
-}
+impl<'de> JsonVisit<'de> for CaptionSeed<'_, '_> {
+    type Out = Option<CaptionValue<'de>>;
 
-/// Shared caption option fields accepted either flat at top-level or nested under `"caption"`.
-/// Using one macro guarantees `CaptionFieldsDto` and `TagRequestDto` stay identical under `deny_unknown_fields`.
-macro_rules! define_tag_dtos {
-    (
-        $( $field:ident : $ty:ty ),* $(,)?
-    ) => {
-        #[derive(Default, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub(in super::super) struct CaptionFieldsDto {
-            $( #[serde(default)] $field: Option<$ty>, )*
-        }
+    fn scalar<E: de::Error>(self, value: Scalar<'de>) -> Result<Self::Out, E> {
+        Ok((!value.is_null()).then_some(CaptionValue::Other))
+    }
 
-        impl CaptionFieldsDto {
-            fn any_set(&self) -> bool {
-                false $( || self.$field.is_some() )*
-            }
-        }
+    fn seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Out, A::Error> {
+        skip_seq(seq).map(|_| Some(CaptionValue::Other))
+    }
 
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub(in super::super) struct TagRequestDto {
-            #[serde(default)]
-            model: Option<String>,
-            #[serde(default)]
-            input: Option<RawTagInputDto>,
-            #[serde(default)]
-            images: Option<RawTagInputDto>,
-            #[serde(default)]
-            score_floor: Option<f64>,
-            #[serde(default)]
-            encoding_format: Option<String>,
-            #[serde(default)]
-            include_caption: Option<bool>,
-            #[serde(default)]
-            caption: Option<CaptionFieldsDto>,
-            $( #[serde(default)] $field: Option<$ty>, )*
-        }
-
-        impl TagRequestDto {
-            fn take_top_caption_fields(&mut self) -> CaptionFieldsDto {
-                CaptionFieldsDto {
-                    $( $field: self.$field.take(), )*
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Out, A::Error> {
+        let mut fields = Box::<CaptionFields<'de>>::default();
+        while let Some(Key(key)) = map.next_key()? {
+            match caption_key_index(&key) {
+                Some(index) => fields.read_value(index, &mut map, self.0)?,
+                None => {
+                    map.next_value::<Skip>()?;
+                    keep_first_key(&mut fields.unknown_key, key);
                 }
             }
         }
-    };
+        Ok(Some(CaptionValue::Fields(fields)))
+    }
 }
 
-define_tag_dtos!(
-    include_scored: bool,
-    style: String,
-    caption_separator: String,
-    separator: String,
-    threshold: f64,
-    thresholds: HashMap<String, f64>,
-    general_threshold: f64,
-    character_threshold: f64,
-    copyright_threshold: f64,
-    meta_threshold: f64,
-    artist_threshold: f64,
-    no_artist: bool,
-    override_artist_tag: StringOrListDto,
-    override_artists: StringOrListDto,
-    rating: bool,
-    meta: String,
-    resolution: String,
-    prefix: StringOrListDto,
-    always_first_tags: StringOrListDto,
-    always_first: StringOrListDto,
-    undesired_tags: StringOrListDto,
-    undesired: StringOrListDto,
-    tag_replacement: ReplacementParamDto,
-    replacements: ReplacementParamDto,
-);
+impl<'de> DeserializeSeed<'de> for CaptionSeed<'_, '_> {
+    type Value = Option<CaptionValue<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        visit_json(deserializer, self)
+    }
+}
+
+fn input_error(message: &str) -> ApiError {
+    ApiError::bad_request(message, Some("input"))
+}
+
+fn tag_item_error() -> ApiError {
+    input_error("tagger `input` items must be base64/data-URL strings or image_url objects")
+}
+
+/// One image of `input`: a base64 string or data URL, an object with `image_url` or `url`, or an
+/// array that wraps exactly one such value.
+struct TagImageSeed;
+
+impl<'de> JsonVisit<'de> for TagImageSeed {
+    type Out = std::result::Result<Vec<u8>, ApiError>;
+
+    fn scalar<E: de::Error>(self, value: Scalar<'de>) -> Result<Self::Out, E> {
+        Ok(match value {
+            Scalar::Str(url) => parse_data_url(&url),
+            _ => Err(tag_item_error()),
+        })
+    }
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Out, A::Error> {
+        let Some(first) = seq.next_element_seed(TagImageSeed)? else {
+            return Ok(Err(tag_item_error()));
+        };
+        let more = skip_seq(seq)?;
+        Ok(if more == 0 {
+            first
+        } else {
+            Err(tag_item_error())
+        })
+    }
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Out, A::Error> {
+        let mut image_url = None;
+        let mut url: Option<Scalar<'de>> = None;
+        while let Some(Key(key)) = map.next_key()? {
+            match key.as_ref() {
+                "image_url" => {
+                    image_url = Some(map.next_value_seed(MediaFieldSeed { payload_key: "url" })?);
+                }
+                "url" => url = Some(map.next_value()?),
+                _ => {
+                    map.next_value::<Skip>()?;
+                }
+            }
+        }
+        Ok(match (image_url, url) {
+            (Some(MediaField::Str(url)), _) => parse_data_url(&url),
+            (Some(MediaField::Object { payload, .. }), _) => payload
+                .as_ref()
+                .and_then(Scalar::as_str)
+                .ok_or_else(|| input_error("image_url object is missing string `url`"))
+                .and_then(parse_data_url),
+            (Some(MediaField::Other), _) => Err(input_error(
+                "`image_url` must be a string or an object with `url`",
+            )),
+            (None, Some(Scalar::Str(url))) => parse_data_url(&url),
+            (None, _) => Err(input_error(
+                "tagger input object must contain `image_url` or `url`",
+            )),
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for TagImageSeed {
+    type Value = std::result::Result<Vec<u8>, ApiError>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        visit_json(deserializer, self)
+    }
+}
+
+/// The value of `input` or `images`.
+enum TagInput {
+    /// An array. Only the first `max_samples` images are stored: a longer array is refused by its
+    /// length alone. The images after the first invalid one are dropped.
+    Array {
+        len: usize,
+        images: Vec<Vec<u8>>,
+        error: Option<ApiError>,
+    },
+    Single(std::result::Result<Vec<u8>, ApiError>),
+}
+
+struct TagInputSeed<'c, 'a>(&'c ReadCtx<'a>);
+
+impl<'de> JsonVisit<'de> for TagInputSeed<'_, '_> {
+    type Out = TagInput;
+
+    fn scalar<E: de::Error>(self, value: Scalar<'de>) -> Result<TagInput, E> {
+        TagImageSeed.scalar(value).map(TagInput::Single)
+    }
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TagInput, A::Error> {
+        let mut len = 0usize;
+        let mut images = Vec::new();
+        let mut error = None;
+        loop {
+            if len < self.0.max_samples && error.is_none() {
+                match seq.next_element_seed(TagImageSeed)? {
+                    Some(Ok(image)) => images.push(image),
+                    Some(Err(err)) => error = Some(err),
+                    None => break,
+                }
+            } else if seq.next_element::<Skip>()?.is_none() {
+                break;
+            }
+            len += 1;
+        }
+        Ok(TagInput::Array { len, images, error })
+    }
+
+    fn map<A: MapAccess<'de>>(self, map: A) -> Result<TagInput, A::Error> {
+        TagImageSeed.map(map).map(TagInput::Single)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for TagInputSeed<'_, '_> {
+    type Value = TagInput;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        visit_json(deserializer, self)
+    }
+}
+
+/// The top-level fields of a `/v1/tag` body. A later duplicate key replaces the earlier value.
+#[derive(Default)]
+pub(in super::super) struct TagFields<'de> {
+    model: Option<Scalar<'de>>,
+    score_floor: Option<Scalar<'de>>,
+    encoding_format: Option<Scalar<'de>>,
+    include_caption: Option<Scalar<'de>>,
+    caption: Option<CaptionValue<'de>>,
+    input: Option<TagInput>,
+    /// Read only while `input` is absent: `input` has priority.
+    images: Option<TagInput>,
+    options: CaptionFields<'de>,
+}
+
+/// A `/v1/tag` body: its fields if it is a JSON object.
+pub(in super::super) struct TagBody<'de>(Option<TagFields<'de>>);
+
+struct TagBodySeed<'c, 'a>(&'c ReadCtx<'a>);
+
+impl<'de> JsonVisit<'de> for TagBodySeed<'_, '_> {
+    type Out = TagBody<'de>;
+
+    fn scalar<E: de::Error>(self, _: Scalar<'de>) -> Result<TagBody<'de>, E> {
+        Ok(TagBody(None))
+    }
+
+    fn seq<A: SeqAccess<'de>>(self, seq: A) -> Result<TagBody<'de>, A::Error> {
+        skip_seq(seq).map(|_| TagBody(None))
+    }
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<TagBody<'de>, A::Error> {
+        let ctx = self.0;
+        let mut fields = TagFields::default();
+        while let Some(Key(key)) = map.next_key()? {
+            match key.as_ref() {
+                "model" => fields.model = Some(map.next_value()?),
+                "score_floor" => fields.score_floor = Some(map.next_value()?),
+                "encoding_format" => fields.encoding_format = Some(map.next_value()?),
+                "include_caption" => fields.include_caption = Some(map.next_value()?),
+                "caption" => {
+                    fields.caption = None;
+                    fields.caption = map.next_value_seed(CaptionSeed(ctx))?;
+                }
+                "input" => {
+                    fields.input = None;
+                    fields.images = None;
+                    fields.input = Some(map.next_value_seed(TagInputSeed(ctx))?);
+                }
+                "images" if fields.input.is_none() => {
+                    fields.images = None;
+                    fields.images = Some(map.next_value_seed(TagInputSeed(ctx))?);
+                }
+                "images" => {
+                    map.next_value::<Skip>()?;
+                }
+                other => match caption_key_index(other) {
+                    Some(index) => fields.options.read_value(index, &mut map, ctx)?,
+                    None => {
+                        map.next_value::<Skip>()?;
+                        keep_first_key(&mut fields.options.unknown_key, key);
+                    }
+                },
+            }
+        }
+        Ok(TagBody(Some(fields)))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for TagBodySeed<'_, '_> {
+    type Value = TagBody<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        visit_json(deserializer, self)
+    }
+}
+
+pub(in super::super) fn read_tag_body<'de>(
+    raw: &'de [u8],
+    ctx: &ReadCtx<'_>,
+) -> std::result::Result<TagBody<'de>, ApiError> {
+    read_body(raw, ctx, TagBodySeed(ctx))
+}
 
 // --- Validated domain structs ---
 
@@ -194,80 +535,147 @@ pub(in super::super) struct ComputedTags {
     pub(in super::super) timing: ComputedTiming,
 }
 
-fn convert_tag_item(item: TagInputItemDto) -> std::result::Result<Vec<u8>, ApiError> {
-    match item {
-        TagInputItemDto::Url(url) => parse_data_url(&url),
-        TagInputItemDto::Obj(obj) => {
-            if let Some(img_url) = obj.image_url {
-                let u = match img_url {
-                    TagImageUrlDto::Url(s) | TagImageUrlDto::Obj { url: s } => s,
-                };
-                parse_data_url(&u)
-            } else if let Some(u) = obj.url {
-                parse_data_url(&u)
-            } else {
-                Err(ApiError::bad_request(
-                    "tagger input object must contain `image_url` or `url`",
-                    Some("input"),
-                ))
-            }
-        }
+fn optional_bool(
+    value: Option<OptionValue<'_>>,
+    key: &str,
+) -> std::result::Result<Option<bool>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(OptionValue::Scalar(Scalar::Bool(flag))) => Ok(Some(flag)),
+        Some(_) => Err(ApiError::bad_request(
+            format!("`{key}` must be a boolean"),
+            Some(key),
+        )),
     }
 }
 
-fn check_finite(val: Option<f64>, key: &str) -> std::result::Result<Option<f64>, ApiError> {
-    match val {
-        None => Ok(None),
+fn optional_finite(
+    value: Option<OptionValue<'_>>,
+    key: &str,
+) -> std::result::Result<Option<f64>, ApiError> {
+    let number = match &value {
+        None => return Ok(None),
+        Some(OptionValue::Scalar(scalar)) => scalar.as_f64(),
+        Some(_) => None,
+    };
+    match number {
         Some(f) if f.is_finite() => Ok(Some(f)),
-        Some(_) => Err(ApiError::bad_request(
+        _ => Err(ApiError::bad_request(
             format!("`{key}` must be a finite number"),
             Some(key),
         )),
     }
 }
 
-fn merge_thresholds_map(
-    src: Option<HashMap<String, f64>>,
+fn merge_thresholds(
+    value: Option<OptionValue<'_>>,
     out: &mut HashMap<String, f64>,
 ) -> std::result::Result<(), ApiError> {
-    let Some(map) = src else {
-        return Ok(());
-    };
-    for (cat, val) in map {
-        if !matches!(
-            cat.as_str(),
-            "general" | "character" | "copyright" | "artist" | "meta"
-        ) {
-            let safe_cat = sanitize_for_message(&cat, 64);
+    let (known, unknown) = match value {
+        None => return Ok(()),
+        Some(OptionValue::Thresholds(ThresholdsField::Object { known, unknown })) => {
+            (known, unknown)
+        }
+        Some(_) => {
             return Err(ApiError::bad_request(
-                format!(
-                    "unknown threshold category `{safe_cat}`; expected general, character, copyright, artist, or meta"
-                ),
+                "`thresholds` must be a JSON object mapping category names to finite numbers",
                 Some("thresholds"),
             ));
         }
-        if !val.is_finite() {
+    };
+    let unknown_error = |cat: &str| {
+        let safe_cat = sanitize_for_message(cat, 64);
+        ApiError::bad_request(
+            format!(
+                "unknown threshold category `{safe_cat}`; expected general, character, copyright, artist, or meta"
+            ),
+            Some("thresholds"),
+        )
+    };
+    // The entries are checked in byte order of their keys, and the first invalid entry is reported.
+    for (cat, value) in THRESHOLD_CATEGORIES.into_iter().zip(known) {
+        if let Some(unknown) = unknown.as_deref()
+            && unknown < cat
+        {
+            return Err(unknown_error(unknown));
+        }
+        let Some(value) = value else {
+            continue;
+        };
+        let Some(f) = value.as_f64().filter(|f| f.is_finite()) else {
             return Err(ApiError::bad_request(
                 format!("`thresholds.{cat}` must be a finite number"),
                 Some("thresholds"),
             ));
-        }
-        out.insert(cat, val);
+        };
+        out.insert(cat.to_owned(), f);
     }
-    Ok(())
+    match unknown.as_deref() {
+        Some(unknown) => Err(unknown_error(unknown)),
+        None => Ok(()),
+    }
+}
+
+fn string_list(value: OptionValue<'_>, key: &str) -> std::result::Result<Vec<String>, ApiError> {
+    match value {
+        OptionValue::List(ListField::Str(s)) => Ok(split_tag_list(&s)),
+        OptionValue::List(ListField::Items(items)) => Ok(items),
+        OptionValue::List(ListField::BadEntry) => Err(ApiError::bad_request(
+            format!("`{key}` array entries must be strings"),
+            Some(key),
+        )),
+        _ => Err(ApiError::bad_request(
+            format!("`{key}` must be a comma-separated string or an array of strings"),
+            Some(key),
+        )),
+    }
 }
 
 fn resolve_caption_options(
-    top: CaptionFieldsDto,
-    nested: Option<CaptionFieldsDto>,
-    include_caption_flag: Option<bool>,
+    mut top: CaptionFields<'_>,
+    caption: Option<CaptionValue<'_>>,
+    include_caption: Option<Scalar<'_>>,
     encoding_format: TagEncodingFormat,
 ) -> std::result::Result<(Option<CaptionOptions>, bool), ApiError> {
-    let has_nested = nested.is_some();
-    let any_caption_key = has_nested || include_caption_flag.is_some() || top.any_set();
-    let mut n = nested.unwrap_or_default();
+    if let Some(key) = &top.unknown_key {
+        let safe_key = sanitize_for_message(key, 64);
+        return Err(ApiError::bad_request(
+            format!("unknown `/v1/tag` request parameter `{safe_key}`"),
+            Some("caption"),
+        ));
+    }
+    let mut nested = match caption {
+        None => None,
+        Some(CaptionValue::Fields(fields)) => {
+            if let Some(key) = &fields.unknown_key {
+                let safe_key = sanitize_for_message(key, 64);
+                return Err(ApiError::bad_request(
+                    format!("unknown `caption` option `{safe_key}`"),
+                    Some("caption"),
+                ));
+            }
+            Some(*fields)
+        }
+        Some(CaptionValue::Other) => {
+            return Err(ApiError::bad_request(
+                "`caption` must be a JSON object",
+                Some("caption"),
+            ));
+        }
+    };
 
-    let include_scored = top.include_scored.or(n.include_scored).unwrap_or(false);
+    let include_caption = include_caption
+        .filter(|value| !value.is_null())
+        .map(OptionValue::Scalar);
+    let any_caption_key = nested.is_some() || include_caption.is_some() || top.any_set();
+
+    let top_scored = optional_bool(top.take("include_scored"), "include_scored")?;
+    let nested_scored = optional_bool(
+        nested.as_mut().and_then(|n| n.take("include_scored")),
+        "include_scored",
+    )?;
+    let include_scored = top_scored.or(nested_scored).unwrap_or(false);
+    let include_caption_flag = optional_bool(include_caption, "include_caption")?;
     let wants_caption = encoding_format == TagEncodingFormat::Caption
         || include_scored
         || include_caption_flag.unwrap_or(any_caption_key);
@@ -275,137 +683,179 @@ fn resolve_caption_options(
         return Ok((None, false));
     }
 
-    let style = match n.style.take().or(top.style) {
+    // An option inside `caption` has priority over the same option at the top level.
+    macro_rules! field {
+        ($key:expr) => {
+            match nested.as_mut().and_then(|n| n.take($key)) {
+                Some(value) => Some(value),
+                None => top.take($key),
+            }
+        };
+    }
+    // Of two names for one option, the first name has priority wherever it is set.
+    macro_rules! either {
+        ($a:expr, $b:expr) => {
+            if nested.as_ref().is_some_and(|n| n.is_set($a)) || top.is_set($a) {
+                field!($a).map(|value| ($a, value))
+            } else {
+                field!($b).map(|value| ($b, value))
+            }
+        };
+    }
+    // Both places are validated in priority order until one of them has a value.
+    macro_rules! finite {
+        ($key:expr) => {
+            match optional_finite(nested.as_mut().and_then(|n| n.take($key)), $key)? {
+                Some(value) => Some(value),
+                None => optional_finite(top.take($key), $key)?,
+            }
+        };
+    }
+    macro_rules! boolean {
+        ($key:expr) => {
+            match optional_bool(nested.as_mut().and_then(|n| n.take($key)), $key)? {
+                Some(value) => Some(value),
+                None => optional_bool(top.take($key), $key)?,
+            }
+        };
+    }
+
+    let style = match field!("style") {
         None => CaptionStyle::Anima,
-        Some(s) => {
+        Some(OptionValue::Scalar(Scalar::Str(s))) => {
             CaptionStyle::parse(&s).map_err(|msg| ApiError::bad_request(msg, Some("style")))?
         }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`style` must be \"anima\" or \"sdxl\"",
+                Some("style"),
+            ));
+        }
     };
-    let separator = n
-        .caption_separator
-        .take()
-        .or(top.caption_separator)
-        .or_else(|| n.separator.take())
-        .or(top.separator)
-        .unwrap_or_else(|| ", ".to_owned());
+
+    let separator = match either!("caption_separator", "separator") {
+        None => ", ".to_owned(),
+        Some((_, OptionValue::Scalar(Scalar::Str(s)))) => s.into_owned(),
+        Some((key, _)) => {
+            return Err(ApiError::bad_request(
+                format!("`{key}` must be a string"),
+                Some(key),
+            ));
+        }
+    };
 
     let mut thresholds = HashMap::new();
-    merge_thresholds_map(top.thresholds, &mut thresholds)?;
-    merge_thresholds_map(n.thresholds.take(), &mut thresholds)?;
+    merge_thresholds(top.take("thresholds"), &mut thresholds)?;
+    merge_thresholds(
+        nested.as_mut().and_then(|n| n.take("thresholds")),
+        &mut thresholds,
+    )?;
 
-    let global_th = check_finite(n.threshold.or(top.threshold), "threshold")?;
-    for (cat, key, val) in [
-        (
-            "general",
-            "general_threshold",
-            n.general_threshold.or(top.general_threshold),
-        ),
-        (
-            "character",
-            "character_threshold",
-            n.character_threshold.or(top.character_threshold),
-        ),
-        (
-            "copyright",
-            "copyright_threshold",
-            n.copyright_threshold.or(top.copyright_threshold),
-        ),
-        (
-            "meta",
-            "meta_threshold",
-            n.meta_threshold.or(top.meta_threshold),
-        ),
+    let global_th = finite!("threshold");
+    for (cat, key) in [
+        ("general", "general_threshold"),
+        ("character", "character_threshold"),
+        ("copyright", "copyright_threshold"),
+        ("meta", "meta_threshold"),
     ] {
-        if let Some(v) = check_finite(val, key)? {
+        if let Some(v) = finite!(key) {
             thresholds.insert(cat.to_owned(), v);
         } else if let Some(g) = global_th {
             thresholds.entry(cat.to_owned()).or_insert(g);
         }
     }
-    let no_artist = n.no_artist.or(top.no_artist).unwrap_or(false);
+    let no_artist = boolean!("no_artist").unwrap_or(false);
     if no_artist {
         thresholds.insert("artist".to_owned(), 2.0);
-    } else if let Some(v) = check_finite(
-        n.artist_threshold.or(top.artist_threshold),
-        "artist_threshold",
-    )? {
+    } else if let Some(v) = finite!("artist_threshold") {
         thresholds.insert("artist".to_owned(), v);
     }
 
-    let rating = n.rating.or(top.rating).unwrap_or(true);
-    let meta = match n.meta.take().or(top.meta) {
+    let rating = boolean!("rating").unwrap_or(true);
+    let meta = match field!("meta") {
         None => MetaMode::Filtered,
-        Some(s) => MetaMode::parse(&s).map_err(|msg| ApiError::bad_request(msg, Some("meta")))?,
+        Some(OptionValue::Scalar(Scalar::Str(s))) => {
+            MetaMode::parse(&s).map_err(|msg| ApiError::bad_request(msg, Some("meta")))?
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`meta` must be \"filtered\", \"all\", or \"none\"",
+                Some("meta"),
+            ));
+        }
     };
-    let resolution = match n.resolution.take().or(top.resolution) {
+    let resolution = match field!("resolution") {
         None => ResolutionMode::Size,
-        Some(s) => ResolutionMode::parse(&s)
+        Some(OptionValue::Scalar(Scalar::Str(s))) => ResolutionMode::parse(&s)
             .map_err(|msg| ApiError::bad_request(msg, Some("resolution")))?,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "`resolution` must be \"size\", \"predicted\", or \"none\"",
+                Some("resolution"),
+            ));
+        }
     };
 
-    let prefix = n
-        .prefix
-        .take()
-        .or(top.prefix)
-        .map(StringOrListDto::into_vec)
-        .unwrap_or_default();
-
-    let always_first = n
-        .always_first_tags
-        .take()
-        .or(top.always_first_tags)
-        .or_else(|| n.always_first.take())
-        .or(top.always_first)
-        .map(StringOrListDto::into_vec)
-        .unwrap_or_else(|| match style {
+    let prefix = match field!("prefix") {
+        None => Vec::new(),
+        Some(value) => string_list(value, "prefix")?,
+    };
+    let always_first = match either!("always_first_tags", "always_first") {
+        None => match style {
             CaptionStyle::Anima => Vec::new(),
             CaptionStyle::Sdxl => vec!["1girl".to_owned(), "1boy".to_owned()],
-        });
-
-    let override_artists = n
-        .override_artist_tag
-        .take()
-        .or(top.override_artist_tag)
-        .or_else(|| n.override_artists.take())
-        .or(top.override_artists)
-        .and_then(|v| {
-            let parsed: Vec<String> = v
-                .into_vec()
+        },
+        Some((key, value)) => string_list(value, key)?,
+    };
+    let override_artists = match either!("override_artist_tag", "override_artists") {
+        None => None,
+        Some((key, value)) => {
+            let parsed: Vec<String> = string_list(value, key)?
                 .into_iter()
                 .map(|a| normalize_tag(a.trim_start_matches('@')))
                 .filter(|a| !a.is_empty())
                 .collect();
-            (!parsed.is_empty()).then_some(parsed)
-        });
-
-    let undesired: HashSet<String> = n
-        .undesired_tags
-        .take()
-        .or(top.undesired_tags)
-        .or_else(|| n.undesired.take())
-        .or(top.undesired)
-        .map(|v| {
-            v.into_vec()
-                .into_iter()
-                .map(|t| normalize_tag(&t))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let (rep_key, rep_val) = if let Some(v) = n.tag_replacement.take().or(top.tag_replacement) {
-        ("tag_replacement", Some(v))
-    } else {
-        ("replacements", n.replacements.take().or(top.replacements))
-    };
-    let replacements = match rep_val {
-        None => HashMap::new(),
-        Some(ReplacementParamDto::Str(s)) => {
-            parse_replacements(&s).map_err(|msg| ApiError::bad_request(msg, Some(rep_key)))?
+            Some(parsed)
         }
-        Some(ReplacementParamDto::Map(map)) => map
+    };
+    let undesired: HashSet<String> = match either!("undesired_tags", "undesired") {
+        None => HashSet::new(),
+        Some((key, value)) => string_list(value, key)?
             .into_iter()
-            .map(|(k, v)| (normalize_tag(&k), normalize_tag(&v)))
+            .map(|t| normalize_tag(&t))
             .collect(),
+    };
+    let replacements = match either!("tag_replacement", "replacements") {
+        None => HashMap::new(),
+        Some((key, OptionValue::Replacements(ReplacementsField::Str(s)))) => {
+            parse_replacements(&s).map_err(|msg| ApiError::bad_request(msg, Some(key)))?
+        }
+        Some((key, OptionValue::Replacements(ReplacementsField::Object(mut pairs)))) => {
+            // Entries apply in byte order of their keys. Of entries with one key, the last one in
+            // the body counts. Entries can still collide after normalization: the later one wins.
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = HashMap::with_capacity(pairs.len());
+            let mut pairs = pairs.into_iter().peekable();
+            while let Some((src, dst)) = pairs.next() {
+                if pairs.peek().is_some_and(|next| next.0 == src) {
+                    continue;
+                }
+                let Some(dst) = dst else {
+                    return Err(ApiError::bad_request(
+                        format!("`{key}` object values must be strings"),
+                        Some(key),
+                    ));
+                };
+                out.insert(normalize_tag(&src), normalize_tag(&dst));
+            }
+            out
+        }
+        Some((key, _)) => {
+            return Err(ApiError::bad_request(
+                format!("`{key}` must be a 'src,dst;...' string or a JSON object"),
+                Some(key),
+            ));
+        }
     };
 
     Ok((
@@ -426,18 +876,34 @@ fn resolve_caption_options(
     ))
 }
 
+fn pending_item(encoded: Vec<u8>) -> TagImageItem {
+    TagImageItem {
+        encoded,
+        chw_u8: None,
+        width: 0,
+        height: 0,
+        format: "UNKNOWN",
+    }
+}
+
 pub(in super::super) fn parse_tag_request(
-    mut dto: TagRequestDto,
+    body: TagBody<'_>,
     has_tagger: bool,
     loaded_models: &[&str],
     max_samples: usize,
 ) -> std::result::Result<ParsedTagRequest, ApiError> {
-    let model_name = match dto.model.as_deref() {
-        None => "pixai-tagger-v1.0",
-        Some(name) if !name.is_empty() => name,
+    let Some(fields) = body.0 else {
+        return Err(ApiError::bad_request(
+            "request body must be a JSON object",
+            None,
+        ));
+    };
+    let model_name = match &fields.model {
+        None | Some(Scalar::Null) => "pixai-tagger-v1.0",
+        Some(Scalar::Str(name)) if !name.is_empty() => name.as_ref(),
         Some(_) => {
             return Err(ApiError::bad_request(
-                "`model` must be a non-empty string",
+                "`model` must be a string",
                 Some("model"),
             ));
         }
@@ -446,21 +912,32 @@ pub(in super::super) fn parse_tag_request(
         return Err(ApiError::model_not_found(model_name, loaded_models));
     }
 
-    let score_floor = match dto.score_floor {
-        None => 0.05f32,
-        Some(f) if f.is_finite() && (0.0..=1.0).contains(&f) => f as f32,
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "`score_floor` must be in [0.0, 1.0]",
-                Some("score_floor"),
-            ));
+    let score_floor = match &fields.score_floor {
+        None | Some(Scalar::Null) => 0.05f32,
+        Some(value) => {
+            let Some(f) = value.as_f64() else {
+                return Err(ApiError::bad_request(
+                    "`score_floor` must be a number in [0.0, 1.0]",
+                    Some("score_floor"),
+                ));
+            };
+            if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                return Err(ApiError::bad_request(
+                    "`score_floor` must be in [0.0, 1.0]",
+                    Some("score_floor"),
+                ));
+            }
+            f as f32
         }
     };
 
-    let encoding_format = match dto.encoding_format.as_deref() {
-        None | Some("sparse") => TagEncodingFormat::Sparse,
-        Some("probs_base64") | Some("base64") => TagEncodingFormat::ProbsBase64,
-        Some("caption") => TagEncodingFormat::Caption,
+    let encoding_format = match &fields.encoding_format {
+        None | Some(Scalar::Null) => TagEncodingFormat::Sparse,
+        Some(Scalar::Str(s)) if s == "sparse" => TagEncodingFormat::Sparse,
+        Some(Scalar::Str(s)) if s == "probs_base64" || s == "base64" => {
+            TagEncodingFormat::ProbsBase64
+        }
+        Some(Scalar::Str(s)) if s == "caption" => TagEncodingFormat::Caption,
         Some(_) => {
             return Err(ApiError::bad_request(
                 "`encoding_format` must be \"sparse\", \"probs_base64\", or \"caption\"",
@@ -469,70 +946,35 @@ pub(in super::super) fn parse_tag_request(
         }
     };
 
-    let top_caption = dto.take_top_caption_fields();
     let (caption_options, include_scored) = resolve_caption_options(
-        top_caption,
-        dto.caption,
-        dto.include_caption,
+        fields.options,
+        fields.caption,
+        fields.include_caption,
         encoding_format,
     )?;
 
-    let input = dto
+    let input = fields
         .input
-        .or(dto.images)
-        .ok_or_else(|| ApiError::bad_request("`input` is required", Some("input")))?;
-
-    let mut items = Vec::new();
-    match input {
-        RawTagInputDto::Single(single) => {
-            let bytes = convert_tag_item(single)?;
-            items.push(TagImageItem {
-                encoded: bytes,
-                chw_u8: None,
-                width: 0,
-                height: 0,
-                format: "UNKNOWN",
-            });
-        }
-        RawTagInputDto::Array(entries) => {
-            if entries.is_empty() {
+        .or(fields.images)
+        .ok_or_else(|| input_error("`input` is required"))?;
+    let items = match input {
+        TagInput::Single(image) => vec![pending_item(image?)],
+        TagInput::Array { len, images, error } => {
+            if len == 0 {
+                return Err(input_error("`input` must not be empty"));
+            }
+            if len > max_samples {
                 return Err(ApiError::bad_request(
-                    "`input` must not be empty",
+                    format!("`input` has {len} items; server limit is {max_samples}"),
                     Some("input"),
                 ));
             }
-            if entries.len() > max_samples {
-                return Err(ApiError::bad_request(
-                    format!(
-                        "`input` has {} items; server limit is {max_samples}",
-                        entries.len()
-                    ),
-                    Some("input"),
-                ));
+            if let Some(error) = error {
+                return Err(error);
             }
-            items.reserve(entries.len());
-            for entry in entries {
-                let item = match entry {
-                    TagInputEntryDto::Item(it) => it,
-                    TagInputEntryDto::Wrapped(mut arr) if arr.len() == 1 => arr.pop().unwrap(),
-                    TagInputEntryDto::Wrapped(_) => {
-                        return Err(ApiError::bad_request(
-                            "tagger `input` items must be base64/data-URL strings or image_url objects",
-                            Some("input"),
-                        ));
-                    }
-                };
-                let bytes = convert_tag_item(item)?;
-                items.push(TagImageItem {
-                    encoded: bytes,
-                    chw_u8: None,
-                    width: 0,
-                    height: 0,
-                    format: "UNKNOWN",
-                });
-            }
+            images.into_iter().map(pending_item).collect()
         }
-    }
+    };
 
     Ok(ParsedTagRequest {
         items,
@@ -619,27 +1061,36 @@ pub(super) async fn tag_images(State(state): State<Arc<AppState>>, request: Requ
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let dto: TagRequestDto = match admitted.deserialize_json() {
-        Ok(d) => d,
-        Err(err) => return admitted.audit.finish_counted_error(err),
-    };
     let AdmittedRequestBody {
         mut audit,
         _in_flight,
         deadline,
-        ingress_guard,
+        mut ingress_guard,
         raw_body,
     } = admitted;
-    drop(raw_body);
 
     let loaded_models = state.models.loaded_model_ids();
     let tagger = &state.models.tagger;
-    let mut parsed = match parse_tag_request(
-        dto,
-        tagger.is_some(),
-        &loaded_models,
-        state.max_samples_per_request,
-    ) {
+    let (parse_result, structure_bytes) = {
+        let ctx = ReadCtx::new(
+            state.max_samples_per_request,
+            raw_body.len(),
+            state.max_body_bytes,
+            &state.ingress_budget,
+            &mut ingress_guard,
+        );
+        let result = read_tag_body(&raw_body, &ctx).and_then(|body| {
+            parse_tag_request(
+                body,
+                tagger.is_some(),
+                &loaded_models,
+                state.max_samples_per_request,
+            )
+        });
+        (result, ctx.structure_bytes())
+    };
+    drop(raw_body);
+    let mut parsed = match parse_result {
         Ok(r) => r,
         Err(error) => return audit.finish_counted_error(error),
     };
@@ -654,6 +1105,12 @@ pub(super) async fn tag_images(State(state): State<Arc<AppState>>, request: Requ
         img_count,
         0,
     );
+
+    // The caption option collections stay in memory until the response is written. Their charge
+    // stays in the ingress budget during Stage 1 and moves to the queue budget after it.
+    let structure_ingress = (structure_bytes > 0)
+        .then(|| ingress_guard.split_for_bytes(structure_bytes))
+        .flatten();
 
     let decode_started = Instant::now();
     let abandoned_cl = audit.abandoned_flag.clone();
@@ -674,6 +1131,7 @@ pub(super) async fn tag_images(State(state): State<Arc<AppState>>, request: Requ
 
     let est_queued_bytes = img_count
         .saturating_mul(3 * img_size * img_size)
+        .saturating_add(structure_bytes)
         .max(BYTE_PERMIT_UNIT);
     let ticket = match state
         .queue_budget
@@ -683,6 +1141,7 @@ pub(super) async fn tag_images(State(state): State<Arc<AppState>>, request: Requ
         Ok(t) => t,
         Err(error) => return audit.finish_counted_error(error),
     };
+    drop(structure_ingress);
 
     let item_meta: Vec<(usize, usize, &'static str)> = parsed
         .items

@@ -4,19 +4,28 @@ pub(super) mod embeddings;
 pub(super) mod tag;
 
 use super::AppState;
-use super::config::{GEMMA_DIMENSIONS, SIGLIP_DATABASE_MODEL_ID, SIGLIP_DIMENSIONS, TASK_NAMES};
-use super::error::ApiError;
+use super::config::{
+    GEMMA_DIMENSIONS, HEADER_X_REQUEST_ID, SIGLIP_DATABASE_MODEL_ID, SIGLIP_DIMENSIONS, TASK_NAMES,
+};
+use super::error::{ApiError, attach_request_id, sanitize_client_request_id, sanitize_for_message};
 use super::metrics::render_prometheus_text;
+use crate::model_dir::native_dtype_name;
 use crate::simd::active_isa;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tracing::debug;
+use tracing::{debug, warn};
+
+/// Extension marker set by the router fallback so middleware can distinguish unmatched-route `404`
+/// from a matched handler returning `404 model_not_found`.
+#[derive(Clone, Copy)]
+struct UnmatchedRoute;
 
 pub(super) fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -29,11 +38,57 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/tagger/vocabulary", get(tagger_vocabulary))
         .fallback(not_found)
         .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_id_and_unmatched_middleware,
+        ))
         .with_state(state)
 }
 
-async fn not_found() -> ApiError {
-    ApiError::not_found()
+async fn not_found() -> Response {
+    let mut resp = ApiError::not_found().into_response();
+    resp.extensions_mut().insert(UnmatchedRoute);
+    resp
+}
+
+async fn request_id_and_unmatched_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let client_req_id = sanitize_client_request_id(req.headers());
+    let mut resp = next.run(req).await;
+    if resp.headers().contains_key(&HEADER_X_REQUEST_ID) {
+        return resp;
+    }
+    let req_id = client_req_id.unwrap_or_else(|| state.metrics.next_request_id());
+    attach_request_id(&mut resp, &req_id);
+    let status = resp.status();
+    if resp.extensions().get::<UnmatchedRoute>().is_some()
+        || status == StatusCode::METHOD_NOT_ALLOWED
+    {
+        state
+            .metrics
+            .requests_not_found
+            .fetch_add(1, Ordering::Relaxed);
+        let code = if status == StatusCode::METHOD_NOT_ALLOWED {
+            "method_not_allowed"
+        } else {
+            "not_found"
+        };
+        let safe_path = sanitize_for_message(&path, 128);
+        warn!(
+            event = "request",
+            req = %req_id,
+            status = status.as_u16(),
+            method = %method,
+            path = %safe_path,
+            code,
+        );
+    }
+    resp
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -158,9 +213,10 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     }
     if let Some(siglip) = &models.siglip {
         let siglip_meta = siglip.dir.metadata();
+        let siglip_dtype_name = native_dtype_name(&siglip_meta.precision, active_isa());
         let siglip_bound_id = format!(
-            "{SIGLIP_DATABASE_MODEL_ID}:native-{}@{}",
-            siglip_meta.precision, models.siglip_seq_len
+            "{SIGLIP_DATABASE_MODEL_ID}:{siglip_dtype_name}@{}",
+            models.siglip_seq_len
         );
         data.push(json!({
             "id": "siglip2-so400m-patch16-naflex",
@@ -170,6 +226,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
             "repo": siglip_meta.repo.as_deref(),
             "revision": siglip_meta.revision.as_deref(),
             "precision": siglip_meta.precision,
+            "dtype_name": siglip_dtype_name,
             "database_model_id": SIGLIP_DATABASE_MODEL_ID,
             "bound_database_model_id": siglip_bound_id,
             "dimensions": SIGLIP_DIMENSIONS,

@@ -15,7 +15,9 @@ from blake3 import blake3
 from PIL import Image, ImageDraw, ImageStat
 
 from ..common.images import ALPHA_BG_WHITE255, DECODE_POLICY_WHITE255, file_digest, load_canonical_rgb
+from ..project.captions import TAGS
 from ..project.project import EXTENSIONS, atomic_json, check_image_size, safe_relative, validate_source
+from ..tagger.tag_db import TagDB
 
 logger = logging.getLogger(__name__)
 
@@ -82,10 +84,17 @@ def render(
                 raise ValueError(f"{prefix}A project directory is required to load accepted repairs")
             if fill["input_hash"] != image_digest(result):
                 recorded_policy = fill.get("decode_policy")
+                if recorded_policy is None:
+                    # A repair without the key can be older than the decode policy or made under it: the stored data
+                    # does not tell which of the two causes changed the pixels, so the message names both remedies.
+                    raise ValueError(
+                        f"{prefix}Stale LaMa repair: an earlier image edit changed, or the repair was created under a "
+                        "previous image decode policy. Undo that edit, or remove and regenerate this repair."
+                    )
                 if recorded_policy != DECODE_POLICY_WHITE255:
                     raise ValueError(
                         f"{prefix}LaMa repair was created under a previous image decode policy "
-                        f"({recorded_policy or 'pre-canonical RGB8'}); remove and regenerate this repair."
+                        f"({recorded_policy}); remove and regenerate this repair."
                     )
                 raise ValueError(
                     f"{prefix}Stale LaMa repair: an earlier image edit changed. "
@@ -153,8 +162,14 @@ def export_one(source, output, state: dict, fmt: str, output_stem: str, project_
 
 def export_project(directory, snapshot: dict, cancelled=lambda: False, progress=lambda value: None) -> tuple[int, bool]:
     """Build the export in a staging directory and swap it in; unmanaged files are kept, and a failure or
-    cancellation leaves the previous output intact. Returns ``(exported, cancelled)``."""
+    cancellation leaves the previous output intact. Returns ``(exported, cancelled)``.
+
+    A tag database that the tool refuses (:class:`~picurate.tagger.tag_db.TagDBMismatchError`) stops the export: the
+    project reads no tag captions from such a database, so the snapshot holds captions without them."""
     directory = Path(directory)
+    tags = directory / TAGS
+    if tags.exists():
+        TagDB(str(tags), readonly=True).conn.close()
     output = directory / "output"
     if output.is_symlink():
         raise ValueError("The project output directory must not be a symlink")

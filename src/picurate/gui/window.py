@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QThreadPool
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -654,4 +654,8 @@ class PicurateWindow(QMainWindow):
         if not self.close_project():
             event.ignore()
             return
+        # The application ends after this window. A job thread that still runs Python code then, for example a
+        # backend probe of the Settings dialog, would use Qt objects while they are destroyed.
+        for pool in self.findChildren(QThreadPool):
+            pool.waitForDone()
         super().closeEvent(event)

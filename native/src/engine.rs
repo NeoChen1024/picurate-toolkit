@@ -208,6 +208,9 @@ pub fn encode_gemma_samples(
     let mut images: Vec<ImageInputRef<'_>> = Vec::new();
     let mut audios: Vec<AudioInputRef<'_>> = Vec::new();
     for (sample_index, sample) in samples.iter().enumerate() {
+        // Tokenizing a sample with a long text takes a noticeable time. An abandoned job stops
+        // before the next sample.
+        crate::runtime::check_aborted()?;
         if sample.parts.is_empty() {
             return Err(Error::invalid_input(format!(
                 "sample {sample_index} has no content parts"

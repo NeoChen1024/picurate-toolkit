@@ -948,7 +948,7 @@ HELP_HTML = """
 The member panel shows each pair's result (≈ or ≠ and the largest local difference). The Show box can list only
 those groups, or only the ones with pixel differences.</p>
 <p>Nothing is moved from here. The images a decided group does not keep count as excluded: the editor marks them
-and does not export them, and <code>picurate-project gc --trash-excluded</code> moves them out of the library. A person's decision in the
+and does not export them, and <code>picurate project gc --trash-excluded</code> moves them out of the library. A person's decision in the
 editor (force keep, force exclude) overrides a group's; the member panel shows it.</p>
 <p>A group with fewer than two members left outside the trash (or in the project) has nothing to compare: it is
 listed only under Show → in the trash, where its trashed members are shown from the trash.</p>
