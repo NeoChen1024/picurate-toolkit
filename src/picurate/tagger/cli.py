@@ -28,7 +28,7 @@ from ..common.log import setup_logging
 from ..common.pipeline import run_pipeline
 
 _DEFAULT_RUN_PIPELINE = run_pipeline
-from ..common.native_client import NativeDaemonError
+from ..common.native_client import NATIVE_ISA_CHOICES, NativeDaemonError
 from ..project.captions import COMBINE_MODES, TAGS, settings
 from ..project.project import EXTENSIONS as PROJECT_IMAGE_EXTENSIONS
 from ..project.project import Project
@@ -378,7 +378,7 @@ model_options = _options(
     click.option("--model", "-m", default=DEFAULT_TAGGER_REPO, show_default=True, help="Hugging Face repo id, or a local directory with config.json + model.safetensors."),
     click.option("--revision", default=None, help="Hub revision (default: the snapshot this implementation was verified against, for the default model)."),
     click.option("--native-model-dir", type=click.Path(exists=True, file_okay=False), default=None, help="Run in-process on CPU via picurate_native using this packed pixai-tagger model directory (no PyTorch required)."),
-    click.option("--native-isa", type=click.Choice(("auto", "avx2", "avx-vnni", "avx512")), default=None, help="SIMD instruction set override for --native-model-dir (default: auto or config)."),
+    click.option("--native-isa", type=click.Choice(NATIVE_ISA_CHOICES), default=None, help="SIMD instruction set override for --native-model-dir (default: auto or config)."),
     click.option("--native-endpoint", default=None, help="Tag images through a running 'picurate-cpu serve --tagger-dir' daemon (http://host:port or unix:///path/to.sock; no PyTorch required)."),
     click.option("--device", "-c", default=None, help="PyTorch device (default: cuda if available, else cpu). Ignored with --native-model-dir or --native-endpoint."),
     click.option("--dtype", type=click.Choice(PRECISIONS), default=None, help="Model precision (default: fp16 on CUDA, fp32 otherwise)."),

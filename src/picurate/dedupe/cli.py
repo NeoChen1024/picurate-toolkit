@@ -106,7 +106,7 @@ model_options = _options(
         type=click.Path(exists=True, file_okay=False),
         default=None,
         help="Encode images in-process with picurate_native using a packed SigLIP2 model directory "
-        f"(overrides ${ENV_NATIVE_MODEL_DIR} and config). Binds embeddings.sqlite to :native-fp32 or :native-w8a8+<isa>.",
+        f"(overrides ${ENV_NATIVE_MODEL_DIR} and config). Binds embeddings.sqlite to :native-fp32 or :native-w8a8.",
     ),
     click.option(
         "--native-isa",
@@ -118,7 +118,7 @@ model_options = _options(
         "--native-endpoint",
         default=None,
         help="Encode images through a running 'picurate-cpu serve' daemon (http://host:port or unix:///path/to.sock; "
-        f"overrides ${ENV_NATIVE_ENDPOINT} and config). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8+<isa>).",
+        f"overrides ${ENV_NATIVE_ENDPOINT} and config). Binds embeddings.sqlite to the daemon's precision (:native-fp32 or :native-w8a8).",
     ),
 )
 

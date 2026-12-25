@@ -227,7 +227,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "golden" / "server_benchmark.json")
     parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--worker-groups", type=int, default=None)
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512f", "avx512"), default="auto")
     parser.add_argument("--max-batch-size", type=int, default=None)
     parser.add_argument("--batch-window-ms", type=int, default=None)
     parser.add_argument("--single-repeats", type=int, default=10)

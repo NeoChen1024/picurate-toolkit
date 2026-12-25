@@ -693,7 +693,7 @@ impl PixaiTaggerModel {
             }
             let mut sum = 0.0f32;
             for s in &mut scores {
-                let e = (*s - max_s).exp();
+                let e = crate::simd::float::fast_exp_scalar(*s - max_s);
                 *s = e;
                 sum += e;
             }

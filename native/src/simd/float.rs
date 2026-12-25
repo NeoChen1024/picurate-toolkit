@@ -187,15 +187,41 @@ macro_rules! dispatch_float_isa {
 // AVX2 + FMA implementation (8-wide __m256)
 // ============================================================================
 
+/// The sum of 8 lanes in a fixed tree: lanes `i` and `i + 4`, then `i` and `i + 2`, then the last two.
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-unsafe fn hsum256(value: __m256) -> f32 {
+pub(crate) unsafe fn hsum256(value: __m256) -> f32 {
     let low = _mm256_castps256_ps128(value);
     let high = _mm256_extractf128_ps(value, 1);
     let mut sum = _mm_add_ps(low, high);
     sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
     sum = _mm_add_ps(sum, _mm_shuffle_ps(sum, sum, 1));
     _mm_cvtss_f32(sum)
+}
+
+/// The sum of 16 lanes: the high half is added to the low half, then [`hsum256`]. The order is
+/// written out here because the 8-lane kernels must add in the same order (they keep the two
+/// halves in two vectors); `_mm512_reduce_add_ps` does not promise an order.
+#[target_feature(enable = "avx2,fma,avx512f")]
+#[inline]
+pub(crate) unsafe fn hsum512(value: __m512) -> f32 {
+    unsafe {
+        let low = _mm512_castps512_ps256(value);
+        let high = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(value)));
+        hsum256(_mm256_add_ps(low, high))
+    }
+}
+
+/// `FloatIsa::fast_exp` of one value: the lane result of the vector kernel. A scalar remainder
+/// that uses it agrees with a vector body on every tier, and no result depends on the C library.
+#[inline]
+pub fn fast_exp_scalar(x: f32) -> f32 {
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn lane(x: f32) -> f32 {
+        unsafe { _mm_cvtss_f32(_mm256_castps256_ps128(Avx2F32.fast_exp(_mm256_set1_ps(x)))) }
+    }
+    // SAFETY: the crate builds for the `x86-64-v3` baseline, which has AVX2 and FMA.
+    unsafe { lane(x) }
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -727,8 +753,8 @@ impl FloatIsa for Avx2F32 {
                         let dst = (qi + r) * out_stride + d;
                         let mut sum = if accumulate { *out_ptr.add(dst) } else { 0.0 };
                         for kj in 0..keys {
-                            sum += *probs_ptr.add((qi + r) * prob_stride + kj)
-                                * *v_ptr.add(kj * v_stride + d);
+                            sum = (*probs_ptr.add((qi + r) * prob_stride + kj))
+                                .mul_add(*v_ptr.add(kj * v_stride + d), sum);
                         }
                         *out_ptr.add(dst) = sum;
                     }
@@ -743,9 +769,6 @@ impl FloatIsa for Avx2F32 {
                 }
                 for kj in 0..keys {
                     let p = *probs_ptr.add(qi * prob_stride + kj);
-                    if p == 0.0 {
-                        continue;
-                    }
                     let pv = _mm256_set1_ps(p);
                     let vr = v_ptr.add(kj * v_stride);
                     let mut d = 0usize;
@@ -758,7 +781,7 @@ impl FloatIsa for Avx2F32 {
                         d += 8;
                     }
                     while d < head_dim {
-                        *dst_row.add(d) += p * *vr.add(d);
+                        *dst_row.add(d) = p.mul_add(*vr.add(d), *dst_row.add(d));
                         d += 1;
                     }
                 }
@@ -1213,7 +1236,7 @@ impl FloatIsa for Avx512F32 {
     }
     #[inline(always)]
     unsafe fn hsum(self, v: Self::V) -> f32 {
-        unsafe { _mm512_reduce_add_ps(v) }
+        unsafe { hsum512(v) }
     }
     #[inline(always)]
     unsafe fn hmax(self, v: Self::V) -> f32 {

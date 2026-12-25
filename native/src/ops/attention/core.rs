@@ -148,7 +148,7 @@ pub fn reduce_split_kv_stripes(
             if l_s <= 0.0 || !partial_maxes[s][qi].is_finite() {
                 continue;
             }
-            let w = (partial_maxes[s][qi] - m_global).exp();
+            let w = crate::simd::float::fast_exp_scalar(partial_maxes[s][qi] - m_global);
             l_global += l_s * w;
             let base = s * stripe_stride + qi * head_dim;
             let src = &partial_outs[base..base + head_dim];
@@ -556,7 +556,7 @@ pub(super) fn attention_online_internal(
             } else if old == new_max {
                 1.0
             } else {
-                (old - new_max).exp()
+                crate::simd::float::fast_exp_scalar(old - new_max)
             };
             row_max[qi] = new_max;
             exp_shifts[qi] = new_max;

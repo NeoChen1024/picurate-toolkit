@@ -213,7 +213,7 @@ async fn model_list(State(state): State<Arc<AppState>>) -> Json<Value> {
     }
     if let Some(siglip) = &models.siglip {
         let siglip_meta = siglip.dir.metadata();
-        let siglip_dtype_name = native_dtype_name(&siglip_meta.precision, active_isa());
+        let siglip_dtype_name = native_dtype_name(&siglip_meta.precision);
         let siglip_bound_id = format!(
             "{SIGLIP_DATABASE_MODEL_ID}:{siglip_dtype_name}@{}",
             models.siglip_seq_len

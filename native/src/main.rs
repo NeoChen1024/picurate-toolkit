@@ -65,7 +65,7 @@ enum Command {
         /// Worker threads for the process pool; 0 selects one per physical core
         #[arg(long, default_value_t = 0)]
         threads: usize,
-        /// SIMD instruction set selection: auto, avx2, avx-vnni, or avx512
+        /// SIMD instruction set selection: auto, avx2, avx-vnni, avx512f, or avx512
         #[arg(long, default_value_t = IsaChoice::Auto)]
         isa: IsaChoice,
     },
@@ -116,7 +116,7 @@ enum Command {
         /// Optional Unix domain socket path to listen on (alongside or instead of TCP when --port 0)
         #[arg(long)]
         unix_socket: Option<PathBuf>,
-        /// SIMD instruction set selection: auto, avx2, avx-vnni, or avx512
+        /// SIMD instruction set selection: auto, avx2, avx-vnni, avx512f, or avx512
         #[arg(long, default_value_t = IsaChoice::Auto)]
         isa: IsaChoice,
         /// Maximum text samples coalesced into one CPU micro-batch (1-16)
@@ -185,7 +185,7 @@ enum Command {
         /// Comma-separated workloads: auto, text, image, audio, or image-dir
         #[arg(long, value_delimiter = ',', default_value = "auto")]
         workloads: Vec<BenchWorkloadChoice>,
-        /// Comma-separated ISA sweep: auto, avx2, avx-vnni, avx512
+        /// Comma-separated ISA sweep: auto, avx2, avx-vnni, avx512f, avx512
         #[arg(long, value_delimiter = ',', default_value = "auto")]
         isa: Vec<IsaChoice>,
         /// Comma-separated thread counts (0 selects all physical cores)

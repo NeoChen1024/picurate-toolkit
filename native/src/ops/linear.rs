@@ -618,3 +618,126 @@ pub fn linear_fused<'a>(x: &[f32], rows: usize, in_dim: usize, parts: &mut [Line
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: u32) -> impl FnMut() -> u32 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9).wrapping_add(0x2545_f491);
+        move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        }
+    }
+
+    fn floats(len: usize, seed: u32, scale: f32) -> Vec<f32> {
+        let mut next = lcg(seed);
+        (0..len)
+            .map(|_| (next() as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * scale)
+            .collect()
+    }
+
+    /// `(rows, in_dim, out_dim)`: row counts that end inside the 5-, 6- and 8-row microkernels,
+    /// output widths with and without a 16-column tail after the 32-column panels.
+    const SHAPES: [(usize, usize, usize); 7] = [
+        (1, 4, 16),
+        (5, 36, 48),
+        (7, 100, 80),
+        (13, 772, 48),
+        (37, 100, 16),
+        (64, 36, 80),
+        (9, 1152, 32),
+    ];
+
+    /// The linear layer must give the same bits on every tier, in FP32 and in INT8.
+    #[test]
+    fn linear_gives_the_same_bits_on_every_tier() {
+        let mut golden = crate::simd::TierGolden::new();
+        let mut fp32_bits = Vec::new();
+        let mut int8_bits = Vec::new();
+        for (case, &(rows, in_dim, out_dim)) in SHAPES.iter().enumerate() {
+            let seed = 100 * case as u32;
+            let mut x = floats(rows * in_dim, seed + 1, 3.0);
+            if rows > 2 {
+                // A token of zeros has the activation scale 0.
+                x[in_dim..2 * in_dim].fill(0.0);
+            }
+            let bias = floats(out_dim, seed + 2, 0.5);
+            let fp32_weight = floats(out_dim * in_dim, seed + 3, 0.2);
+            // INT8 panels in `[out_dim / 16, in_dim / 4, 16, 4]` layout, values in `[-127, 127]`.
+            let mut next = lcg(seed + 4);
+            let packed: Vec<i8> = (0..out_dim * in_dim)
+                .map(|_| ((next() % 255) as i32 - 127) as i8)
+                .collect();
+            let mut colsums = vec![0.0f32; out_dim];
+            for (i, &w) in packed.iter().enumerate() {
+                let panel = i / (in_dim * 16);
+                let column = (i / 4) % 16;
+                colsums[panel * 16 + column] += f32::from(w);
+            }
+            let scales: Vec<f32> = floats(out_dim, seed + 5, 0.004)
+                .iter()
+                .map(|v| v.abs() + 0.001)
+                .collect();
+            let smooth: Vec<f32> = floats(in_dim, seed + 6, 0.7)
+                .iter()
+                .map(|v| v + 1.2)
+                .collect();
+
+            for with_extras in [false, true] {
+                let bias = with_extras.then_some(bias.as_slice());
+                fp32_bits.extend(crate::simd::same_bits_on_host_tiers(
+                    &format!(
+                        "linear FP32 rows={rows} in={in_dim} out={out_dim} bias={with_extras}"
+                    ),
+                    || {
+                        let mut out = vec![0.0f32; rows * out_dim];
+                        let weight = LinearWeight::Fp32Packed(&fp32_weight);
+                        linear(&x, rows, in_dim, out_dim, weight, bias, &mut out);
+                        out
+                    },
+                ));
+                let int8_weight = LinearWeight::Int8Packed(Int8LinearWeight {
+                    packed: &packed,
+                    scales: &scales,
+                    colsums: &colsums,
+                    smooth_inv: with_extras.then_some(smooth.as_slice()),
+                    out_dim,
+                    in_dim,
+                });
+                int8_bits.extend(crate::simd::same_bits_on_host_tiers(
+                    &format!(
+                        "linear INT8 rows={rows} in={in_dim} out={out_dim} bias={with_extras}"
+                    ),
+                    || {
+                        let mut out = vec![0.0f32; rows * out_dim];
+                        linear(&x, rows, in_dim, out_dim, int8_weight, bias, &mut out);
+                        out
+                    },
+                ));
+                // Three projections of one input, as the Q/K/V projections of a layer.
+                int8_bits.extend(crate::simd::same_bits_on_host_tiers(
+                    &format!("fused linear INT8 rows={rows} in={in_dim} out={out_dim}"),
+                    || {
+                        let mut outs = vec![vec![0.0f32; rows * out_dim]; 3];
+                        let mut parts: Vec<LinearPart<'_>> = outs
+                            .iter_mut()
+                            .map(|out| LinearPart {
+                                out_dim,
+                                weight: int8_weight,
+                                bias,
+                                out,
+                            })
+                            .collect();
+                        linear_fused(&x, rows, in_dim, &mut parts);
+                        outs.concat()
+                    },
+                ));
+            }
+        }
+        golden.record("linear FP32", &fp32_bits, 0x8a7e_df21_bd97_ecc1);
+        golden.record("linear INT8", &int8_bits, 0x6f04_faf7_2eb3_044d);
+        golden.finish();
+    }
+}

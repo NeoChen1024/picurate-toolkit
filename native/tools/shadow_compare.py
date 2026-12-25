@@ -378,7 +378,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--threads", type=int, default=0)
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512f", "avx512"), default="auto")
     parser.add_argument("--binary", type=Path, default=NATIVE_ROOT / "target" / "release" / "picurate-cpu")
     parser.add_argument("--fp32-siglip2-dir", type=Path, default=NATIVE_ROOT / "models" / "siglip2")
     parser.add_argument("--int8-siglip2-dir", type=Path, default=NATIVE_ROOT / "models" / "siglip2-int8")

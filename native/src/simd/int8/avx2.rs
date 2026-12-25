@@ -715,7 +715,7 @@ unsafe fn exp_rows_quant_p_avx2(
                 let e2 = f.fast_exp(_mm256_sub_ps(_mm256_loadu_ps(row_ptr.add(16)), shift_vec));
                 let e3 = f.fast_exp(_mm256_sub_ps(_mm256_loadu_ps(row_ptr.add(24)), shift_vec));
 
-                let sum_vec = _mm256_add_ps(_mm256_add_ps(e0, e1), _mm256_add_ps(e2, e3));
+                let sum_vec = _mm256_add_ps(_mm256_add_ps(e0, e2), _mm256_add_ps(e1, e3));
                 sums[qi] = f.hsum(sum_vec);
 
                 let q0 = _mm256_cvtps_epi32(_mm256_min_ps(
@@ -768,7 +768,9 @@ unsafe fn exp_rows_quant_p_avx2(
             let inv_vec = _mm256_set1_ps(inv);
             let shift_vec = _mm256_set1_ps(shift);
             let row_ptr = values.as_ptr().add(qi * cols);
-            let mut sum_vec = zero;
+            // Two accumulators: the low and the high half of the 16-lane sum of the AVX-512 kernel.
+            let mut sum_lo = zero;
+            let mut sum_hi = zero;
             for chunk in 0..pairs16 {
                 let off = chunk * 16;
                 let raw0 = _mm256_loadu_ps(row_ptr.add(off));
@@ -799,7 +801,8 @@ unsafe fn exp_rows_quant_p_avx2(
                         f.fast_exp(_mm256_sub_ps(raw1, shift_vec)),
                     )
                 };
-                sum_vec = _mm256_add_ps(sum_vec, _mm256_add_ps(e0, e1));
+                sum_lo = _mm256_add_ps(sum_lo, e0);
+                sum_hi = _mm256_add_ps(sum_hi, e1);
                 let q0 = _mm256_cvtps_epi32(_mm256_min_ps(
                     _mm256_max_ps(_mm256_mul_ps(e0, inv_vec), min_q),
                     max_q,
@@ -815,13 +818,13 @@ unsafe fn exp_rows_quant_p_avx2(
                     _mm_abs_epi8(bytes),
                 );
             }
-            let mut sum = f.hsum(sum_vec);
+            let mut sum = f.hsum(_mm256_add_ps(sum_lo, sum_hi));
             for j in pairs16 * 16..cols {
                 let raw = *row_ptr.add(j);
                 let e = if raw == f32::NEG_INFINITY {
                     0.0
                 } else {
-                    (raw - shift).exp()
+                    crate::simd::float::fast_exp_scalar(raw - shift)
                 };
                 sum += e;
                 let q_u8 = (e * inv).round_ties_even().clamp(0.0, 255.0) as u8;

@@ -400,7 +400,7 @@ def main() -> None:
         default=DEFAULT_MODELS / "embeddinggemma2",
     )
     parser.add_argument("--siglip2-dir", type=Path, default=DEFAULT_MODELS / "siglip2")
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512f", "avx512"), default="auto")
     parser.add_argument(
         "--threads",
         type=int,

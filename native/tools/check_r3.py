@@ -190,7 +190,7 @@ def main() -> None:
     parser.add_argument("--embeddinggemma-dir", type=Path, default=root / "models" / "embeddinggemma2")
     parser.add_argument("--siglip2-dir", type=Path, default=root / "models" / "siglip2")
     parser.add_argument("--golden-root", type=Path, default=root / "golden")
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512f", "avx512"), default="auto")
     parser.add_argument("--skip-api", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()

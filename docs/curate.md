@@ -58,8 +58,7 @@ Criteria (optional, any number, each with its own threshold and `NOT` invert tog
 * **Text query**: cosine similarity between SigLIP2's text embedding of the query (lowercased) and each image's
   stored embedding. Matching images score about 0.10-0.18 and the rest 0.02-0.06; the threshold starts at 0.12.
   Needs embeddings of the default model, `naflexvit_so400m_patch16_siglip.v2_webli` (including `:native-fp32` and
-  `:native-w8a8+<isa>` databases built through [`picurate_native` or `picurate-cpu serve`](cpu-engine.md); a W8A8
-  database needs a query engine of the same ISA tier, see [dedupe.md](dedupe.md#options-worth-knowing)). Backend defaults
+  `:native-w8a8` databases built through [`picurate_native` or `picurate-cpu serve`](cpu-engine.md)). Backend defaults
   come from `~/.config/picurate/config.toml` and `project.json` (editable in Settings or `picurate config`).
 * **Tag condition**: `tag`, `NOT tag`, or `tag >= probability`, from the tag scores in `tags.sqlite`. Without a
   probability, the tagger's F1-optimal category threshold is used.

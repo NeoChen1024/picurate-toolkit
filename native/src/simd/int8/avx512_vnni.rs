@@ -982,7 +982,7 @@ unsafe fn exp_rows_quant_p_vnni(
 
                 let e0 = f.fast_exp(_mm512_sub_ps(_mm512_loadu_ps(row_ptr), shift_vec));
                 let e1 = f.fast_exp(_mm512_sub_ps(_mm512_loadu_ps(row_ptr.add(16)), shift_vec));
-                sums[qi] = _mm512_reduce_add_ps(_mm512_add_ps(e0, e1));
+                sums[qi] = crate::simd::float::hsum512(_mm512_add_ps(e0, e1));
 
                 let q0 = _mm512_cvtps_epi32(_mm512_min_ps(
                     _mm512_max_ps(_mm512_mul_ps(e0, inv_vec), min_q),
@@ -1042,13 +1042,13 @@ unsafe fn exp_rows_quant_p_vnni(
                     _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(clamped)),
                 );
             }
-            let mut sum = _mm512_reduce_add_ps(sum_vec);
+            let mut sum = crate::simd::float::hsum512(sum_vec);
             for j in chunks * 16..cols {
                 let raw = *row_ptr.add(j);
                 let e = if raw == f32::NEG_INFINITY {
                     0.0
                 } else {
-                    (raw - shift).exp()
+                    crate::simd::float::fast_exp_scalar(raw - shift)
                 };
                 sum += e;
                 dst[j] = (e * inv).round_ties_even().clamp(0.0, 255.0) as u8;

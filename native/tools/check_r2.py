@@ -191,7 +191,7 @@ def main() -> None:
         help="reference tokenizer.json for the Python parity check",
     )
     parser.add_argument("--tokenizer-strings", type=int, default=10000)
-    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512"), default="auto")
+    parser.add_argument("--isa", choices=("auto", "avx2", "avx-vnni", "avx512f", "avx512"), default="auto")
     parser.add_argument("--skip-api", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()

@@ -114,19 +114,18 @@ human decision is only replaced by another one.
   encode images in-process with the optional [`picurate_native`](cpu-engine.md#in-process-python-extension-picurate_native)
   Rust extension using a packed SigLIP2 directory, without importing PyTorch. Binds `embeddings.sqlite` to the same
   precision-qualified ID as `--native-endpoint` (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
-  `...:native-w8a8+<isa>@<seq_len>`), so databases are interchangeable between in-process and daemon runs.
-  A W8A8 ID names the ISA tier of the engine (`avx2`, `avx_vnni`, `avx512f` or `avx512_vnni`). W8A8 vectors of one
-  image differ between tiers: 0.21 to 0.43 between `avx2` and `avx512_vnni` for 9 encodings of 6 pictures, which is
-  above the default threshold. A W8A8 database of another tier is therefore refused like another precision. FP32
-  vectors of the same encodings differ by less than 0.00004, so an FP32 ID has no tier.
-  A W8A8 ID does not name the version of the engine. A new engine version can change the W8A8 vectors, and the tool
-  does not detect this. After an update of `picurate_native` or `picurate-cpu`, rebuild a W8A8 database with
-  `--force-update`.
+  `...:native-w8a8@<seq_len>`), so databases are interchangeable between in-process and daemon runs.
+  The ID does not name the ISA tier. The engine gives the same bits for one image on every tier, in FP32 and in
+  W8A8, so a database made on one CPU is valid on another CPU
+  (see [cpu-engine.md](cpu-engine.md#simd-architecture-and-kernels)).
+  The ID does not name the version of the engine. A new engine version can change the W8A8 vectors by more than the
+  default threshold, and the tool does not detect this. After an update of `picurate_native` or `picurate-cpu`,
+  rebuild a W8A8 database with `--force-update`.
 * `--native-endpoint` (or `$PICURATE_NATIVE_ENDPOINT`): encode images through a running
   [`picurate-cpu serve`](cpu-engine.md) daemon over HTTP (`http://127.0.0.1:8000`) or a Unix domain socket
   (`unix:///path/to.sock`). The client requests raw unnormalized vectors (`normalize=false`) and binds
   `embeddings.sqlite` to the daemon's precision (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>` or
-  `...:native-w8a8+<isa>@<seq_len>`), so PyTorch FP16, native FP32, and native W8A8 vectors never mix without
+  `...:native-w8a8@<seq_len>`), so PyTorch FP16, native FP32, and native W8A8 vectors never mix without
   `--force-update`.
 * `-b, --batch-size`: images per forward pass (default: `16` on CUDA, `4` on CPU or native). On CUDA in FP16 the
   batch size changes the embeddings; the measurement follows this list.

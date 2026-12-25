@@ -190,10 +190,10 @@ impl NativeSiglip2 {
         SIGLIP_DATABASE_MODEL_ID
     }
 
-    /// Precision token of the database binding; a W8A8 model names the ISA tier that is active now.
+    /// Precision token of the database binding.
     #[getter]
     fn dtype_name(&self) -> String {
-        native_dtype_name(&self.precision_str, active_isa())
+        native_dtype_name(&self.precision_str)
     }
 
     #[getter]

@@ -1,48 +1,122 @@
 //! Elementwise SIMD kernels parameterized over [`FloatIsa`] (AVX2 8-lane and AVX512F 16-lane).
+//!
+//! Every kernel here gives the same bits on both lane widths. Two rules keep that true:
+//!
+//! - A reduction adds in an order that does not depend on the vector width. It takes 16 elements
+//!   per step, sums each of the 16 lanes in element order, and then adds the lanes in one fixed
+//!   tree ([`Acc`]). The elements after the last full step are added one by one.
+//! - A scalar remainder uses the operations of the vector body in the same order, with `mul_add`
+//!   where the body has a fused multiply-add and [`fast_exp_scalar`] where it has `fast_exp`.
+//!
+//! The tests below compare the tiers of the host bit for bit and compare the results with golden
+//! values.
 
 use crate::dispatch_float_isa;
-use crate::simd::float::FloatIsa;
+use crate::simd::float::{FloatIsa, fast_exp_scalar};
 use rayon::prelude::*;
+
+/// Elements per reduction step: the lane count of the widest [`FloatIsa`] vector.
+const STEP: usize = 16;
+
+/// One accumulator of [`STEP`] lanes: one vector on the 16-lane tier, the low and the high half on
+/// the 8-lane tier (`hi` is not used on the 16-lane tier).
+struct Acc<I: FloatIsa> {
+    lo: I::V,
+    hi: I::V,
+}
+
+impl<I: FloatIsa> Clone for Acc<I> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<I: FloatIsa> Copy for Acc<I> {}
+
+impl<I: FloatIsa> Acc<I> {
+    const WIDTH_OK: () = assert!(I::LANES == STEP || 2 * I::LANES == STEP);
+
+    #[inline(always)]
+    unsafe fn zero(isa: I) -> Self {
+        let () = Self::WIDTH_OK;
+        unsafe {
+            Self {
+                lo: isa.zero(),
+                hi: isa.zero(),
+            }
+        }
+    }
+
+    /// Replace each half with `f(offset of the half in the step, half)`.
+    #[inline(always)]
+    fn update(&mut self, f: impl Fn(usize, I::V) -> I::V) {
+        self.lo = f(0, self.lo);
+        if I::LANES < STEP {
+            self.hi = f(I::LANES, self.hi);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add(isa: I, a: Self, b: Self) -> Self {
+        unsafe {
+            Self {
+                lo: isa.add(a.lo, b.lo),
+                hi: if I::LANES < STEP {
+                    isa.add(a.hi, b.hi)
+                } else {
+                    a.hi
+                },
+            }
+        }
+    }
+
+    /// The sum of the 16 lanes. `FloatIsa::hsum` of the 16-lane tier first adds its high half to
+    /// its low half, so both tiers reduce through the same tree.
+    #[inline(always)]
+    unsafe fn hsum(isa: I, a: Self) -> f32 {
+        unsafe {
+            if I::LANES < STEP {
+                isa.hsum(isa.add(a.lo, a.hi))
+            } else {
+                isa.hsum(a.lo)
+            }
+        }
+    }
+}
 
 #[inline(always)]
 unsafe fn dot_impl<I: FloatIsa>(isa: I, a: &[f32], b: &[f32]) -> f32 {
     unsafe {
-        let lanes = I::LANES;
-        let mut acc0 = isa.zero();
-        let mut acc1 = isa.zero();
-        let mut acc2 = isa.zero();
-        let mut acc3 = isa.zero();
-        let chunks = a.len() / lanes;
+        let steps = a.len() / STEP;
         let ap = a.as_ptr();
         let bp = b.as_ptr();
+        let mut acc0 = Acc::zero(isa);
+        let mut acc1 = Acc::zero(isa);
+        let mut acc2 = Acc::zero(isa);
+        let mut acc3 = Acc::zero(isa);
+        let term = |o: usize| {
+            move |h: usize, acc: I::V| {
+                isa.fmadd(isa.loadu(ap.add(o + h)), isa.loadu(bp.add(o + h)), acc)
+            }
+        };
         let mut c = 0usize;
-        while c + 4 <= chunks {
-            let o = c * lanes;
-            acc0 = isa.fmadd(isa.loadu(ap.add(o)), isa.loadu(bp.add(o)), acc0);
-            acc1 = isa.fmadd(
-                isa.loadu(ap.add(o + lanes)),
-                isa.loadu(bp.add(o + lanes)),
-                acc1,
-            );
-            acc2 = isa.fmadd(
-                isa.loadu(ap.add(o + 2 * lanes)),
-                isa.loadu(bp.add(o + 2 * lanes)),
-                acc2,
-            );
-            acc3 = isa.fmadd(
-                isa.loadu(ap.add(o + 3 * lanes)),
-                isa.loadu(bp.add(o + 3 * lanes)),
-                acc3,
-            );
+        while c + 4 <= steps {
+            let o = c * STEP;
+            acc0.update(term(o));
+            acc1.update(term(o + STEP));
+            acc2.update(term(o + 2 * STEP));
+            acc3.update(term(o + 3 * STEP));
             c += 4;
         }
-        while c < chunks {
-            let o = c * lanes;
-            acc0 = isa.fmadd(isa.loadu(ap.add(o)), isa.loadu(bp.add(o)), acc0);
+        while c < steps {
+            acc0.update(term(c * STEP));
             c += 1;
         }
-        let mut total = isa.hsum(isa.add(isa.add(acc0, acc1), isa.add(acc2, acc3)));
-        for i in chunks * lanes..a.len() {
+        let mut total = Acc::hsum(
+            isa,
+            Acc::add(isa, Acc::add(isa, acc0, acc1), Acc::add(isa, acc2, acc3)),
+        );
+        for i in steps * STEP..a.len() {
             total += *ap.add(i) * *bp.add(i);
         }
         total
@@ -71,7 +145,7 @@ unsafe fn axpy_impl<I: FloatIsa>(isa: I, dst: &mut [f32], src: &[f32], scale: f3
             );
         }
         for i in chunks * lanes..dst.len() {
-            *dp.add(i) += scale * *sp.add(i);
+            *dp.add(i) = scale.mul_add(*sp.add(i), *dp.add(i));
         }
     }
 }
@@ -125,7 +199,7 @@ unsafe fn rope_row_impl<I: FloatIsa>(isa: I, row: &mut [f32], cos: &[f32], sin: 
             let c = cos[d];
             let s = sin[d];
             *ptr.add(d) = q0 * c - q1 * s;
-            *ptr.add(half + d) = q1 * c + q0 * s;
+            *ptr.add(half + d) = q1.mul_add(c, q0 * s);
         }
     }
 }
@@ -183,25 +257,58 @@ pub fn scatter_heads_row_major(
 #[inline(always)]
 unsafe fn sum_f32<I: FloatIsa>(isa: I, row: &[f32]) -> f32 {
     unsafe {
-        let lanes = I::LANES;
-        let chunks = row.len() / lanes;
+        let steps = row.len() / STEP;
         let ptr = row.as_ptr();
-        let mut acc0 = isa.zero();
-        let mut acc1 = isa.zero();
+        let mut acc0 = Acc::zero(isa);
+        let mut acc1 = Acc::zero(isa);
+        let term = |o: usize| move |h: usize, acc: I::V| isa.add(acc, isa.loadu(ptr.add(o + h)));
         let mut c = 0usize;
-        while c + 2 <= chunks {
-            acc0 = isa.add(acc0, isa.loadu(ptr.add(c * lanes)));
-            acc1 = isa.add(acc1, isa.loadu(ptr.add((c + 1) * lanes)));
+        while c + 2 <= steps {
+            acc0.update(term(c * STEP));
+            acc1.update(term((c + 1) * STEP));
             c += 2;
         }
-        if c < chunks {
-            acc0 = isa.add(acc0, isa.loadu(ptr.add(c * lanes)));
+        if c < steps {
+            acc0.update(term(c * STEP));
         }
-        let mut sum = isa.hsum(isa.add(acc0, acc1));
-        for &v in &row[chunks * lanes..] {
+        let mut sum = Acc::hsum(isa, Acc::add(isa, acc0, acc1));
+        for &v in &row[steps * STEP..] {
             sum += v;
         }
         sum
+    }
+}
+
+/// `sum((row - mean)^2)`, the variance numerator of LayerNorm.
+#[inline(always)]
+unsafe fn sum_sq_centered_f32<I: FloatIsa>(isa: I, row: &[f32], mean: f32) -> f32 {
+    unsafe {
+        let steps = row.len() / STEP;
+        let ptr = row.as_ptr();
+        let mean_v = isa.splat(mean);
+        let mut acc0 = Acc::zero(isa);
+        let mut acc1 = Acc::zero(isa);
+        let term = |o: usize| {
+            move |h: usize, acc: I::V| {
+                let d = isa.sub(isa.loadu(ptr.add(o + h)), mean_v);
+                isa.fmadd(d, d, acc)
+            }
+        };
+        let mut c = 0usize;
+        while c + 2 <= steps {
+            acc0.update(term(c * STEP));
+            acc1.update(term((c + 1) * STEP));
+            c += 2;
+        }
+        if c < steps {
+            acc0.update(term(c * STEP));
+        }
+        let mut var = Acc::hsum(isa, Acc::add(isa, acc0, acc1));
+        for &v in &row[steps * STEP..] {
+            let d = v - mean;
+            var += d * d;
+        }
+        var
     }
 }
 
@@ -238,25 +345,7 @@ pub fn layer_norm(
                     let mean_v = isa.splat(mean);
                     let chunks = dim / lanes;
                     let rp = row.as_ptr();
-                    let mut var_v0 = isa.zero();
-                    let mut var_v1 = isa.zero();
-                    let mut c = 0usize;
-                    while c + 2 <= chunks {
-                        let d0 = isa.sub(isa.loadu(rp.add(c * lanes)), mean_v);
-                        let d1 = isa.sub(isa.loadu(rp.add((c + 1) * lanes)), mean_v);
-                        var_v0 = isa.fmadd(d0, d0, var_v0);
-                        var_v1 = isa.fmadd(d1, d1, var_v1);
-                        c += 2;
-                    }
-                    if c < chunks {
-                        let d0 = isa.sub(isa.loadu(rp.add(c * lanes)), mean_v);
-                        var_v0 = isa.fmadd(d0, d0, var_v0);
-                    }
-                    let mut var = isa.hsum(isa.add(var_v0, var_v1));
-                    for &v in &row[chunks * lanes..] {
-                        let d = v - mean;
-                        var += d * d;
-                    }
+                    let var = sum_sq_centered_f32(isa, row, mean);
                     let inv_std = 1.0 / (var * inv_dim + eps).sqrt();
                     let inv_std_v = isa.splat(inv_std);
                     let wp = weight.as_ptr();
@@ -268,7 +357,7 @@ pub fn layer_norm(
                         isa.storeu(op.add(o), isa.fmadd(centered, isa.loadu(wp.add(o)), isa.loadu(bp.add(o))));
                     }
                     for i in chunks * lanes..dim {
-                        out_row[i] = (row[i] - mean) * inv_std * weight[i] + bias[i];
+                        out_row[i] = ((row[i] - mean) * inv_std).mul_add(weight[i], bias[i]);
                     }
                 }
             }
@@ -504,7 +593,7 @@ pub fn rms_norm_add_scaled_into(
                             isa.storeu(rp.add(o), if scale == 1.0 { sum } else { isa.mul(sum, scale_v) });
                         }
                         for i in chunks * lanes..dim {
-                            *rp.add(i) = (*rp.add(i) + *sp.add(i) * inv_scale) * scale;
+                            *rp.add(i) = (*sp.add(i)).mul_add(inv_scale, *rp.add(i)) * scale;
                         }
                     }
                 }
@@ -671,11 +760,10 @@ pub fn exp_rows_in_place(
     }
     dispatch_float_isa!(isa => {
         unsafe {
-            let lanes = lanes_of(&isa);
             let neg_inf = isa.splat(f32::NEG_INFINITY);
             let sentinel = isa.splat(-1.0e30);
             let zero = isa.zero();
-            let chunks = cols / lanes;
+            let steps = cols / STEP;
             for qi in 0..rows {
                 let row = &mut values[qi * cols..(qi + 1) * cols];
                 if !active[qi] {
@@ -686,25 +774,27 @@ pub fn exp_rows_in_place(
                 let shift_s = shifts[qi];
                 let shift_v = isa.splat(shift_s);
                 let ptr = row.as_mut_ptr();
-                let mut sum_v = zero;
-                for c in 0..chunks {
-                    let o = c * lanes;
-                    let x = isa.loadu(ptr.add(o));
-                    let is_masked = isa.cmp_eq(x, neg_inf);
-                    let e = isa.blend(
-                        is_masked,
-                        isa.fast_exp(isa.sub(isa.blend(is_masked, x, sentinel), shift_v)),
-                        zero,
-                    );
-                    isa.storeu(ptr.add(o), e);
-                    sum_v = isa.add(sum_v, e);
+                let mut sum_acc = Acc::zero(isa);
+                for c in 0..steps {
+                    let o = c * STEP;
+                    sum_acc.update(|h, acc| {
+                        let x = isa.loadu(ptr.add(o + h));
+                        let is_masked = isa.cmp_eq(x, neg_inf);
+                        let e = isa.blend(
+                            is_masked,
+                            isa.fast_exp(isa.sub(isa.blend(is_masked, x, sentinel), shift_v)),
+                            zero,
+                        );
+                        isa.storeu(ptr.add(o + h), e);
+                        isa.add(acc, e)
+                    });
                 }
-                let mut sum = isa.hsum(sum_v);
-                for v in &mut row[chunks * lanes..] {
+                let mut sum = Acc::hsum(isa, sum_acc);
+                for v in &mut row[steps * STEP..] {
                     if *v == f32::NEG_INFINITY {
                         *v = 0.0;
                     } else {
-                        *v = (*v - shift_s).exp();
+                        *v = fast_exp_scalar(*v - shift_s);
                         sum += *v;
                     }
                 }
@@ -895,7 +985,7 @@ pub fn glu_rows(src: &[f32], rows: usize, half_dim: usize, dst: &mut [f32]) {
                         o += lanes;
                     }
                     for i in o..half_dim {
-                        d_row[i] = s_row[i] / (1.0 + (-s_row[half_dim + i]).exp());
+                        d_row[i] = s_row[i] / (1.0 + fast_exp_scalar(0.0 - s_row[half_dim + i]));
                     }
                 }
             }
@@ -938,26 +1028,8 @@ pub fn layer_norm_no_bias_relu_in_place(
                 for row in x_sub.chunks_exact_mut(dim) {
                     let mean = sum_f32(isa, row) * inv_dim;
                     let mean_v = isa.splat(mean);
+                    let var = sum_sq_centered_f32(isa, row, mean);
                     let rp = row.as_mut_ptr();
-                    let mut var_v0 = zero;
-                    let mut var_v1 = zero;
-                    let mut c = 0usize;
-                    while c + 2 <= chunks {
-                        let d0 = isa.sub(isa.loadu(rp.add(c * lanes)), mean_v);
-                        let d1 = isa.sub(isa.loadu(rp.add((c + 1) * lanes)), mean_v);
-                        var_v0 = isa.fmadd(d0, d0, var_v0);
-                        var_v1 = isa.fmadd(d1, d1, var_v1);
-                        c += 2;
-                    }
-                    if c < chunks {
-                        let d0 = isa.sub(isa.loadu(rp.add(c * lanes)), mean_v);
-                        var_v0 = isa.fmadd(d0, d0, var_v0);
-                    }
-                    let mut var = isa.hsum(isa.add(var_v0, var_v1));
-                    for &v in &row[chunks * lanes..] {
-                        let d = v - mean;
-                        var += d * d;
-                    }
                     let inv_std = 1.0 / (var * inv_dim + eps).sqrt();
                     let inv_std_v = isa.splat(inv_std);
                     for c in 0..chunks {
@@ -966,7 +1038,9 @@ pub fn layer_norm_no_bias_relu_in_place(
                         isa.storeu(rp.add(o), isa.max(normed, zero));
                     }
                     for i in chunks * lanes..dim {
-                        row[i] = ((row[i] - mean) * inv_std * weight[i]).max(0.0);
+                        // As `isa.max(normed, zero)`: the second operand unless the first is greater.
+                        let normed = (row[i] - mean) * inv_std * weight[i];
+                        row[i] = if normed > 0.0 { normed } else { 0.0 };
                     }
                 }
             }
@@ -1038,6 +1112,199 @@ mod tests {
                 "isa={}: results of {dependent:?} depend on the element offset",
                 isa.as_str()
             );
+        });
+    }
+
+    /// Deterministic values in `[-scale, scale)`.
+    fn values(len: usize, seed: u32, scale: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9).wrapping_add(0x2545_f491);
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    /// Row widths around every multiple of 8 and 16 up to several reduction steps, the widths of
+    /// the models (768, 1152) and one width past each.
+    const WIDTHS: [usize; 30] = [
+        1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 49, 63, 64, 65, 72, 79, 80, 100,
+        127, 128, 129, 773, 1152, 1157,
+    ];
+
+    /// The 8-lane tier and the 16-lane tier must give the same bits from every kernel, for widths
+    /// that end inside a vector and inside a reduction step.
+    #[test]
+    fn kernels_give_the_same_bits_on_every_tier() {
+        let mut golden = crate::simd::TierGolden::new();
+        let rows = 3usize;
+
+        golden.check("dot", 0x0566_33ac_5e08_a9a9, || {
+            WIDTHS
+                .iter()
+                .map(|&n| dot(&values(n, 1, 3.0), &values(n, 2, 3.0)))
+                .collect()
+        });
+        golden.check("axpy_scaled", 0x16e1_b93d_ab0a_6b17, || {
+            let mut all = Vec::new();
+            for &n in &WIDTHS {
+                let mut dst = values(n, 3, 2.0);
+                axpy_scaled(&mut dst, &values(n, 4, 2.0), 0.37);
+                all.extend(dst);
+            }
+            all
+        });
+        golden.check("apply_rope_row", 0x6450_d1a1_aa20_ddb6, || {
+            let mut all = Vec::new();
+            for &half in &WIDTHS {
+                let mut row = values(2 * half, 5, 2.0);
+                apply_rope_row(&mut row, &values(half, 6, 1.0), &values(half, 7, 1.0));
+                all.extend(row);
+            }
+            all
+        });
+        golden.check("layer_norm", 0xd1ca_b9db_d8ef_9fe8, || {
+            let mut all = Vec::new();
+            for &n in &WIDTHS {
+                let x = values(rows * n, 8, 4.0);
+                let mut out = vec![0.0f32; rows * n];
+                layer_norm(
+                    &x,
+                    rows,
+                    n,
+                    &values(n, 9, 1.5),
+                    &values(n, 10, 0.5),
+                    1e-6,
+                    &mut out,
+                );
+                all.extend(out);
+            }
+            all
+        });
+        golden.check(
+            "layer_norm_no_bias_relu_in_place",
+            0x3a23_5ff4_8f1c_31f7,
+            || {
+                let mut all = Vec::new();
+                for &n in &WIDTHS {
+                    let mut x = values(rows * n, 11, 4.0);
+                    layer_norm_no_bias_relu_in_place(&mut x, rows, n, &values(n, 12, 1.5), 1e-5);
+                    all.extend(x);
+                }
+                all
+            },
+        );
+        golden.check("rms_norm", 0xb1fe_dd6a_a521_7afa, || {
+            let mut all = Vec::new();
+            for &n in &WIDTHS {
+                let x = values(rows * n, 13, 4.0);
+                let weight = values(n, 14, 1.5);
+                for w in [Some(weight.as_slice()), None] {
+                    let mut out = vec![0.0f32; rows * n];
+                    rms_norm(&x, rows, n, w, 1e-6, &mut out);
+                    all.extend(out);
+                    let mut in_place = x.clone();
+                    rms_norm_in_place(&mut in_place, rows, n, w, 1e-6);
+                    all.extend(in_place);
+                    for scale in [1.0f32, 0.7] {
+                        let mut residual = values(rows * n, 15, 2.0);
+                        rms_norm_add_scaled_into(&x, rows, n, w, 1e-6, &mut residual, scale);
+                        all.extend(residual);
+                    }
+                }
+            }
+            all
+        });
+        golden.check(
+            "exp_rows_in_place and row_maxes",
+            0xcce5_c5d1_440d_1e86,
+            || {
+                let mut all = Vec::new();
+                for &cols in &WIDTHS {
+                    let mut scores = values(rows * cols, 16, 9.0);
+                    // Masked keys, as a padded sequence gives them. Row 1 keeps its first key.
+                    for (i, v) in scores.iter_mut().enumerate() {
+                        if i % 5 == 3 && i != cols {
+                            *v = f32::NEG_INFINITY;
+                        }
+                    }
+                    let mut shifts = vec![0.0f32; rows];
+                    row_maxes(&scores, rows, cols, &mut shifts);
+                    let active: Vec<bool> = shifts.iter().map(|m| m.is_finite()).collect();
+                    let mut sums = vec![0.0f32; rows];
+                    exp_rows_in_place(&mut scores, rows, cols, &shifts, &active, &mut sums);
+                    all.extend(shifts.iter().map(|m| if m.is_finite() { *m } else { 0.0 }));
+                    all.extend(scores);
+                    all.extend(sums);
+                }
+                all
+            },
+        );
+        golden.check("l2_normalize_rows", 0xa06b_9da1_b084_5134, || {
+            let mut all = Vec::new();
+            for &n in &WIDTHS {
+                let mut x = values(rows * n, 17, 4.0);
+                l2_normalize_rows(&mut x, n);
+                all.extend(x);
+            }
+            all
+        });
+        golden.check("glu_rows", 0xb91a_2950_4ceb_a2e3, || {
+            let mut all = Vec::new();
+            for &half in &WIDTHS {
+                let src = values(rows * 2 * half, 18, 6.0);
+                let mut dst = vec![0.0f32; rows * half];
+                glu_rows(&src, rows, half, &mut dst);
+                all.extend(dst);
+            }
+            all
+        });
+        golden.check("activations and clamp", 0x4bde_e0f6_748a_c352, || {
+            let mut all = Vec::new();
+            for &n in &WIDTHS {
+                for kernel in [
+                    sigmoid_in_place,
+                    silu_in_place,
+                    gelu_tanh_in_place,
+                    gelu_exact_in_place,
+                ] {
+                    let mut x = values(n, 19, 12.0);
+                    kernel(&mut x);
+                    all.extend(x);
+                }
+                let mut gate = values(n, 20, 6.0);
+                gelu_mul_in_place(&mut gate, &values(n, 21, 2.0));
+                all.extend(gate);
+                let mut clamped = values(n, 22, 6.0);
+                clamp_in_place(&mut clamped, -2.5, 3.25);
+                all.extend(clamped);
+            }
+            all
+        });
+        golden.finish();
+    }
+
+    /// A value gets the same `exp` in a vector lane and in the scalar remainder of a row, so a
+    /// softmax row does not depend on where a reduction step ends.
+    #[test]
+    fn scalar_exp_is_the_lane_result_of_the_vector_exp() {
+        crate::simd::for_each_host_isa(|isa| {
+            for x in values(4096, 23, 95.0) {
+                let cols = STEP + 1;
+                let mut row = vec![x; cols];
+                let mut sum = [0.0f32];
+                exp_rows_in_place(&mut row, 1, cols, &[0.0], &[true], &mut sum);
+                assert_eq!(
+                    row[0].to_bits(),
+                    row[STEP].to_bits(),
+                    "isa={} x={x}: lane {} and scalar remainder {}",
+                    isa.as_str(),
+                    row[0],
+                    row[STEP]
+                );
+                assert_eq!(row[STEP].to_bits(), fast_exp_scalar(x).to_bits());
+            }
         });
     }
 }

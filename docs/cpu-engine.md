@@ -142,7 +142,7 @@ hf download NeoChen1024/pixai-tagger-v1.0-picurate --local-dir ./models/pixai-ta
 
 ## SIMD architecture and kernels
 
-The binary compiles for the `x86-64-v3` baseline and dispatches at kernel entry through `#[target_feature]` functions parameterized by two Rust traits: `FloatIsa` (`Avx2F32`, `Avx512F32`) and `Int8Isa` (`Avx2Int8`, `AvxVnniInt8`, `Avx512VnniInt8`). Users select `--isa auto` (default CPUID detection), `--isa avx2`, `--isa avx-vnni`, or `--isa avx512`. If the host CPU lacks the requested instruction set, startup fails with an explicit error.
+The binary compiles for the `x86-64-v3` baseline and dispatches at kernel entry through `#[target_feature]` functions parameterized by two Rust traits: `FloatIsa` (`Avx2F32`, `Avx512F32`) and `Int8Isa` (`Avx2Int8`, `AvxVnniInt8`, `Avx512VnniInt8`). Users select `--isa auto` (default CPUID detection), `--isa avx2`, `--isa avx-vnni`, `--isa avx512f`, or `--isa avx512`. `--isa avx512f` selects the `AVX512F` FP32 kernels with the `AVX2` INT8 kernels. This is the tier that `auto` selects on a CPU with `AVX512F` and without `AVX512-VNNI`. `--isa avx512` selects `AVX512-VNNI` INT8 kernels if the CPU has them. If the host CPU lacks the requested instruction set, startup fails with an explicit error.
 
 | Path | Linear GEMM microkernel | Attention QK microkernel | Attention PV microkernel |
 | --- | --- | --- | --- |
@@ -163,6 +163,16 @@ Why `AVX-VNNI` INT8 uses 6 x 16 VEX microkernels:
 
 - `AVX-VNNI` executes 256-bit `{vex} vpdpbusd` (`_mm256_dpbusd_avx_epi32`) on CPUs that lack `AVX-512` EVEX registers.
 - Six rows by 16 columns hold 12 `ymm` accumulators, two `ymm` weight vectors, and one broadcast `ymm` register within 16 architectural VEX registers without stack spills.
+
+Results do not depend on the ISA tier:
+
+- One input gives the same bits on `avx2`, `avx_vnni`, `avx512f`, and `avx512_vnni`, in FP32 and in W8A8.
+- A W8A8 model rounds activations to INT8 in every layer. A difference of one unit in the last place before a rounding step can become one quantization step after it. Tiers that add floating-point values in another order would therefore give W8A8 embeddings that differ by a large part of the quantization error.
+- Integer dot products are exact on every tier. GEMM, attention QK, and attention PV kernels add each output element in element order.
+- A floating-point reduction (dot product, sum, variance, softmax row sum) takes 16 elements per step on every tier. The 8-lane kernels keep the low and the high half of each 16-lane accumulator in two vectors. Both lane widths add the lanes in the same tree.
+- A scalar remainder uses the operations of the vector body in the same order, with a fused multiply-add where the body has one. `exp` on the forward path is the polynomial of the vector kernel, not the C library function.
+- The crate tests compare the tiers of the host bit for bit, kernel by kernel. `check_tiers.py` compares them for whole models.
+- The distance kernels of `picurate dedupe` and the score kernels of `picurate curate` are not part of this rule. Their results can differ between tiers in the last bits.
 
 Shared execution mechanisms:
 
@@ -289,10 +299,10 @@ Daemon observability and request logging:
 CLI commands (`picurate-cpu`):
 
 - `tokenize --model-dir <dir> --input-file <json> --output <json>`
-- `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
-- `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
+- `preprocess --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512f|avx512] (--image <path>... | --audio <path>...) --dump-dir <dir>`
+- `encode --model-dir <dir> [--isa auto|avx2|avx-vnni|avx512f|avx512] [--ram] [--normalize] --input-file <json> --output <f32>`
 - `bench --model-dir <dir> [--workloads auto|text|image|audio|image-dir] [--isa auto] [--threads 0] [--worker-groups 0] [--batch-size 1] [--backing ram] [--image-dir <dir>] [--format table|json|csv]`
-- `serve [--embeddinggemma-dir <dir>] [--siglip2-dir <dir>] [--tagger-dir <dir>] [--isa auto|avx2|avx-vnni|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
+- `serve [--embeddinggemma-dir <dir>] [--siglip2-dir <dir>] [--tagger-dir <dir>] [--isa auto|avx2|avx-vnni|avx512f|avx512] [--worker-groups 0] [--decode-threads 0] [--max-audio-seconds 30.0] [--log-format text|json] [--log-level info] [--slow-request-ms 0] [--stats-interval-secs 0] [--unix-socket <path>] --host 127.0.0.1 --port 8000`
 
 Standalone packaging, static `musl` release tarballs, `systemd` units, and Docker Compose deployment instructions live in [native/README.md](../native/README.md).
 
@@ -309,7 +319,7 @@ HTTP endpoints:
 - `GET /health`: reports daemon status, active ISA, total threads, worker groups, decode threads, NUMA replicas, and live queue/decode gauges.
 - `GET /readyz`: returns `HTTP 200` when accepting traffic. It returns `HTTP 503` in three cases: no worker group is alive (`"status": "degraded"`), the queue has no free slot, or the ingress budget has no free unit (`"status": "overloaded"`).
 - `GET /metrics`: exposes Prometheus text counters, gauges, per-`(model, kind)` request/sample/token counters, and total-latency and compute-latency histograms (`picurate_cpu_request_duration_seconds` and `picurate_cpu_compute_duration_seconds`).
-- `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, `dtype_name` and precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@{patch_budget}` or `...:native-w8a8+{isa}@{patch_budget}`; a W8A8 ID names the active ISA tier, see [dedupe.md](dedupe.md#options-worth-knowing)), dimensions, `image_supported`, `audio_supported`, `max_audio_seconds`, and SigLIP2 logit parameters.
+- `GET /v1/models`: reports loaded models, revisions, `precision` (`fp32` or `w8a8`), `database_model_id`, `dtype_name` and precision-qualified `bound_database_model_id` (`naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@{patch_budget}` or `...:native-w8a8@{patch_budget}`), dimensions, `image_supported`, `audio_supported`, `max_audio_seconds`, and SigLIP2 logit parameters.
 - `POST /v1/embeddings`: OpenAI-compatible JSON API supporting `"text"`, `"image_url"`, `"input_audio"` (`{"data": "<base64>", "format": "wav"}`), and `"audio_url"` (`"data:audio/...;base64,..."`) content parts (freely interleaved on `embeddinggemma-2`), `"encoding_format"` (`"float"` or `"base64"`), and `"normalize"` (boolean, default `true`; `false` returns raw unnormalized vectors for `picurate dedupe` and `picurate gui` Culling).
 - `GET /v1/tagger/vocabulary`: returns the loaded `pixai-tagger-v1.0` vocabulary (`tags`, `tags_split`, `category_best_threshold`, `tags_best_threshold`, `model_id`, `precision`, `dtype_name`, `image_size`, `num_classes`).
 - `POST /v1/tag`: tags one or more base64/data-URL images with `pixai-tagger-v1.0`. `"encoding_format"` selects `"sparse"` (default: tags with `prob >= score_floor`, default `0.05`, plus all 4 rating tags), `"probs_base64"` (base64 little-endian `f32[30877]`, used by `picurate tag --native-endpoint`), or `"caption"` (server-rendered caption text and tag entries). Accepts all `picurate tag` captioning options (`style`: `anima`/`sdxl`, `threshold`, `thresholds`, per-category `*_threshold`, `no_artist`, `override_artist_tag`, `rating`, `meta`, `resolution`, `prefix`, `always_first_tags`, `undesired_tags`, `tag_replacement`, `caption_separator`, plus `include_caption` and `include_scored`), either flat at top-level or nested under `"caption"`. An empty `override_artists` or `override_artist_tag` removes all artist tags; omitting it or passing `null` keeps predicted artists.
@@ -328,6 +338,7 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 - `pack_model.py` and `calibrate.py`: calibrate W8A8 weights on GPU and pack FP32 or W8A8 model directories.
 - `publish_hf.py`: generates Hugging Face Model Cards from packed `config.json` metadata (with privacy checks) and uploads W8A8 (`main` branch) or FP32 (`fp32` branch) directories in one atomic commit (`--dry-run` by default; `--upload --repo-id <ns/repo>` to publish).
 - `check_r1.py`, `check_r2.py`, `check_r3.py`, `check_int8.py`, `check_daemon.py`, and `check_python_integration.py`: verify tokenizers, preprocessing, per-layer traces, INT8 cosine gates, daemon backpressure/timeouts/UDS/drain, and `picurate dedupe`/`picurate gui` integration.
+- `check_tiers.py`: encodes fixed texts, synthetic images and synthetic audio on every ISA tier of the host and requires the same bits from every tier. It compares the outputs with golden samples in `native/golden/tiers/` (one directory for each file of weights); `--update` writes the samples. One host does not have all tiers: run it on an `AVX512-VNNI` host and on an `AVX-VNNI` host with the same golden directory.
 - `shadow_compare.py`, `benchmark.py`, and `server_benchmark.py`: compare raw Euclidean distance geometry on image collections and measure latency, memory, and concurrent throughput.
 
 ## Validation targets
@@ -342,9 +353,11 @@ Python tools in `native/tools/` (run with `.venv/bin/python`):
 | W8A8 INT8 final embedding | FP32 engine | Mean cosine `>= 0.995`, minimum cosine `>= 0.98` |
 | PixAI Tagger FP32 / W8A8 | PyTorch FP32 `ViTDetTagger` / FP32 engine | FP32 rel L2 `<= 1e-4`; W8A8 mean cosine `>= 0.9999`, Danbooru tag F1 `>= 0.99` |
 | PixAI Tagger server captions | `src/picurate/tagger/captions.py` | Exact character-for-character match across `anima` and `sdxl` options |
-| Determinism | Repeat run on same build and ISA across thread counts and micro-batch shapes | Bitwise identical output |
+| Determinism | Repeat run on same build across thread counts and micro-batch shapes | Bitwise identical output |
+| ISA tiers | Every tier of the host on the same inputs, FP32 and W8A8 (`check_tiers.py`, crate tests) | Bitwise identical output |
+| Golden samples | Raw outputs that `check_tiers.py --update` stored for the same weights | Bitwise identical output |
 
-The W8A8 SigLIP2 cosine target applies to photographs and illustrations. Images with large uniform areas can score below `0.98` against FP32 on both `AVX2` and `AVX-512`. A draft map measured `0.9737` at 256 patches and `0.9583` at 64 patches. A two-colour synthetic image measured `0.8970` at 256 patches. These images also show larger differences between W8A8 ISA tiers.
+The W8A8 SigLIP2 cosine target applies to photographs and illustrations. Images with large uniform areas can score below `0.98` against FP32 on both `AVX2` and `AVX-512`. A draft map measured `0.9737` at 256 patches and `0.9583` at 64 patches. A two-colour synthetic image measured `0.8970` at 256 patches.
 
 ## Agreed future work
 

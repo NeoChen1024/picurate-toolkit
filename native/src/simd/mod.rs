@@ -1,4 +1,4 @@
-//! Runtime ISA discovery, selection (`--isa {auto,avx2,avx-vnni,avx512}`), and zero-cost SIMD traits.
+//! Runtime ISA discovery, selection (`--isa {auto,avx2,avx-vnni,avx512f,avx512}`), and zero-cost SIMD traits.
 
 pub mod float;
 pub mod int8;
@@ -16,6 +16,9 @@ pub enum IsaChoice {
     Auto,
     Avx2,
     AvxVnni,
+    /// AVX-512 FP32 kernels with the AVX2 INT8 kernels: the tier of a CPU that has AVX-512F but
+    /// not AVX-512 VNNI. A CPU with VNNI can select it too.
+    Avx512F,
     Avx512,
 }
 
@@ -25,6 +28,7 @@ impl IsaChoice {
             Self::Auto => "auto",
             Self::Avx2 => "avx2",
             Self::AvxVnni => "avx-vnni",
+            Self::Avx512F => "avx512f",
             Self::Avx512 => "avx512",
         }
     }
@@ -44,9 +48,10 @@ impl FromStr for IsaChoice {
             "auto" => Ok(Self::Auto),
             "avx2" => Ok(Self::Avx2),
             "avx-vnni" | "avx_vnni" | "avxvnni" => Ok(Self::AvxVnni),
+            "avx512f" => Ok(Self::Avx512F),
             "avx512" => Ok(Self::Avx512),
             other => Err(format!(
-                "unsupported --isa {other:?}; expected auto, avx2, avx-vnni, or avx512"
+                "unsupported --isa {other:?}; expected auto, avx2, avx-vnni, avx512f, or avx512"
             )),
         }
     }
@@ -158,6 +163,14 @@ impl IsaState {
                     ));
                 }
                 Ok((ActiveIsa::AvxVnni, false))
+            }
+            IsaChoice::Avx512F => {
+                if !caps.avx512f {
+                    return Err(Error::new(
+                        "requested --isa avx512f, but this CPU does not support AVX512F",
+                    ));
+                }
+                Ok((ActiveIsa::Avx512F, false))
             }
             IsaChoice::Avx512 => {
                 if !caps.avx512f {
@@ -460,6 +473,102 @@ pub(crate) fn for_each_host_isa(f: impl Fn(ActiveIsa) + Send + Sync) {
             f(isa);
             THREAD_ISA.set(None);
         });
+    }
+}
+
+/// Run `f` on each tier of the host CPU, require the same bits from every tier and return them.
+///
+/// The engine promises that a result does not depend on the tier. A host with one tier makes no
+/// comparison here: [`TierGolden`] covers such a host.
+#[cfg(test)]
+pub(crate) fn same_bits_on_host_tiers(
+    what: &str,
+    f: impl Fn() -> Vec<f32> + Send + Sync,
+) -> Vec<u32> {
+    let results = Mutex::new(Vec::new());
+    for_each_host_isa(|isa| {
+        let bits: Vec<u32> = f().iter().map(|v| v.to_bits()).collect();
+        results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((isa, bits));
+    });
+    let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (first_isa, first) = results.swap_remove(0);
+    for (isa, bits) in &results {
+        assert_eq!(
+            first.len(),
+            bits.len(),
+            "{what}: output length differs between {} and {}",
+            first_isa.as_str(),
+            isa.as_str()
+        );
+        let differing = first.iter().zip(bits).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            differing,
+            0,
+            "{what}: {differing} of {} values differ between {} and {}",
+            first.len(),
+            first_isa.as_str(),
+            isa.as_str()
+        );
+    }
+    first
+}
+
+/// Golden values of kernel results: one FNV-1a digest of the result bits for each name.
+///
+/// The golden values are the same on every tier and every host. A host with one tier therefore
+/// finds a kernel change that makes its tier disagree with the other tiers. A database binding
+/// names no tier and no engine version, so a digest that changes means that stored W8A8 vectors
+/// no longer match new ones.
+#[cfg(test)]
+pub(crate) struct TierGolden {
+    rows: Vec<(String, u64, u64)>,
+}
+
+#[cfg(test)]
+impl TierGolden {
+    pub(crate) fn new() -> Self {
+        Self { rows: Vec::new() }
+    }
+
+    /// Record the digest of `bits` against the golden value `golden`.
+    pub(crate) fn record(&mut self, what: &str, bits: &[u32], golden: u64) {
+        let mut digest = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bits.iter().flat_map(|v| v.to_le_bytes()) {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.rows.push((what.to_string(), digest, golden));
+    }
+
+    /// Run `f` on each tier of the host, require the same bits and record their digest.
+    pub(crate) fn check(
+        &mut self,
+        what: &str,
+        golden: u64,
+        f: impl Fn() -> Vec<f32> + Send + Sync,
+    ) {
+        let bits = same_bits_on_host_tiers(what, f);
+        self.record(what, &bits, golden);
+    }
+
+    /// Fail if a digest differs from its golden value, and name each one.
+    pub(crate) fn finish(self) {
+        let changed: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|(_, digest, golden)| digest != golden)
+            .map(|(what, digest, golden)| {
+                format!("{what}: digest {digest:#018x}, golden {golden:#018x}")
+            })
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "kernel results changed. If the change is intended, run the tests on an AVX-512 VNNI host \
+             and on an AVX-VNNI host, then update the golden values:\n{}",
+            changed.join("\n")
+        );
     }
 }
 

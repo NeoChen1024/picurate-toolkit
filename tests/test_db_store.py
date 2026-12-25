@@ -128,21 +128,21 @@ class EmbeddingDBTests(unittest.TestCase):
 
 
 class NativeBindingTests(unittest.TestCase):
-    def test_w8a8_database_is_bound_to_the_isa_tier_that_the_daemon_reports(self):
-        """W8A8 vectors of one image differ between ISA tiers by more than the default threshold."""
+    def test_database_binding_is_the_one_that_the_daemon_states(self):
+        """The client binds a database to the precision token of the daemon. It does not build a token itself."""
         from unittest import mock
 
         from picurate.common.native_client import SIGLIP_API_MODEL, NativeDaemonClient, NativeDaemonError
 
         tower = "naflexvit_so400m_patch16_siglip.v2_webli"
 
-        def models(isa, **changes):
+        def models(precision, **changes):
             entry = {
                 "id": SIGLIP_API_MODEL,
-                "precision": "w8a8",
-                "dtype_name": f"native-w8a8+{isa}",
+                "precision": precision,
+                "dtype_name": f"native-{precision}",
                 "database_model_id": tower,
-                "bound_database_model_id": f"{tower}:native-w8a8+{isa}@1024",
+                "bound_database_model_id": f"{tower}:native-{precision}@1024",
                 "patch_budget": 1024,
                 "image_supported": True,
             }
@@ -154,8 +154,8 @@ class NativeBindingTests(unittest.TestCase):
             with mock.patch.object(NativeDaemonClient, "list_models", return_value=listing):
                 return client.siglip_info(expected_seq_len=1024)
 
-        here, there = info(models("avx2")), info(models("avx512_vnni"))
-        self.assertEqual((here.dtype_name, here.bound_database_model_id), ("native-w8a8+avx2", f"{tower}:native-w8a8+avx2@1024"))
+        here, there = info(models("w8a8")), info(models("fp32"))
+        self.assertEqual((here.dtype_name, here.bound_database_model_id), ("native-w8a8", f"{tower}:native-w8a8@1024"))
         with tempfile.TemporaryDirectory() as tmp:
             with EmbeddingDB(os.path.join(tmp, "db.sqlite")) as db:
                 db.ensure_model(here.bound_database_model_id, encoder_dtype=here.dtype_name)
@@ -163,12 +163,15 @@ class NativeBindingTests(unittest.TestCase):
                 db.ensure_model(here.bound_database_model_id, encoder_dtype=here.dtype_name)
                 with self.assertRaises(ModelMismatchError):
                     db.ensure_model(there.bound_database_model_id, encoder_dtype=there.dtype_name)
+                # A database of the time when a W8A8 binding named the ISA tier is another binding.
+                with self.assertRaises(ModelMismatchError):
+                    db.ensure_model(f"{tower}:native-w8a8+avx2@1024", encoder_dtype="native-w8a8+avx2")
                 self.assertEqual(len(db), 1)
 
         # A daemon that does not state its binding gets none made up for it.
         for missing in ("dtype_name", "bound_database_model_id"):
             with self.assertRaises(NativeDaemonError):
-                info(models("avx2", **{missing: None}))
+                info(models("w8a8", **{missing: None}))
 
     def test_load_native_module_warns_only_on_broken_import(self):
         import builtins

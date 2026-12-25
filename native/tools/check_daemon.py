@@ -351,8 +351,7 @@ def main() -> int:
             gem_m = by_id["embeddinggemma-2"]
             sig_prec = sig_m.get("precision")
             gem_prec = gem_m.get("precision")
-            # A W8A8 SigLIP2 model is bound to the instruction set tier that the server runs on.
-            sig_dtype = f"native-w8a8+{health.get('isa')}" if sig_prec == "w8a8" else f"native-{sig_prec}"
+            sig_dtype = f"native-{sig_prec}"
             check(
                 st == 200
                 and sig_m.get("database_model_id") == "naflexvit_so400m_patch16_siglip.v2_webli"

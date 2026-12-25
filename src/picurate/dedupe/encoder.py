@@ -441,9 +441,8 @@ class NativeImageEncoder:
 
     Queries ``/v1/models`` on startup to check that full SigLIP2 image weights are loaded with ``patch_budget == seq_len``
     and binds ``self.model_id`` to the daemon's precision-qualified ``bound_database_model_id``
-    (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or ``...:native-w8a8+<isa>@<seq_len>``),
-    preventing silent mixing of PyTorch FP16, native FP32 and native W8A8 embeddings of different ISA tiers in
-    ``embeddings.sqlite``.
+    (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or ``...:native-w8a8@<seq_len>``),
+    preventing silent mixing of PyTorch FP16, native FP32 and native W8A8 embeddings in ``embeddings.sqlite``.
     """
 
     def __init__(self, endpoint: str, *, seq_len: int = default_seq_len):
@@ -649,7 +648,7 @@ class NativeLocalImageEncoder:
     Uses 2 MiB THP NUMA-local weight replicas (``ram=True``) for batch ``dedupe`` / ``update-db`` runs and instant
     file-backed ``mmap`` (``ram=False``) for interactive ``picurate gui`` Culling queries. Shares the exact database
     ``model_id`` format (``naflexvit_so400m_patch16_siglip.v2_webli:native-fp32@<seq_len>`` or
-    ``...:native-w8a8+<isa>@<seq_len>``) with ``picurate-cpu serve``. Nothing here imports PyTorch.
+    ``...:native-w8a8@<seq_len>``) with ``picurate-cpu serve``. Nothing here imports PyTorch.
     """
 
     def __init__(

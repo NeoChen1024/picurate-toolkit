@@ -313,3 +313,171 @@ fn split_kv_is_bitwise_identical_across_thread_counts_and_batch_shapes() {
     assert_eq!(&out_t1[..len_a * q_dim], solo_a.as_slice());
     assert_eq!(&out_t1[len_a * q_dim..], solo_b.as_slice());
 }
+
+/// The attention kernels must give the same bits on every tier of the host, in FP32 and in INT8,
+/// for key counts that end inside a 16-key panel and a 32-key block and for head widths that end
+/// inside a vector.
+#[test]
+fn attention_gives_the_same_bits_on_every_tier() {
+    let mut golden = crate::simd::TierGolden::new();
+    // Result bits of the FP32 cases and of the INT8 cases of one group.
+    let mut group = [Vec::new(), Vec::new()];
+    for &(q_heads, kv_heads, head_dim) in &TEST_GEOMETRIES {
+        for window in [None, Some(19usize)] {
+            let mut ranges = Vec::new();
+            let mut positions = Vec::new();
+            let mut cur = 0usize;
+            for &len in &TEST_LENGTHS {
+                ranges.push((cur, cur + len));
+                positions.extend(0..len);
+                cur += len;
+            }
+            let total = cur;
+            let q_dim = q_heads * head_dim;
+            let kv_dim = kv_heads * head_dim;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let q = make_pseudo_random(total * q_dim, 707, 1.2);
+            let k = make_pseudo_random(total * kv_dim, 808 + head_dim as u64, 1.5);
+            let v = make_pseudo_random(total * kv_dim, 909 + kv_heads as u64, 1.1);
+            // Some keys are padding, so a block holds masked scores.
+            let key_valid: Vec<u8> = (0..total).map(|t| u8::from(t % 7 != 5)).collect();
+            for int8 in [false, true] {
+                for mask in [None, Some(key_valid.as_slice())] {
+                    group[usize::from(int8)].extend(crate::simd::same_bits_on_host_tiers(
+                        &format!(
+                            "varlen attention int8={int8} heads={q_heads}/{kv_heads} head_dim={head_dim} window={window:?} masked={}",
+                            mask.is_some()
+                        ),
+                        || {
+                            let mut scratch = VarlenAttentionScratch::default();
+                            let mut out = vec![0.0f32; total * q_dim];
+                            varlen_gqa_attention(
+                                &q,
+                                &k,
+                                &v,
+                                &positions,
+                                &ranges,
+                                mask,
+                                q_heads,
+                                kv_heads,
+                                head_dim,
+                                window,
+                                scale,
+                                int8,
+                                &mut scratch,
+                                &mut out,
+                            );
+                            out
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    golden.record("varlen attention FP32", &group[0], 0xcbb6_1a98_0d2e_aa8c);
+    golden.record("varlen attention INT8", &group[1], 0x296d_491b_5d6c_4817);
+    group = [Vec::new(), Vec::new()];
+
+    // Bidirectional batch attention: the path of the vision towers, with padding at the end.
+    for &(heads, _, head_dim) in &TEST_GEOMETRIES {
+        for &seq_len in &TEST_LENGTHS {
+            let batch = 2usize;
+            let hidden = heads * head_dim;
+            let total = batch * seq_len;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let q = make_pseudo_random(total * hidden, 1010 + seq_len as u64, 1.2);
+            let k = make_pseudo_random(total * hidden, 1111 + head_dim as u64, 1.5);
+            let v = make_pseudo_random(total * hidden, 1212 + heads as u64, 1.1);
+            let mut padded = vec![1u8; total];
+            padded[total - seq_len / 3..].fill(0);
+            for int8 in [false, true] {
+                for valid in [None, Some(padded.as_slice())] {
+                    group[usize::from(int8)].extend(crate::simd::same_bits_on_host_tiers(
+                        &format!(
+                            "bidirectional attention int8={int8} heads={heads} head_dim={head_dim} seq_len={seq_len} masked={}",
+                            valid.is_some()
+                        ),
+                        || {
+                            let mut scratch = BatchAttentionScratch::default();
+                            let mut out = vec![0.0f32; total * hidden];
+                            bidirectional_batch_attention(
+                                &q,
+                                &k,
+                                &v,
+                                batch,
+                                seq_len,
+                                heads,
+                                head_dim,
+                                scale,
+                                valid,
+                                int8,
+                                &mut scratch,
+                                &mut out,
+                            );
+                            out
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    golden.record(
+        "bidirectional attention FP32",
+        &group[0],
+        0x8738_b607_04fd_09dc,
+    );
+    golden.record(
+        "bidirectional attention INT8",
+        &group[1],
+        0xe021_402d_3e53_b699,
+    );
+    group = [Vec::new(), Vec::new()];
+
+    // Two long sequences: one splits its keys into stripes, the other does not.
+    let (q_heads, kv_heads, head_dim) = (4usize, 2usize, 64usize);
+    let (len_a, len_b) = (199usize, 611usize);
+    let total = len_a + len_b;
+    let q = make_pseudo_random(total * q_heads * head_dim, 1313, 1.0);
+    let k = make_pseudo_random(total * kv_heads * head_dim, 1414, 1.0);
+    let v = make_pseudo_random(total * kv_heads * head_dim, 1515, 1.0);
+    let mut positions = (0..len_a).collect::<Vec<_>>();
+    positions.extend(0..len_b);
+    let ranges = [(0usize, len_a), (len_a, total)];
+    for int8 in [false, true] {
+        group[usize::from(int8)].extend(crate::simd::same_bits_on_host_tiers(
+            &format!("long varlen attention int8={int8}"),
+            || {
+                let mut scratch = VarlenAttentionScratch::default();
+                let mut out = vec![0.0f32; total * q_heads * head_dim];
+                varlen_gqa_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &positions,
+                    &ranges,
+                    None,
+                    q_heads,
+                    kv_heads,
+                    head_dim,
+                    None,
+                    1.0 / (head_dim as f32).sqrt(),
+                    int8,
+                    &mut scratch,
+                    &mut out,
+                );
+                out
+            },
+        ));
+    }
+    golden.record(
+        "long varlen attention FP32",
+        &group[0],
+        0xa7f2_92a0_ccc0_53fc,
+    );
+    golden.record(
+        "long varlen attention INT8",
+        &group[1],
+        0xa060_d2e9_5007_8294,
+    );
+    golden.finish();
+}

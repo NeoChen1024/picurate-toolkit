@@ -35,7 +35,7 @@ NATIVE_TAG = ":native-"
 ENV_NATIVE_ENDPOINT = "PICURATE_NATIVE_ENDPOINT"
 ENV_NATIVE_MODEL_DIR = "PICURATE_NATIVE_MODEL_DIR"
 ENV_NATIVE_ISA = "PICURATE_NATIVE_ISA"
-NATIVE_ISA_CHOICES = ("auto", "avx2", "avx-vnni", "avx512")
+NATIVE_ISA_CHOICES = ("auto", "avx2", "avx-vnni", "avx512f", "avx512")
 
 
 def base_tower_name(model_id: str) -> str:
@@ -494,7 +494,7 @@ class NativeDaemonClient:
             )
         precision = str(info.get("precision") or "unknown")
         db_base = str(info.get("database_model_id") or "naflexvit_so400m_patch16_siglip.v2_webli")
-        # The binding names the precision and, for W8A8, the ISA tier of the daemon. Only the daemon knows them.
+        # The daemon states the binding. The client does not build one: a daemon that states none is too old.
         dtype_name = info.get("dtype_name")
         bound = info.get("bound_database_model_id")
         if not isinstance(dtype_name, str) or not isinstance(bound, str) or not dtype_name or not bound:
